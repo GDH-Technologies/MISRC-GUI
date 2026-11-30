@@ -146,12 +146,20 @@
   "worktree": {
     "baseRef": "fresh"
   },
+  "extraKnownMarketplaces": {
+    "gdh": {
+      "source": {
+        "source": "github",
+        "repo": "GDH-Technologies/gdh-claude-plugins"
+      }
+    }
+  },
   "enabledPlugins": {
     "clangd-lsp@claude-plugins-official": true,
     "code-review@claude-plugins-official": true,
     "security-guidance@claude-plugins-official": true,
     "skill-creator@claude-plugins-official": true,
-    "github@claude-plugins-official": true,
+    "github@gdh": true,
     "superpowers@claude-plugins-official": true,
     "hookify@claude-plugins-official": true,
     "context7@claude-plugins-official": false
