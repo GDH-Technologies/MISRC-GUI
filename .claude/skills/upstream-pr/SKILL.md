@@ -92,7 +92,8 @@ Written for harrypm, not for GDH. No GDH workflow, no fleet, no "we".
 - **Evidence** — the harness or guard and its output, with the command line.
 - **Not built here** — the targets you could not exercise, honestly.
 
-The `github-conventions.py` hook appends a provenance footer; do not write one.
+No provenance block goes upstream: the github@gdh hook adds none on harrypm's repo, and you
+must not write one either.
 
 ## After opening
 

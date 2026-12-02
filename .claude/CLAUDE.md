@@ -490,16 +490,15 @@ Fork-side:
   re-enter. Build dirs (`build-local/`) are per-worktree.
 - Remove through `ExitWorktree` or `gdh-worktree remove <topic>`; the gate refuses a dirty
   tree or commits not on the tree's base.
-- Never `git stash` — the stack is shared with Reece's live work; make a WIP commit. Stage
-  explicit paths, never `git add -A`. Reece edits and commits in these same trees during a
-  session: re-check `git status` before touching a file you have not edited recently.
-- PRs target `main`. Never merge locally into `main`; never push `--force`.
+- PRs target `main` (git habits: `~/.claude/rules/git-github.md`).
 
 ## GitHub
 
-Conventions in `.claude/rules/github.md`; procedures in `/file-issue`, `/close-issue`,
-`/open-pr`, `/sync-upstream`, `/upstream-pr`, `/release-notes` (user-invoked). Hooks append
-provenance footers and warn on Actions outages; never hand-write either.
+Conventions and procedures come from gdh-claude: `~/.claude/rules/git-github.md`,
+`/github:file-issue`, `/github:close-issue`, `/github:open-pr`; this repo's facts for them are
+in `.claude/gdh.toml`. Repo skills: `/sync-upstream`, `/upstream-pr`, `/release-notes`
+(user-invoked). The fork policy is `.claude/rules/upstream.md`. There are no
+`dev`/`preview`/`production` tiers: the merge to `main` is the deploy.
 
 ## External tools expected on PATH
 
