@@ -1770,8 +1770,11 @@ static void gui_record_start_source_tracking(const gui_app_t *app,
 }
 
 static void gui_record_check_source_tracking(const gui_app_t *app) {
+    /* GDH: on a legacy client, an /rf stream the server closed because its
+     * capture ended is a complete recording, not a loss (Reece, 2026-12-02). */
     bool source_loss = atomic_load(&s_capture_source_loss_count) != s_capture_source_loss_start ||
-        (app->settings.net_mode == GUI_NET_MODE_CLIENT && !atomic_load(&app->net_rf_client_stream_live));
+        (app->settings.net_mode == GUI_NET_MODE_CLIENT && !atomic_load(&app->net_rf_client_stream_live) &&
+         !gui_net_client_capture_ended_clean(app));
     bool rf_loss = s_record_uses_capture_rf &&
         atomic_load(&app->buffers.stats[BUF_CAPTURE_RF].write_drops) != s_capture_rf_drop_start;
     bool audio_loss = s_record_uses_client_audio &&

@@ -211,6 +211,48 @@ else
   c=$(code_of "/record?confirm=1")
   [ "$c" = 200 ] && [ "$(curl -s "$(url /stats)" | jq .state)" = 1 ] \
     && pass "a stray /record?confirm with nothing pending is harmless" || fail "stray confirm changed state: $(curl -s "$(url /stats)")"
+
+  # --- capture boundaries (upstream v1.2.8's X-MISRC-Capture-Id contract) --
+  # The id is read as text, not through jq: it is ms << 16, past 2^53.
+  cid() { curl -s "$(url /stats)" | grep -o '"capture_id":[0-9]*' | cut -d: -f2; }
+  hid() { tr -d '\r' < "$1" | sed -n 's/^X-MISRC-Capture-Id: //p'; }
+  curl -s "$(url /stats)" | jq -e '.capture_boundaries == true' >/dev/null \
+    && pass "/stats advertises capture_boundaries" || fail "/stats does not advertise capture_boundaries"
+  ID1=$(cid)
+  curl -s -N -D "$S/rf1.hdr" -o "$S/rf1.bin" "$(url /rf)" & RF1=$!
+  for _ in $(seq 1 50); do [ -s "$S/rf1.hdr" ] && break; sleep 0.1; done
+  sleep 0.5
+  H1=$(hid "$S/rf1.hdr")
+  [ -n "$ID1" ] && [ "$H1" = "$ID1" ] \
+    && pass "/rf carries X-MISRC-Capture-Id $H1, the /stats capture_id" \
+    || fail "/rf header id '$H1' vs /stats capture_id '$ID1'"
+  curl -s "$(url /stop)" >/dev/null
+  closed=no
+  for _ in $(seq 1 30); do kill -0 "$RF1" 2>/dev/null || { closed=yes; break; }; sleep 0.1; done
+  if [ "$closed" = yes ]; then
+    wait "$RF1"; RFRC=$?
+    RFB=$(wc -c < "$S/rf1.bin" | tr -d ' ')
+    [ "$RFB" -gt 0 ] && pass "/rf ended within 3 s of /stop (curl rc $RFRC) after $RFB bytes" \
+      || fail "/rf ended after /stop but carried no data (curl rc $RFRC)"
+  else
+    kill "$RF1" 2>/dev/null; wait "$RF1" 2>/dev/null
+    fail "/rf was still open 3 s after /stop"
+  fi
+  ID2=$(cid)
+  [ -n "$ID2" ] && [ "$ID2" != "$ID1" ] && pass "/stop minted the next capture id ($ID1 -> $ID2)" \
+    || fail "capture_id after /stop '$ID2' (before '$ID1')"
+  ST=$(curl -s "$(url /stats)")
+  EID=$(grep -o '"ended_capture_id":[0-9]*' <<<"$ST" | cut -d: -f2)
+  [ "$EID" = "$ID1" ] && [ "$(jq .ended_capture_lost <<<"$ST")" = false ] \
+    && pass "/stats reports capture $ID1 as ended clean (a deliberate /stop)" \
+    || fail "ended_capture_id '$EID' (want $ID1), ended_capture_lost $(jq .ended_capture_lost <<<"$ST") (want false)"
+  curl -s "$(url /start)" >/dev/null
+  for _ in $(seq 1 50); do [ "$(curl -s "$(url /stats)" | jq .state)" = 1 ] && break; sleep 0.2; done
+  curl -s -N -D "$S/rf2.hdr" -o /dev/null --max-time 2 "$(url /rf)"
+  H2=$(hid "$S/rf2.hdr")
+  [ -n "$H2" ] && [ "$H2" = "$ID2" ] && [ "$(cid)" = "$ID2" ] \
+    && pass "the next capture's /rf carries the new id $H2" \
+    || fail "after restart /rf header '$H2', /stats '$(cid)', want '$ID2'"
   curl -s "$(url /stop)" >/dev/null
 fi
 

@@ -3172,6 +3172,7 @@ int main(int argc, char **argv) {
 #ifdef __ANDROID__
             gui_app_stop_capture_on_dropout_async(&app, gui_dropout_reason_status(reason));
 #else
+            gui_net_note_failed_stop();   /* GDH: legacy net clients see this capture as lost */
             gui_app_stop_capture(&app);
             app.reconnect_pending = false;
             app.reconnect_attempts = 0;
@@ -3285,6 +3286,7 @@ int main(int argc, char **argv) {
                 }
 #else
                 gui_set_reconnect_target_from_selected(&app, &reconnect_target);
+                gui_net_note_failed_stop();   /* GDH: legacy net clients see this capture as lost */
                 gui_app_stop_capture(&app);
                 gui_app_clear_display(&app);
                 app.reconnect_pending = true;

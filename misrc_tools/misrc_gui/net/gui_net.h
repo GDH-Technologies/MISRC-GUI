@@ -211,5 +211,14 @@ uint64_t gui_net_client_peer_disk_free(const gui_app_t *app);
 int gui_net_serve_main(int seconds);
 int gui_net_client_probe_main(const char *host, int port, int seconds);
 bool gui_net_client_wav_ready(const gui_app_t *app);
+/* GDH: true while this legacy client's last /rf end was the server ending its
+ * capture (not a network loss); cleared once the old tail is discarded. Lets
+ * the record path finish such a recording as complete. Main thread. */
+bool gui_net_client_capture_ended_clean(const gui_app_t *app);
+/* GDH: the capture about to be stopped ended because its source or an output
+ * failed (dropout/disk-guard/record-output stop, device timeout), so the next
+ * gui_net_end_capture() reports it to legacy clients as lost. Call right
+ * before gui_app_stop_capture(). Main thread. */
+void gui_net_note_failed_stop(void);
 
 #endif /* GUI_NET_H */

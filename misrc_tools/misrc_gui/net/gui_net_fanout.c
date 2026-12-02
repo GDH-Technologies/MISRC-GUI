@@ -17,9 +17,10 @@ struct net_chunk {
     uint8_t data[];
 };
 
-void net_fanout_init(net_fanout_t *f, size_t max_bytes) {
+void net_fanout_init(net_fanout_t *f, size_t max_bytes, uint64_t capture_id) {
     memset(f, 0, sizeof(*f));
     f->max_bytes = max_bytes ? max_bytes : NET_FANOUT_DEFAULT_MAX_BYTES;
+    f->capture_id = capture_id;
     net_mutex_init(&f->mtx);
     net_cond_init(&f->cond);
     f->initialized = true;
@@ -38,11 +39,18 @@ static void fanout_pop_head(net_fanout_t *f) {
     free(c);
 }
 
+/* Lock held. True once s has read (or lost) every byte of its ended capture. */
+static bool sub_drained(const net_fanout_sub_t *s) {
+    return s->capture_ended && s->seq >= s->end_seq;
+}
+
 /* Lock held. Free every chunk that no subscriber still needs: everything
- * below the lowest cursor, or everything when nobody is subscribed. */
+ * below the lowest cursor, or everything when nobody is subscribed. A
+ * subscriber that has drained its ended capture needs nothing more. */
 static void fanout_trim(net_fanout_t *f) {
     uint64_t low = f->next_seq;
     for (const net_fanout_sub_t *s = f->subs; s; s = s->next) {
+        if (sub_drained(s)) continue;
         if (s->seq < low) low = s->seq;
     }
     while (f->head && f->head->seq < low) fanout_pop_head(f);
@@ -94,7 +102,8 @@ void net_fanout_destroy(net_fanout_t *f) {
 void net_fanout_push(net_fanout_t *f, const void *data, size_t len) {
     if (!f || !f->initialized || !data || len == 0) return;
     net_mutex_lock(&f->mtx);
-    if (f->shutdown || f->subscribers <= 0) {
+    /* Only subscribers still in the current capture can ever read this. */
+    if (f->shutdown || f->open_subscribers <= 0) {
         net_mutex_unlock(&f->mtx);
         return;
     }
@@ -121,17 +130,24 @@ void net_fanout_push(net_fanout_t *f, const void *data, size_t len) {
     net_mutex_unlock(&f->mtx);
 }
 
-void net_fanout_subscribe(net_fanout_t *f, net_fanout_sub_t *s) {
+uint64_t net_fanout_subscribe(net_fanout_t *f, net_fanout_sub_t *s) {
     memset(s, 0, sizeof(*s));
-    if (!f || !f->initialized) return;   /* s->f == NULL: reads return -1 */
-    s->f = f;
+    if (!f || !f->initialized) return 0;   /* s->f == NULL: reads return -1 */
     net_mutex_lock(&f->mtx);
+    if (f->shutdown) {
+        net_mutex_unlock(&f->mtx);
+        return 0;
+    }
+    s->f = f;
     s->seq = f->next_seq;          /* live edge */
     s->pos = f->pushed_bytes;
     s->next = f->subs;
     f->subs = s;
     f->subscribers++;
+    f->open_subscribers++;
+    uint64_t capture_id = f->capture_id;
     net_mutex_unlock(&f->mtx);
+    return capture_id;
 }
 
 void net_fanout_unsubscribe(net_fanout_sub_t *s) {
@@ -142,6 +158,7 @@ void net_fanout_unsubscribe(net_fanout_sub_t *s) {
         if (*pp == s) { *pp = s->next; break; }
     }
     if (f->subscribers > 0) f->subscribers--;
+    if (!s->capture_ended && f->open_subscribers > 0) f->open_subscribers--;
     s->f = NULL;
     s->next = NULL;
     s->cur = NULL;
@@ -157,16 +174,22 @@ int net_fanout_read(net_fanout_sub_t *s, void *dst, size_t cap, int timeout_ms) 
     net_mutex_lock(&f->mtx);
     for (;;) {
         if (f->shutdown) break;
+        if (sub_drained(s)) break;     /* its capture is over: EOF below */
         if (s->seq < f->head_seq) {
             /* Fell further behind than the budget: skip to the oldest chunk
-             * still held and account for what was dropped underneath us. */
-            s->dropped += f->head_off - s->pos;
+             * still held and account for what was dropped underneath us --
+             * for an ended capture, only the bytes that belonged to it. */
+            uint64_t skip_to = f->head_off;
+            if (s->capture_ended && skip_to > s->end_off) skip_to = s->end_off;
+            s->dropped += skip_to - s->pos;
             s->seq = f->head_seq;
             s->off = 0;
-            s->pos = f->head_off;
+            s->pos = skip_to;
             s->cur = NULL;
+            if (sub_drained(s)) break;
         }
-        if (s->seq < f->next_seq) {
+        uint64_t limit = s->capture_ended ? s->end_seq : f->next_seq;
+        if (s->seq < limit) {
             net_chunk_t *c = fanout_locate(f, s);
             if (!c) break;         /* cannot happen while the invariants hold */
             size_t avail = c->len - s->off;
@@ -191,9 +214,43 @@ int net_fanout_read(net_fanout_sub_t *s, void *dst, size_t cap, int timeout_ms) 
     }
     s->delivered += copied;
     int rc = (int)copied;
-    if (copied == 0 && f->shutdown) rc = -1;
+    if (copied == 0 && (f->shutdown || sub_drained(s))) rc = -1;
     net_mutex_unlock(&f->mtx);
     return rc;
+}
+
+void net_fanout_end_capture(net_fanout_t *f, uint64_t next_capture_id) {
+    if (!f || !f->initialized) return;
+    net_mutex_lock(&f->mtx);
+    f->capture_id = next_capture_id;
+    for (net_fanout_sub_t *s = f->subs; s; s = s->next) {
+        if (s->capture_ended) continue;
+        s->capture_ended = true;
+        s->end_seq = f->next_seq;
+        s->end_off = f->pushed_bytes;
+    }
+    f->open_subscribers = 0;
+    fanout_trim(f);                /* drained subscribers pin nothing */
+    net_cond_broadcast(&f->cond);  /* idle readers return EOF now */
+    net_mutex_unlock(&f->mtx);
+}
+
+uint64_t net_fanout_capture_id(net_fanout_t *f) {
+    if (!f || !f->initialized) return 0;
+    net_mutex_lock(&f->mtx);
+    uint64_t id = f->capture_id;
+    net_mutex_unlock(&f->mtx);
+    return id;
+}
+
+bool net_fanout_sub_ended(const net_fanout_sub_t *s) {
+    bool ended = false;
+    if (s && s->f) {
+        net_mutex_lock(&s->f->mtx);
+        ended = s->capture_ended;
+        net_mutex_unlock(&s->f->mtx);
+    }
+    return ended;
 }
 
 void net_fanout_stats(net_fanout_t *f, size_t *live_chunks, size_t *live_bytes,
