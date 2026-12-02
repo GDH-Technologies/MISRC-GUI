@@ -94,6 +94,13 @@ static void cleanup_all(void)
     panel_config_cleanup(&test_app.panel_config_b);
 }
 
+/* upstream v1.2.8's panel profiler (panel_registry.c) reads these. */
+uint64_t g_cvbs_display_frame_seq = 0;
+size_t bufmgr_fill_level(buffer_manager_t *mgr, buffer_id_t id) {
+    (void)mgr; (void)id;
+    return 0;
+}
+
 int main(void)
 {
     static int16_t samples_a[16];

@@ -15,6 +15,7 @@
 #endif
 #endif
 #include "../processing/gui_extract.h"
+#include "../signal/gui_vhs_hifi.h"
 #include "../processing/gui_display_thread.h"
 #include "../output/gui_audio.h"
 #include "../../common/buffer_manager.h"
@@ -94,6 +95,7 @@ typedef struct {
     playback_input_format_t format;
     FILE *file;                 // Audio file handle (aliases ctx->file_a/file_b)
     uint32_t bits;              // On-disk width (8/16/24/32; 10 for .lds)
+    bool hifi_rf_pcm16;         // Recorder mono Hi-Fi RF uses full-range signed PCM
     uint64_t data_offset;       // First audio byte (data chunk body for WAV, else 0)
     uint64_t data_bytes;        // Audio bytes present (clamped to EOF for WAV)
     uint64_t file_size;
@@ -162,6 +164,10 @@ typedef struct playback_ctx {
     // Per-channel loop (effective only in independent mixed-rate mode with
     // Link: Separate); Synced mode uses loop_enabled for both channels.
     atomic_bool channel_loop[2];
+    // An odd token identifies one pending endpoint and its RF stamp cursor.
+    atomic_uint_fast64_t channel_rf_end[2], channel_rf_end_cursor[2];
+    atomic_int ld_audio_channel;  // 0 when unmonitored, 1 for A, 2 for B
+    atomic_uint ld_video_channels;  // bitmask of visible LD routes
     // Gated diagnostics (MISRC_DEBUG): one-shot on the first conv16
     // decision, plus a line on every later PROMOTION (quiet-head fix).
     bool conv16_logged[2];
@@ -171,15 +177,25 @@ typedef struct playback_ctx {
     // the playhead (DAW-style non-linear scrub), then hold. The spectrogram
     // clears its rolling history on the position jump (gui_spectrogram.c).
     bool backfill_active_a;
+    bool backfill_resume_a;
     uint64_t backfill_target_a;
     bool backfill_active_b;
+    bool backfill_resume_b;
     uint64_t backfill_target_b;
     atomic_uint_fast64_t seek_seq_a;  // Incremented on every successful CH A seek
     atomic_uint_fast64_t seek_seq_b;  // Incremented on every successful CH B seek
-    atomic_bool seek_requested_a;
-    atomic_bool seek_requested_b;
-    atomic_uint_fast64_t seek_target_a;
-    atomic_uint_fast64_t seek_target_b;
+    atomic_uint_fast64_t pending_seek[2];
+    // Cue: the exact sample a paused seek asked for. A paused seek rewinds
+    // to target - preview window and plays a preroll up to (and up to one
+    // batch past) the target, so current_sample is not where the user put
+    // the playhead while paused. PLAYBACK_NO_SEEK while the channel plays.
+    atomic_uint_fast64_t cue_sample[2];
+    // Field / frame step requests (arrow keys): see the seek intake.
+    atomic_uint_fast64_t pending_step[2];
+    // Step-back lead-in in progress, and the end of its display settle
+    // (gui_playback_display_hold_channel).
+    atomic_bool step_lead_in[2];
+    atomic_uint_fast64_t step_hold_until_ms[2];
 
     // Position tracking
     atomic_uint_fast64_t current_sample;
@@ -199,19 +215,68 @@ typedef struct playback_ctx {
     gui_app_t *app;
 } playback_ctx_t;
 
-static playback_ctx_t s_idle_playback = {0};
-static playback_ctx_t *s_playback = &s_idle_playback;
+// A valid seek is always below the file's total sample count.
+#define PLAYBACK_NO_SEEK UINT64_MAX
+// The TV system a field locator MEASURED per channel this session (head
+// switches / V-sync spacing; 0 = none yet): the Spectro and Waveform share
+// it as the hint for runs too short to measure (a 1-field span).
+static atomic_int s_measured_lines[2];
 
-// The render thread owns the job and active-context pointer. The loader only
-// writes its private prepared context; done publishes its result to UI polling.
-static struct {
-    thrd_t thread;
-    bool pending;
-    atomic_bool done;
+// Hysteresis: the first measurement sets it; a different one replaces it
+// only when two in a row agree (one stray read must not flip both panels).
+static atomic_int s_measured_pending[2];
+static void gui_playback_note_measured(int channel, const gui_field_locate_t *fl) {
+    const int c = channel == 1 ? 1 : 0;
+    if (!fl || !fl->found_measured || (fl->found_lines != 525 && fl->found_lines != 625)) return;
+    const int cur = atomic_load(&s_measured_lines[c]);
+    if (cur == 0 || cur == fl->found_lines) {
+        atomic_store(&s_measured_lines[c], fl->found_lines);
+        atomic_store(&s_measured_pending[c], 0);
+    } else if (atomic_load(&s_measured_pending[c]) == fl->found_lines) {
+        atomic_store(&s_measured_lines[c], fl->found_lines);
+        atomic_store(&s_measured_pending[c], 0);
+    } else {
+        atomic_store(&s_measured_pending[c], fl->found_lines);
+    }
+}
+
+int gui_playback_measured_lines(gui_app_t *app, int channel) {
+    (void)app;
+    return atomic_load(&s_measured_lines[channel == 1 ? 1 : 0]);
+}
+
+static playback_ctx_t s_idle_playback = {.pending_seek = {PLAYBACK_NO_SEEK, PLAYBACK_NO_SEEK},
+                                         .cue_sample = {PLAYBACK_NO_SEEK, PLAYBACK_NO_SEEK},
+                                         .pending_step = {PLAYBACK_NO_SEEK, PLAYBACK_NO_SEEK}};
+static playback_ctx_t *s_playback = &s_idle_playback;
+static atomic_uint_fast64_t s_rf_end_sequence;
+
+// The UI can abandon a loader even while the OS is blocked in file I/O.
+typedef enum {
+    PLAYBACK_LOAD_PREPARING,
+    PLAYBACK_LOAD_PREPARED,
+    PLAYBACK_LOAD_VERIFY,
+    PLAYBACK_LOAD_DONE,
+    PLAYBACK_LOAD_DISCARD,
+    PLAYBACK_LOAD_ACCEPT,
+} playback_load_state_t;
+
+typedef struct {
+    atomic_int state;
     atomic_bool cancel;
     int result;
     playback_ctx_t *prepared;
-} s_playback_start;
+    char files[3][FILE_PATH_MAX]; // RF A, RF B, optional monitor audio
+    char (*drop_paths)[FILE_PATH_MAX];
+    size_t drop_count;
+    int drop_zone;
+    bool drop_picked[3];
+    size_t drop_rejected;
+    size_t drop_extras;
+} playback_load_job_t;
+
+static playback_load_job_t *s_playback_start;
+static atomic_uint s_playback_load_workers;
 
 // A separate reader finds missing lengths after playback starts. Only the UI
 // changes active metadata; each done flag publishes that channel's result.
@@ -458,25 +523,6 @@ static bool gui_playback_extract_msps_hint(const char *path, double *out_msps) {
     return false;
 }
 
-static double gui_playback_resolve_real_rate_hz(const char *filepath,
-                                                 uint32_t header_sample_rate,
-                                                 const playback_vorbis_rf_tags_t *tags) {
-    if (tags && tags->has_rf_sample_rate && tags->rf_sample_rate > 0) {
-        return (double)tags->rf_sample_rate;
-    }
-    if (header_sample_rate == 0) {
-        return 0.0;
-    }
-    if (gui_playback_is_audio_sample_rate(header_sample_rate)) {
-        return (double)header_sample_rate;
-    }
-    double msps_hint = 0.0;
-    if (gui_playback_extract_msps_hint(filepath, &msps_hint) && msps_hint > 0.0) {
-        return msps_hint * 1000000.0;
-    }
-    return (double)header_sample_rate * 1000.0;
-}
-
 static bool gui_playback_eq_ascii_ci_char(char a, char b) {
     if (a == b) return true;
     return (char)tolower((unsigned char)a) == (char)tolower((unsigned char)b);
@@ -492,6 +538,66 @@ static bool gui_playback_eq_ascii_ci_bytes(const uint8_t *lhs, size_t lhs_len, c
         }
     }
     return true;
+}
+
+// Only the mono recorder's basename suffix outranks an earlier rate hint.
+static uint32_t gui_playback_hifi_rf_filename_rate(const char *path, const char *extension) {
+    static const char marker[] = "_hifi_rf_16-bit";
+    if (!path) return 0;
+    const char *slash = strrchr(path, '/');
+#if defined(_WIN32) || defined(_WIN64)
+    const char *backslash = strrchr(path, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+#endif
+    const char *name = slash ? slash + 1 : path;
+    const char *separator = strrchr(name, '_');
+    size_t marker_len = sizeof(marker) - 1;
+    if (!separator || (size_t)(separator - name) <= marker_len ||
+        !gui_playback_eq_ascii_ci_bytes((const uint8_t *)separator - marker_len,
+                                       marker_len, marker)) {
+        return 0;
+    }
+
+    const char *rate = separator + 1;
+    const char *dot = strchr(rate, '.');
+    if (!dot || dot - rate < 1 || dot - rate > 2 || strlen(dot) < 9 ||
+        !gui_playback_eq_ascii_ci_bytes((const uint8_t *)dot + 4, 5, "msps.") ||
+        !gui_playback_eq_ascii_ci_bytes((const uint8_t *)dot + 9, strlen(dot + 9), extension)) {
+        return 0;
+    }
+
+    uint32_t rate_khz = 0;
+    for (const char *c = rate; c < dot + 4; ++c) {
+        if (c == dot) continue;
+        if (*c < '0' || *c > '9') return 0;
+        rate_khz = rate_khz * 10u + (uint32_t)(*c - '0');
+    }
+    uint32_t rate_hz = rate_khz * 1000u;
+    return rate_hz >= GUI_VHS_HIFI_LOW_RF_MIN_RATE_HZ && rate_hz <= GUI_VHS_HIFI_LOW_RF_MAX_RATE_HZ
+        ? rate_hz : 0;
+}
+
+static double gui_playback_resolve_real_rate_hz(const char *filepath,
+                                                 uint32_t header_sample_rate,
+                                                 const playback_vorbis_rf_tags_t *tags) {
+    if (tags && tags->has_rf_sample_rate && tags->rf_sample_rate > 0) {
+        return (double)tags->rf_sample_rate;
+    }
+    if (header_sample_rate == 0) {
+        return 0.0;
+    }
+    uint32_t hifi_rate = gui_playback_hifi_rf_filename_rate(filepath, "flac");
+    if (hifi_rate && header_sample_rate == hifi_rate / 1000u) {
+        return (double)hifi_rate;
+    }
+    if (gui_playback_is_audio_sample_rate(header_sample_rate)) {
+        return (double)header_sample_rate;
+    }
+    double msps_hint = 0.0;
+    if (gui_playback_extract_msps_hint(filepath, &msps_hint) && msps_hint > 0.0) {
+        return msps_hint * 1000000.0;
+    }
+    return (double)header_sample_rate * 1000.0;
 }
 
 static bool gui_playback_parse_u64_bytes(const uint8_t *src, size_t len, uint64_t *out_value) {
@@ -512,6 +618,38 @@ static bool gui_playback_parse_u64_bytes(const uint8_t *src, size_t len, uint64_
     }
     *out_value = value;
     return true;
+}
+
+static bool gui_playback_has_positive_flac_tag(const FLAC__StreamMetadata *metadata,
+                                              const char *key) {
+    int index = FLAC__metadata_object_vorbiscomment_find_entry_from(metadata, 0, key);
+    if (index < 0) return false;
+    const FLAC__StreamMetadata_VorbisComment_Entry *entry =
+        &metadata->data.vorbis_comment.comments[index];
+    size_t prefix_len = strlen(key) + 1;
+    uint64_t value = 0;
+    return entry->length > prefix_len &&
+           gui_playback_parse_u64_bytes(entry->entry + prefix_len, entry->length - prefix_len, &value) &&
+           value > 0;
+}
+
+static bool gui_playback_flac_is_hifi_rf(const FLAC__StreamMetadata *metadata,
+                                        uint32_t header_rate) {
+    static const char source[] = "RF_SOURCE";
+    int index = FLAC__metadata_object_vorbiscomment_find_entry_from(metadata, 0, source);
+    if (index >= 0) {
+        const FLAC__StreamMetadata_VorbisComment_Entry *entry =
+            &metadata->data.vorbis_comment.comments[index];
+        size_t prefix_len = sizeof(source);
+        return entry->length > prefix_len &&
+               gui_playback_eq_ascii_ci_bytes(entry->entry + prefix_len, entry->length - prefix_len,
+                                              "RTLSDR_HIFI");
+    }
+    // Early mono captures recorded the source rate and center without RF_SOURCE.
+    return header_rate >= GUI_VHS_HIFI_LOW_RF_MIN_RATE_HZ / 1000u &&
+           header_rate <= GUI_VHS_HIFI_LOW_RF_MAX_RATE_HZ / 1000u &&
+           gui_playback_has_positive_flac_tag(metadata, "SOURCE_SAMPLE_RATE") &&
+           gui_playback_has_positive_flac_tag(metadata, "SOURCE_CENTER_FREQUENCY");
 }
 
 static bool gui_playback_parse_f64_bytes(const uint8_t *src, size_t len, double *out_value) {
@@ -857,6 +995,7 @@ typedef struct playback_analysis_segment {
     size_t col_pos;              // Samples accumulated in the current column
     int64_t col_dc_sum;          // DC accumulator for the current column
     float *dst;                  // Target magnitude buffer (unpublished)
+    gui_field_locate_t *fl;      // Field locator fed this segment's samples (NULL = off)
     uint32_t errors_logged;
 } playback_analysis_segment_t;
 
@@ -871,6 +1010,9 @@ typedef struct {
     uint64_t req_center;
     uint64_t req_span;           // Span in SAMPLES (computed from duration)
     uint64_t req_total;          // Render-thread length publication snapshot
+    int req_sync_mode;           // GUI_FIELD_LOCATE_* (0 = no field marks)
+    int req_lines;               // 625 / 525
+    double req_rate;             // The file's true rate (the locator's time base)
     atomic_bool locked;         // Short request/result publication critical section
     atomic_uint_fast64_t req_seq;
 
@@ -883,6 +1025,14 @@ typedef struct {
     atomic_int publish_idx;      // Latest completed magnitude buffer
     int reader_idx;             // Pinned by render until the next successful poll
     float *mag_buf[3];          // Published, render-pinned, and worker buffers
+    // Field starts of each buffer's window (published with it)
+    gui_field_mark_t marks[3][64];
+    size_t mark_count[3];
+    int found_mode[3], found_lines[3];   // What the locator found (AUTO)
+    uint64_t hs_pos[3][GUI_FIELD_LOCATE_MAX_HS];   // FM head switches per buffer
+    int hs_head[3][GUI_FIELD_LOCATE_MAX_HS];
+    size_t hs_n[3];
+    gui_field_locate_t fl;      // Worker-owned locator (trace reused across windows)
     // Per-request bookkeeping (worker only)
     uint64_t win_start;
     uint64_t win_span;
@@ -896,6 +1046,7 @@ static playback_analysis_t s_analysis[2] = {0};
 
 static void gui_playback_analysis_shutdown(playback_analysis_t *a);
 static void gui_playback_analysis_release(playback_analysis_t *a);
+static void gui_playback_rawwin_shutdown_all(void);
 static void gui_playback_analysis_lock(playback_analysis_t *a) {
     while (atomic_exchange(&a->locked, true)) thrd_sleep_ms(1);
 }
@@ -1127,6 +1278,14 @@ static int16_t gui_playback_apply_conv16(int state, int32_t v) {
         return (int16_t)v;
     }
     return (int16_t)(v >> 4);
+}
+
+// Publish whether this channel's container rail is a PASS clamp (see
+// gui_app.h rf_clip_rail_clamped) once the sticky detector has decided.
+static void gui_playback_note_conv16(playback_ctx_t *ctx, int channel) {
+    if (!ctx || !ctx->app) return;
+    atomic_store(&ctx->app->rf_clip_rail_clamped[channel == 1 ? 1 : 0],
+                 ctx->conv16_state[channel == 1 ? 1 : 0] == PLAYBACK_CONV16_PASS);
 }
 
 // Map a signed sample of `bits` width (<= 12) into the 12-bit container by
@@ -1422,8 +1581,11 @@ static bool gui_playback_raw_open(playback_raw_reader_t *r, playback_file_info_t
         goto fail;
     }
 
+    uint32_t hifi_rate = fmt == PLAYBACK_INPUT_S16
+        ? gui_playback_hifi_rf_filename_rate(filepath, "s16") : 0;
     double msps = 0.0;
-    bool have_msps = gui_playback_extract_msps_hint(filepath, &msps) && msps > 0.0;
+    r->hifi_rf_pcm16 = hifi_rate != 0;
+    bool have_msps = r->hifi_rf_pcm16 || gui_playback_extract_msps_hint(filepath, &msps);
 
     if (fmt == PLAYBACK_INPUT_WAV) {
         uint32_t rate = 0, bits = 0;
@@ -1486,8 +1648,8 @@ static bool gui_playback_raw_open(playback_raw_reader_t *r, playback_file_info_t
         r->data_offset = 0;
         r->data_bytes = r->file_size;
         r->total_samples = r->file_size / (uint64_t)(r->bits / 8);
-        info->real_sample_rate_hz = msps * 1000000.0;
-        info->sample_rate = (uint32_t)(msps * 1000.0);  // kHz-domain equivalent (20 MSPS -> 20000)
+        info->real_sample_rate_hz = hifi_rate ? (double)hifi_rate : msps * 1000000.0;
+        info->sample_rate = hifi_rate ? hifi_rate / 1000u : (uint32_t)(msps * 1000.0);
         info->bits_per_sample = (uint8_t)r->bits;
     }
 
@@ -1596,6 +1758,7 @@ static size_t gui_playback_raw_read(playback_ctx_t *ctx, int channel, int16_t *o
                         wide[i] = (int32_t)(int16_t)((uint16_t)buf[2 * i] | ((uint16_t)buf[2 * i + 1] << 8));
                     }
                     gui_playback_decide_conv16(&ctx->conv16_state[channel], wide, (uint32_t)items);
+                    gui_playback_note_conv16(ctx, channel);
                     for (size_t i = 0; i < items; i++) {
                         out[produced++] =
                             gui_playback_apply_conv16(ctx->conv16_state[channel], wide[i]);
@@ -3529,8 +3692,9 @@ static FLAC__StreamDecoderWriteStatus decoder_write_cb_a(
     // values DIRECTLY (a 20000 Hz tape FLAC with +-2190 peaks, 93.8%
     // non-multiples of 16). A blanket >> 4 crushed the second kind to 1/16
     // amplitude - the waveform-playback accuracy bug - so the convention
-    // is detected from the first non-silent frame and is sticky per
-    // channel per file (see gui_playback_decide_conv16):
+    // is detected from the first non-silent frame for unmarked files and
+    // is sticky per channel (see gui_playback_decide_conv16). The recorder's
+    // mono Hi-Fi RF format declares full-range signed 16-bit PCM up front:
     //   16-bit FLAC: recorder 12-bit container << 4 -> >> 4 restore;
     //               container-domain values stored raw (incl. externally
     //               resampled 8/12-bit captures; overshoot clamped to the
@@ -3543,6 +3707,7 @@ static FLAC__StreamDecoderWriteStatus decoder_write_cb_a(
         // shared converter (recorder >>4 restore, container-domain raw
         // with rail clamp, full-range >>4 downscale).
         gui_playback_decide_conv16(&ctx->conv16_state[0], in, samples);
+        gui_playback_note_conv16(ctx, 0);
         if (ctx->conv16_state[0] != ctx->conv16_prev[0]) {
             if (misrc_debug_enabled() &&
                 (ctx->conv16_state[0] != PLAYBACK_CONV16_PENDING ||
@@ -3622,6 +3787,7 @@ static FLAC__StreamDecoderWriteStatus decoder_write_cb_b(
     // single shared converter.
     if (bps == 16) {
         gui_playback_decide_conv16(&ctx->conv16_state[1], in, samples);
+        gui_playback_note_conv16(ctx, 1);
         if (ctx->conv16_state[1] != ctx->conv16_prev[1]) {
             if (misrc_debug_enabled() &&
                 (ctx->conv16_state[1] != PLAYBACK_CONV16_PENDING ||
@@ -3686,6 +3852,10 @@ static void decoder_metadata_cb_a(
         fprintf(stderr, "[PLAYBACK] File A header: %u Hz, %u-bit, %u ch, %" PRIu64 " samples\n",
                 ctx->info_a.sample_rate, ctx->info_a.bits_per_sample,
                 ctx->stream_a.channels, ctx->info_a.total_samples);
+    } else if (metadata->type == FLAC__METADATA_TYPE_VORBIS_COMMENT &&
+               ctx->info_a.bits_per_sample == 16 &&
+               gui_playback_flac_is_hifi_rf(metadata, ctx->info_a.sample_rate)) {
+        ctx->conv16_state[0] = PLAYBACK_CONV16_SHIFT4;
     }
 }
 
@@ -3716,6 +3886,10 @@ static void decoder_metadata_cb_b(
         fprintf(stderr, "[PLAYBACK] File B header: %u Hz, %u-bit, %u ch, %" PRIu64 " samples\n",
                 ctx->info_b.sample_rate, ctx->info_b.bits_per_sample,
                 ctx->stream_b.channels, ctx->info_b.total_samples);
+    } else if (metadata->type == FLAC__METADATA_TYPE_VORBIS_COMMENT &&
+               ctx->info_b.bits_per_sample == 16 &&
+               gui_playback_flac_is_hifi_rf(metadata, ctx->info_b.sample_rate)) {
+        ctx->conv16_state[1] = PLAYBACK_CONV16_SHIFT4;
     }
 }
 
@@ -4080,9 +4254,12 @@ static playback_audio_source_t *gui_playback_audio_open(const char *filepath,
             snprintf(err, err_len, "not a valid FLAC stream: %s", filepath);
             goto fail;
         }
+        playback_vorbis_rf_tags_t tags = {0};
+        (void)gui_playback_read_vorbis_rf_tags(filepath, &tags);
         double real_hz = gui_playback_resolve_real_rate_hz(
-            filepath, si.data.stream_info.sample_rate, NULL);
-        if (!gui_playback_is_audio_sample_rate((uint32_t)llround(real_hz))) {
+            filepath, si.data.stream_info.sample_rate, &tags);
+        if (real_hz > PLAYBACK_AUDIO_CLASSIFY_MAX_HZ ||
+            !gui_playback_is_audio_sample_rate((uint32_t)llround(real_hz))) {
             snprintf(err, err_len,
                      "FLAC rate %u Hz is not an audio rate (RF file?)",
                      si.data.stream_info.sample_rate);
@@ -4445,8 +4622,10 @@ static playback_drop_kind_t gui_playback_classify_drop(const char *filepath,
             snprintf(err, err_len, "not a valid FLAC stream: %s", filepath);
             return PLAYBACK_DROP_REJECT;
         }
+        playback_vorbis_rf_tags_t tags = {0};
+        (void)gui_playback_read_vorbis_rf_tags(filepath, &tags);
         double real_hz = gui_playback_resolve_real_rate_hz(
-            filepath, si.data.stream_info.sample_rate, NULL);
+            filepath, si.data.stream_info.sample_rate, &tags);
         if (real_hz > 0.0 && real_hz <= (double)PLAYBACK_AUDIO_CLASSIFY_MAX_HZ) {
             if (si.data.stream_info.total_samples == 0) {
                 snprintf(err, err_len, "audio FLAC has an unknown/zero length: %s", filepath);
@@ -4486,96 +4665,31 @@ static playback_drop_kind_t gui_playback_classify_drop(const char *filepath,
 
 #endif // LIBFLAC_ENABLED
 
-bool gui_playback_handle_dropped_files(gui_app_t *app, const char *const *paths,
-                                       size_t count, float point_x, float point_y) {
-    if (!app || !paths || count == 0) return false;
 #if LIBFLAC_ENABLED == 1
-    if (gui_playback_is_starting(app)) {
-        gui_app_set_status(app, "Playback is still loading - wait for it to finish");
-        return false;
-    }
-    Vector2 point = { point_x, point_y };
-    int zone = gui_playback_drop_zone(app, point);
-    const char *rf_a = NULL, *rf_b = NULL, *audio_file = NULL;
-    size_t rejected = 0, extras = 0;
-    for (size_t i = 0; i < count; i++) {
-        const char *p = paths[i];
-        if (!p || !p[0]) continue;
+static void gui_playback_classify_job(playback_load_job_t *job) {
+    for (size_t i = 0; i < job->drop_count && !atomic_load(&job->cancel); i++) {
+        const char *path = job->drop_paths[i];
+        if (!path[0]) continue;
         char err[192] = {0};
-        playback_drop_kind_t kind = gui_playback_classify_drop(p, err, sizeof(err));
-        if (kind == PLAYBACK_DROP_AUDIO) {
-            if (!audio_file) audio_file = p;
-            else extras++;
-        } else if (kind == PLAYBACK_DROP_RF) {
-            if (zone == 0) {
-                if (!rf_a) rf_a = p;
-                else extras++;
-            } else {
-                if (!rf_b) rf_b = p;
-                else extras++;
-            }
-        } else {
-            rejected++;
-            fprintf(stderr, "[PLAYBACK] Drop rejected: %s (%s)\n",
-                    err[0] ? err : "unsupported file", p);
+        playback_drop_kind_t kind = gui_playback_classify_drop(path, err, sizeof(err));
+        if (kind == PLAYBACK_DROP_REJECT) {
+            ++job->drop_rejected;
+            fprintf(stderr, "[PLAYBACK] Drop rejected: %s (%s)\n", err, path);
+            continue;
         }
-    }
-    if (!rf_a && !rf_b && !audio_file) {
-        gui_app_set_status(app, "No playable files in the drop (see the log)");
-        return false;
-    }
-    // Only slots that received a file this drop change (a B-only drop keeps
-    // the loaded A; a set drop replaces both).
-    if (rf_a) snprintf(app->settings.playback_file_a, sizeof(app->settings.playback_file_a), "%s", rf_a);
-    if (rf_b) snprintf(app->settings.playback_file_b, sizeof(app->settings.playback_file_b), "%s", rf_b);
-    if (audio_file) {
-        snprintf(app->settings.playback_audio_file, sizeof(app->settings.playback_audio_file),
-                 "%s", audio_file);
-    }
-    gui_settings_save(&app->settings);
-    fprintf(stderr,
-            "[PLAYBACK] Drop: zone=%c A=%s B=%s audio=%s (%zu rejected, %zu extra)\n",
-            zone == 0 ? 'A' : 'B',
-            app->settings.playback_file_a[0] ? app->settings.playback_file_a : "(keep)",
-            app->settings.playback_file_b[0] ? app->settings.playback_file_b : "(keep)",
-            app->settings.playback_audio_file[0] ? app->settings.playback_audio_file : "(none)",
-            rejected, extras);
-    // Select the Playback device; stop anything running (capture or an
-    // earlier playback); (re)start through the normal start path.
-    int pb = -1;
-    for (int i = 0; i < app->device_count; i++) {
-        if (app->devices[i].type == DEVICE_TYPE_PLAYBACK) {
-            pb = i;
-            break;
+
+        int slot = kind == PLAYBACK_DROP_AUDIO ? 2 : job->drop_zone;
+        if (kind == PLAYBACK_DROP_RF && slot == 0 && job->drop_picked[0]) slot = 1;
+        if (job->drop_picked[slot]) {
+            ++job->drop_extras;
+            continue;
         }
+        snprintf(job->files[slot], sizeof(job->files[slot]), "%s", path);
+        job->drop_picked[slot] = true;
     }
-    if (pb < 0) {
-        gui_app_set_status(app, "No playback device available");
-        return false;
-    }
-    // Stop with the CURRENT device still selected: gui_app_stop_capture
-    // picks its backend from the selected device, so selecting Playback
-    // first left a live capture running with nothing able to stop it.
-    if (app->is_capturing || gui_playback_is_running(app)) {
-        gui_app_stop_capture(app);
-    }
-    if (app->is_capturing) {
-        gui_app_set_status(app, "Could not stop the running capture - stop it before dropping files");
-        return false;
-    }
-    app->selected_device = pb;
-    if (app->settings.playback_file_a[0] || app->settings.playback_file_b[0]) {
-        // start_async sets "Loading playback..."; the commit sets "Playback started".
-        return gui_app_start_capture(app) == 0;
-    }
-    gui_app_set_status(app, "Audio loaded - drop RF files on a channel panel to play");
-    return true;
-#else
-    (void)paths; (void)count; (void)point_x; (void)point_y;
-    gui_app_set_status(app, "Playback drag-and-drop needs FLAC support (not compiled in)");
-    return false;
-#endif
 }
+#endif
+
 
 //-----------------------------------------------------------------------------
 // Playback Thread
@@ -4591,6 +4705,16 @@ bool gui_playback_handle_dropped_files(gui_app_t *app, const char *const *paths,
 // gui_spectrogram.c; keep in sync) and floored at one batch.
 #define PLAYBACK_PREVIEW_WINDOW_SECONDS 3.0
 #define PLAYBACK_PREVIEW_WINDOW_BATCHES 256
+// Field / frame steps (harrypm 2026-11-19: the 3 s / 256-batch scrub lead-in
+// replayed ~0.84 s through the panels on every arrow tap). A step seek keeps
+// 0.2 s (10 PAL fields) so the decoders lock; a forward step of up to 1 s
+// from where the paused preroll stopped just runs on, without a seek.
+#define PLAYBACK_STEP_PREVIEW_SECONDS 0.2
+#define PLAYBACK_STEP_FORWARD_MAX_SECONDS 1.0
+// After a step seek's lead-in completes, the Video panel keeps its previous
+// picture this much longer while the decoders drain the lead-in (harrypm
+// 2026-11-19: stepping back replayed the lead-in like the old 1 s loop).
+#define PLAYBACK_STEP_HOLD_SETTLE_MS 80
 
 #if LIBFLAC_ENABLED == 1
 // libFLAC seek synchronously supplies the exact target slice to write_cb.
@@ -4608,7 +4732,8 @@ static bool gui_playback_seek_attempt(playback_ctx_t *ctx, int channel, uint64_t
 // A provisional endpoint may be too long. Never leave SEEK_ERROR, an empty
 // apparent success, or a made-up target cursor behind. Flush retains immutable
 // STREAMINFO and avoids re-running metadata callbacks on active UI-owned info.
-static bool gui_playback_seek_decoder(playback_ctx_t *ctx, int channel, uint64_t target) {
+static bool gui_playback_seek_decoder(playback_ctx_t *ctx, int channel,
+                                      uint64_t target, uint64_t start) {
     FLAC__StreamDecoder *decoder = channel == 1 ? ctx->decoder_b : ctx->decoder_a;
     if (!decoder) return false;
     uint64_t previous = atomic_load(channel == 1 ? &ctx->current_sample_b : &ctx->current_sample_a);
@@ -4618,7 +4743,11 @@ static bool gui_playback_seek_decoder(playback_ctx_t *ctx, int channel, uint64_t
         (ctx->loaded_key_valid[channel] && FLAC__stream_decoder_get_decode_position(decoder, &boundary) &&
          boundary == ctx->loaded_key[channel].file_size));
     ctx->seek_recovery_failed[channel] = false;
-    if (gui_playback_seek_attempt(ctx, channel, target)) return true;
+    // Validate the exact target before an optional preroll. Restore the
+    // original cursor if either step fails, even if validation left PCM
+    // buffered where the decoder was previously at EOF.
+    if (gui_playback_seek_attempt(ctx, channel, target) &&
+        (start == target || gui_playback_seek_attempt(ctx, channel, start))) return true;
     bool restored = FLAC__stream_decoder_flush(decoder) &&
         gui_playback_seek_attempt(ctx, channel, previous_eof && previous ? previous - 1 : previous);
     if (restored && previous_eof) {
@@ -4670,6 +4799,94 @@ static void gui_playback_wait_clock(playback_ctx_t *ctx, uint64_t deadline, void
 #endif
     }
 }
+// Bound the hold if the monitor device or GUI can no longer acknowledge EOF.
+#define PLAYBACK_LD_LOOP_DRAIN_US UINT64_C(2000000)
+
+static uint_fast64_t gui_playback_next_rf_end_token(void) {
+    return (atomic_fetch_add(&s_rf_end_sequence, 1) + 1u) * 2u;
+}
+
+static void gui_playback_cancel_rf_end(playback_ctx_t *ctx, int channel) {
+    // Advance even when idle, so a producer that sampled pre-pause state
+    // cannot publish a pending marker after this control canceled it.
+    atomic_store(&ctx->channel_rf_end[channel], gui_playback_next_rf_end_token());
+}
+
+static bool gui_playback_transport_paused(const playback_ctx_t *ctx, int channel) {
+    return atomic_load(&ctx->state) != PLAYBACK_STATE_PLAYING ||
+           atomic_load(&ctx->app->playback_channel_paused[channel]);
+}
+
+static bool gui_playback_ld_tail_needed(const playback_ctx_t *ctx, int channel) {
+    return (atomic_load(&ctx->ld_video_channels) & (1u << channel)) ||
+           atomic_load(&ctx->ld_audio_channel) == channel + 1;
+}
+
+static bool gui_playback_hold_ld_loop_tail(playback_ctx_t *ctx, int channel,
+                                           uint64_t deadline) {
+    if ((atomic_load(&ctx->channel_rf_end[channel]) & 1u) &&
+        gui_playback_ld_tail_needed(ctx, channel) &&
+        atomic_load(&ctx->channel_loop[channel]) &&
+        (gui_playback_clock_us() < deadline ||
+         (atomic_load(&ctx->ld_audio_channel) == channel + 1 && gui_audio_ld_tail_pending())))
+        return true;
+    // A canceled endpoint can mean Pause, rather than an ACK to rewind.
+    // Read the current flags after reading the endpoint, before advancing.
+    return gui_playback_transport_paused(ctx, channel);
+}
+
+#if LIBFLAC_ENABLED == 1
+static bool gui_playback_publish_rf_end(playback_ctx_t *ctx, int channel,
+                                        bool independent, uint_fast64_t expected) {
+    if (gui_playback_transport_paused(ctx, channel)) return false;
+    if (expected & 1u) return atomic_load(&ctx->channel_rf_end[channel]) == expected;
+    atomic_store(&ctx->channel_rf_end_cursor[channel],
+                 gui_extract_playback_stamps_written(independent ? channel : -1));
+    uint_fast64_t token = gui_playback_next_rf_end_token() | 1u;
+    return atomic_compare_exchange_strong(&ctx->channel_rf_end[channel], &expected, token);
+}
+
+static bool gui_playback_start_ld_loop_tail(playback_ctx_t *ctx, int channel,
+                                            bool independent, uint_fast64_t expected,
+                                            uint64_t *deadline) {
+    if (!gui_playback_ld_tail_needed(ctx, channel)) return false;
+    if (gui_playback_publish_rf_end(ctx, channel, independent, expected))
+        *deadline = gui_playback_clock_us() + PLAYBACK_LD_LOOP_DRAIN_US;
+    return true;  // Hold this batch even if a concurrent control canceled publication.
+}
+
+static bool gui_playback_same_duration(uint64_t samples_a, uint64_t rate_a,
+                                       uint64_t samples_b, uint64_t rate_b) {
+    if (!rate_a || !rate_b) return false;
+    // A capture or resample can round the same time to different native
+    // samples. Allow one sample of the slower clock, including across a
+    // whole-second boundary. Scale only the fractional parts to compare.
+    uint64_t second_a = samples_a / rate_a, second_b = samples_b / rate_b;
+    uint64_t phase_a = samples_a % rate_a * rate_b;
+    uint64_t phase_b = samples_b % rate_b * rate_a;
+    uint64_t tolerance = rate_a > rate_b ? rate_a : rate_b;
+    if (second_a == second_b)
+        return (phase_a > phase_b ? phase_a - phase_b : phase_b - phase_a) <= tolerance;
+    if (second_a < second_b) {
+        uint64_t gap = rate_a * rate_b - phase_a;
+        return second_b - second_a == 1u && gap <= tolerance && phase_b <= tolerance - gap;
+    }
+    uint64_t gap = rate_a * rate_b - phase_b;
+    return second_a - second_b == 1u && gap <= tolerance && phase_a <= tolerance - gap;
+}
+#endif
+
+static void gui_playback_compact_rf_buffer(playback_ctx_t *ctx, int channel) {
+    size_t *position = channel ? &ctx->decode_pos_b : &ctx->decode_pos_a;
+    if (*position <= ctx->decode_buf_size / 2) return;
+    size_t *available = channel ? &ctx->decode_available_b : &ctx->decode_available_a;
+    int16_t *buffer = channel ? ctx->decode_buf_b : ctx->decode_buf_a;
+    size_t remaining = *available - *position;
+    if (remaining) memmove(buffer, buffer + *position, remaining * sizeof(*buffer));
+    *available = remaining;
+    *position = 0;
+}
+
 static int playback_thread_func(void *ctx_ptr) {
     playback_ctx_t *ctx = (playback_ctx_t *)ctx_ptr;
     gui_app_t *app = ctx->app;
@@ -4705,6 +4922,9 @@ static int playback_thread_func(void *ctx_ptr) {
     uint64_t rate_hz[2] = {(uint64_t)llround(ctx->channel_rate_hz[0]),
                            (uint64_t)llround(ctx->channel_rate_hz[1])};
     uint64_t consume_rem[2] = {0, 0};
+    uint64_t ld_loop_drain_deadline[2] = {0, 0};
+    bool ld_loop_linked = false;
+    bool rf_discontinuity[2] = {false, false};
 
     uint64_t batch_count = 0;
     uint64_t epochs[2] = {atomic_load(&app->rf_stream_epoch), atomic_load(&app->rf_stream_epoch)};
@@ -4720,21 +4940,45 @@ static int playback_thread_func(void *ctx_ptr) {
 #endif
 
     while (atomic_load(&ctx->running)) {
-        // Check for seek requests (must work even while paused)
-        if (atomic_load(&ctx->seek_requested_a)) {
-            uint64_t target = atomic_load(&ctx->seek_target_a);
+        // Seek while paused previews a preroll. Play always starts at its exact target.
+        uint64_t requested_a = atomic_exchange(&ctx->pending_seek[0], PLAYBACK_NO_SEEK);
+        bool paused_a = gui_playback_transport_paused(ctx, 0);
+        if (!paused_a) atomic_store(&ctx->cue_sample[0], PLAYBACK_NO_SEEK);
+        // Field / frame step (gui_playback_step_sample_channel). A seek
+        // queued alongside wins. Paused and a short hop forward of the
+        // preroll's end: run the preroll on to the new target - no rewind,
+        // no discontinuity. Otherwise a seek with the short step lead-in.
+        bool step_a = false;
+        {
+            uint64_t step = atomic_exchange(&ctx->pending_step[0], PLAYBACK_NO_SEEK);
+            if (step != PLAYBACK_NO_SEEK && requested_a == PLAYBACK_NO_SEEK) {
+                const uint64_t at = atomic_load(&ctx->current_sample_a);
+                const uint64_t hop = (uint64_t)(PLAYBACK_STEP_FORWARD_MAX_SECONDS * ctx->channel_rate_hz[0]);
+                if (paused_a && step > at && step - at <= hop && !ctx->seek_recovery_failed[0]) {
+                    ctx->backfill_active_a = ctx->backfill_resume_a = true;
+                    ctx->backfill_target_a = step;
+                    atomic_store(&ctx->cue_sample[0], step);
+                    deadline_us = 0;
+                    continue;
+                }
+                requested_a = step;
+                step_a = true;
+            }
+        }
+        bool seek_a = requested_a != PLAYBACK_NO_SEEK;
+        bool resume_a = !seek_a && ctx->backfill_resume_a && !paused_a;
+        if (seek_a || resume_a) {
+            uint64_t target = seek_a ? requested_a : ctx->backfill_target_a;
             uint64_t total_a = atomic_load(&ctx->channel_total_samples[0]);
             if (total_a > 0 && target >= total_a) {
                 target = total_a - 1;
             }
-            atomic_store(&ctx->seek_requested_a, false);
-
-        // 08.2024 - Windows no flac output issue fix
-            bool paused = atomic_load(&ctx->state) == PLAYBACK_STATE_PAUSED;
+            bool paused = seek_a && paused_a;
             uint64_t seek_target = target;
 #if LIBFLAC_ENABLED == 1
             if (paused) {
-                uint64_t window = (uint64_t)(PLAYBACK_PREVIEW_WINDOW_SECONDS * ctx->channel_rate_hz[0]);
+                uint64_t window = (uint64_t)((step_a ? PLAYBACK_STEP_PREVIEW_SECONDS
+                                                     : PLAYBACK_PREVIEW_WINDOW_SECONDS) * ctx->channel_rate_hz[0]);
                 uint64_t cap = (uint64_t)PLAYBACK_PREVIEW_WINDOW_BATCHES * RAW_BUFFER_SAMPLES;
                 if (window > cap) window = cap;
                 if (window < RAW_BUFFER_SAMPLES) window = RAW_BUFFER_SAMPLES;
@@ -4751,24 +4995,31 @@ static int playback_thread_func(void *ctx_ptr) {
                     ctx->decode_pos_a = 0;
                 }
             } else {
-                // Validate the requested playhead before seeking its backfill
-                // window: a provisional endpoint can exceed the real stream.
-                seek_ok = !((paused && seek_target != target &&
-                             !gui_playback_seek_decoder(ctx, 0, target)) ||
-                            !gui_playback_seek_decoder(ctx, 0, seek_target));
+                seek_ok = gui_playback_seek_decoder(ctx, 0, target, seek_target);
             }
             if (!seek_ok) {
                 fprintf(stderr,"[PLAYBACK] Channel A seek failed at sample %llu\n",(unsigned long long)target);
-                if (ctx->seek_recovery_failed[0]) atomic_store(&ctx->state,PLAYBACK_STATE_PAUSED);
+                if (resume_a || (paused && ctx->seek_recovery_failed[0])) {
+                    ctx->backfill_active_a = false;
+                    atomic_store(&app->playback_channel_paused[0], true);
+                } else if (ctx->seek_recovery_failed[0]) {
+                    atomic_store(&ctx->state, PLAYBACK_STATE_PAUSED);
+                }
                 deadline_us = 0; continue;
             }
 #endif
-            fprintf(stderr, "[DBGA] seek store %llu (state=%d)\n", (unsigned long long)seek_target, (int)atomic_load(&ctx->state));
+            gui_playback_cancel_rf_end(ctx, 0);
+            atomic_store(&ctx->cue_sample[0], paused ? target : PLAYBACK_NO_SEEK);
             atomic_store(&ctx->current_sample_a, seek_target);
-            atomic_fetch_add(&ctx->seek_seq_a, 1);
-            ctx->backfill_active_a = paused;
+            if (seek_a) atomic_fetch_add(&ctx->seek_seq_a, 1);
+            ctx->backfill_active_a = ctx->backfill_resume_a = paused;
             ctx->backfill_target_a = target;
+            atomic_store(&ctx->step_lead_in[0], paused && step_a);
             epochs[0] = atomic_fetch_add(&app->rf_stream_epoch, 1) + 1;
+            rf_discontinuity[0] = true;
+            ld_loop_drain_deadline[0] = 0;
+            consume_rem[0] = 0;
+            ld_loop_linked = false;
             deadline_us = 0;
             if (!ctx->file_b) {
                 atomic_store(&ctx->current_sample, seek_target);
@@ -4776,19 +5027,44 @@ static int playback_thread_func(void *ctx_ptr) {
             continue;
         }
 
-        if (atomic_load(&ctx->seek_requested_b)) {
-            uint64_t target = atomic_load(&ctx->seek_target_b);
+        uint64_t requested_b = atomic_exchange(&ctx->pending_seek[1], PLAYBACK_NO_SEEK);
+        bool paused_b = gui_playback_transport_paused(ctx, 1);
+        if (!paused_b) atomic_store(&ctx->cue_sample[1], PLAYBACK_NO_SEEK);
+        // Field / frame step (gui_playback_step_sample_channel). A seek
+        // queued alongside wins. Paused and a short hop forward of the
+        // preroll's end: run the preroll on to the new target - no rewind,
+        // no discontinuity. Otherwise a seek with the short step lead-in.
+        bool step_b = false;
+        {
+            uint64_t step = atomic_exchange(&ctx->pending_step[1], PLAYBACK_NO_SEEK);
+            if (step != PLAYBACK_NO_SEEK && requested_b == PLAYBACK_NO_SEEK) {
+                const uint64_t at = atomic_load(&ctx->current_sample_b);
+                const uint64_t hop = (uint64_t)(PLAYBACK_STEP_FORWARD_MAX_SECONDS * ctx->channel_rate_hz[1]);
+                if (paused_b && step > at && step - at <= hop && !ctx->seek_recovery_failed[1]) {
+                    ctx->backfill_active_b = ctx->backfill_resume_b = true;
+                    ctx->backfill_target_b = step;
+                    atomic_store(&ctx->cue_sample[1], step);
+                    deadline_us = 0;
+                    continue;
+                }
+                requested_b = step;
+                step_b = true;
+            }
+        }
+        bool seek_b = requested_b != PLAYBACK_NO_SEEK;
+        bool resume_b = !seek_b && ctx->backfill_resume_b && !paused_b;
+        if (seek_b || resume_b) {
+            uint64_t target = seek_b ? requested_b : ctx->backfill_target_b;
             uint64_t total_b = atomic_load(&ctx->channel_total_samples[1]);
             if (total_b > 0 && target >= total_b) {
                 target = total_b - 1;
             }
-            atomic_store(&ctx->seek_requested_b, false);
-
-            bool paused = atomic_load(&ctx->state) == PLAYBACK_STATE_PAUSED;
+            bool paused = seek_b && paused_b;
             uint64_t seek_target = target;
 #if LIBFLAC_ENABLED == 1
             if (paused) {
-                uint64_t window = (uint64_t)(PLAYBACK_PREVIEW_WINDOW_SECONDS * ctx->channel_rate_hz[1]);
+                uint64_t window = (uint64_t)((step_b ? PLAYBACK_STEP_PREVIEW_SECONDS
+                                                     : PLAYBACK_PREVIEW_WINDOW_SECONDS) * ctx->channel_rate_hz[1]);
                 uint64_t cap = (uint64_t)PLAYBACK_PREVIEW_WINDOW_BATCHES * RAW_BUFFER_SAMPLES;
                 if (window > cap) window = cap;
                 if (window < RAW_BUFFER_SAMPLES) window = RAW_BUFFER_SAMPLES;
@@ -4802,21 +5078,31 @@ static int playback_thread_func(void *ctx_ptr) {
                     ctx->decode_pos_b = 0;
                 }
             } else {
-                seek_ok = !((paused && seek_target != target &&
-                             !gui_playback_seek_decoder(ctx, 1, target)) ||
-                            !gui_playback_seek_decoder(ctx, 1, seek_target));
+                seek_ok = gui_playback_seek_decoder(ctx, 1, target, seek_target);
             }
             if (!seek_ok) {
                 fprintf(stderr,"[PLAYBACK] Channel B seek failed at sample %llu\n",(unsigned long long)target);
-                if (ctx->seek_recovery_failed[1]) atomic_store(&ctx->state,PLAYBACK_STATE_PAUSED);
+                if (resume_b || (paused && ctx->seek_recovery_failed[1])) {
+                    ctx->backfill_active_b = false;
+                    atomic_store(&app->playback_channel_paused[1], true);
+                } else if (ctx->seek_recovery_failed[1]) {
+                    atomic_store(&ctx->state, PLAYBACK_STATE_PAUSED);
+                }
                 deadline_us = 0; continue;
             }
 #endif
+            gui_playback_cancel_rf_end(ctx, 1);
+            atomic_store(&ctx->cue_sample[1], paused ? target : PLAYBACK_NO_SEEK);
             atomic_store(&ctx->current_sample_b, seek_target);
-            atomic_fetch_add(&ctx->seek_seq_b, 1);
-            ctx->backfill_active_b = paused;
+            if (seek_b) atomic_fetch_add(&ctx->seek_seq_b, 1);
+            ctx->backfill_active_b = ctx->backfill_resume_b = paused;
             ctx->backfill_target_b = target;
+            atomic_store(&ctx->step_lead_in[1], paused && step_b);
             epochs[1] = atomic_fetch_add(&app->rf_stream_epoch, 1) + 1;
+            rf_discontinuity[1] = true;
+            ld_loop_drain_deadline[1] = 0;
+            consume_rem[1] = 0;
+            ld_loop_linked = false;
             deadline_us = 0;
             if (!ctx->file_a) {
                 atomic_store(&ctx->current_sample, seek_target);
@@ -4824,50 +5110,47 @@ static int playback_thread_func(void *ctx_ptr) {
             continue;
         }
 
-        // Check for pause state. While holding (no batches written), keep
-        // the no-data watchdog fed: gui_capture_device_timeout (2 s) would
-        // otherwise fire auto-reconnect "Connection lost" and tear the
-        // playback session down — seen as playback "crashing" and resetting
-        // a couple of seconds after pausing.
-        // A paused scrub keeps the backfill running (window -> playhead),
-        // falling through the hold until the position passes the target.
-        if (atomic_load(&ctx->state) == PLAYBACK_STATE_PAUSED) {
-            if (ctx->backfill_active_a && ctx->file_a &&
-                atomic_load(&ctx->current_sample_a) > ctx->backfill_target_a) {
-                ctx->backfill_active_a = false;
-                fprintf(stderr, "[PLAYBACK] CH A backfill complete at %" PRIu64 "\n",
-                        atomic_load(&ctx->current_sample_a));
-            }
-            if (ctx->backfill_active_b && ctx->file_b &&
-                atomic_load(&ctx->current_sample_b) > ctx->backfill_target_b) {
-                ctx->backfill_active_b = false;
-                fprintf(stderr, "[PLAYBACK] CH B backfill complete at %" PRIu64 "\n",
-                        atomic_load(&ctx->current_sample_b));
-            }
-            if (!ctx->backfill_active_a && !ctx->backfill_active_b) {
-                deadline_us = 0;
-                atomic_store(&app->last_callback_time_ms, get_time_ms());
-                thrd_sleep_ms(10);
-                continue;
+        // A scrub can backfill a paused track while its peer keeps playing.
+        // Complete each window independently; a scrub never clears pause.
+        if (ctx->backfill_active_a && atomic_load(&ctx->current_sample_a) > ctx->backfill_target_a) {
+            ctx->backfill_active_a = false;
+        }
+        if (ctx->backfill_active_b && atomic_load(&ctx->current_sample_b) > ctx->backfill_target_b) {
+            ctx->backfill_active_b = false;
+        }
+        for (int c = 0; c < 2; c++) {
+            const bool active = c ? ctx->backfill_active_b : ctx->backfill_active_a;
+            if (!active && atomic_load(&ctx->step_lead_in[c])) {
+                atomic_store(&ctx->step_hold_until_ms[c], get_time_ms() + PLAYBACK_STEP_HOLD_SETTLE_MS);
+                atomic_store(&ctx->step_lead_in[c], false);
             }
         }
 
-        // A paused scrub emits only its target channel. Leave the other
-        // decoder, cursor and buffered samples untouched, including at EOF.
-        // Per-channel pause (DAW per-track transport, user request
-        // 2026-11-03: "fix the player by adding the per channel play/pause
-        // and loop function"): the paused channel emits nothing (zeros in
-        // the paired packing, no FIFO writes in independent mode) while the
-        // other keeps rolling. Works in BOTH link modes.
+#if LIBFLAC_ENABLED == 1
+        uint_fast64_t end_token_a = atomic_load(&ctx->channel_rf_end[0]);
+        uint_fast64_t end_token_b = atomic_load(&ctx->channel_rf_end[1]);
+#endif
         bool paused_output = atomic_load(&ctx->state) == PLAYBACK_STATE_PAUSED;
         bool ch_pause_a = atomic_load(&app->playback_channel_paused[0]);
         bool ch_pause_b = atomic_load(&app->playback_channel_paused[1]);
+        const bool scrub_a = ctx->backfill_active_a;
+        const bool scrub_b = ctx->backfill_active_b;
         bool channel_a_active = ctx->file_a &&
-                                (!paused_output || ctx->backfill_active_a) &&
-                                !ch_pause_a;
+            (scrub_a || (!paused_output && !ch_pause_a && !ctx->backfill_resume_a));
         bool channel_b_active = ctx->file_b &&
-                                (!paused_output || ctx->backfill_active_b) &&
-                                !ch_pause_b;
+            (scrub_b || (!paused_output && !ch_pause_b && !ctx->backfill_resume_b));
+        const bool loop_tail_a = channel_a_active && ld_loop_drain_deadline[0];
+        const bool loop_tail_b = channel_b_active && ld_loop_drain_deadline[1];
+        const bool hold_tail_a = loop_tail_a &&
+            gui_playback_hold_ld_loop_tail(ctx, 0, ld_loop_drain_deadline[0]);
+        const bool hold_tail_b = loop_tail_b &&
+            gui_playback_hold_ld_loop_tail(ctx, 1, ld_loop_drain_deadline[1]);
+        const bool separate = atomic_load(&app->playback_link_separate);
+        if (ld_loop_linked && (separate || !atomic_load(&ctx->channel_loop[0]) ||
+                               !atomic_load(&ctx->channel_loop[1])))
+            ld_loop_linked = false;
+        if (hold_tail_a || (ld_loop_linked && hold_tail_b)) channel_a_active = false;
+        if (hold_tail_b || (ld_loop_linked && hold_tail_a)) channel_b_active = false;
         if (!channel_a_active && !channel_b_active) {
             deadline_us = 0;
             atomic_store(&app->last_callback_time_ms, get_time_ms());
@@ -4930,21 +5213,25 @@ static int playback_thread_func(void *ctx_ptr) {
 #if LIBFLAC_ENABLED == 1
         // Raw channels end when their reader consumed the exact size-derived
         // total; FLAC channels when the decoder reached end-of-stream.
-        bool eof_a = channel_a_active && avail_a == 0 &&
-                      ((ctx->input_is_raw[0] && gui_playback_raw_eof(ctx, 0)) ||
-                       (ctx->decoder_a != NULL &&
-                        FLAC__stream_decoder_get_state(ctx->decoder_a) == FLAC__STREAM_DECODER_END_OF_STREAM));
-        bool eof_b = channel_b_active && avail_b == 0 &&
-                      ((ctx->input_is_raw[1] && gui_playback_raw_eof(ctx, 1)) ||
-                       (ctx->decoder_b != NULL &&
-                        FLAC__stream_decoder_get_state(ctx->decoder_b) == FLAC__STREAM_DECODER_END_OF_STREAM));
+        bool at_end_a = channel_a_active &&
+                        ((ctx->input_is_raw[0] && gui_playback_raw_eof(ctx, 0)) ||
+                         (ctx->decoder_a != NULL &&
+                          FLAC__stream_decoder_get_state(ctx->decoder_a) == FLAC__STREAM_DECODER_END_OF_STREAM));
+        bool at_end_b = channel_b_active &&
+                        ((ctx->input_is_raw[1] && gui_playback_raw_eof(ctx, 1)) ||
+                         (ctx->decoder_b != NULL &&
+                          FLAC__stream_decoder_get_state(ctx->decoder_b) == FLAC__STREAM_DECODER_END_OF_STREAM));
+        bool eof_a = at_end_a && avail_a == 0;
+        bool eof_b = at_end_b && avail_b == 0;
 
-        if ((eof_a || eof_b) && paused_output) {
-            // EOF terminates a paused analysis backfill; it must not loop.
-            if (eof_a) ctx->backfill_active_a = false;
-            if (eof_b) ctx->backfill_active_b = false;
-            deadline_us = 0;
-            continue;
+        // End a scrub at EOF without looping it or interrupting its peer.
+        if (eof_a && scrub_a) {
+            ctx->backfill_active_a = false;
+            channel_a_active = eof_a = false;
+        }
+        if (eof_b && scrub_b) {
+            ctx->backfill_active_b = false;
+            channel_b_active = eof_b = false;
         }
         // Per-channel loop: each channel honours its own loop flag in BOTH
         // link modes (Synced sets both flags together, so the shared
@@ -4955,23 +5242,68 @@ static int playback_thread_func(void *ctx_ptr) {
             // A tape that ends pauses ONLY its own channel (DAW per-track
             // transport, both link modes); the other file keeps rolling.
             // Seek/replay stays available via the channel's buttons.
-            if (eof_a) {
+            if (eof_a && !loop_a && gui_playback_publish_rf_end(ctx, 0, independent, end_token_a)) {
+                ld_loop_drain_deadline[0] = 0;
                 ctx->backfill_active_a = false;
                 atomic_store(&app->playback_channel_paused[0], true);
                 fprintf(stderr, "[PLAYBACK] CH A end of file (channel pause)\n");
             }
-            if (eof_b) {
+            if (eof_b && !loop_b && gui_playback_publish_rf_end(ctx, 1, independent, end_token_b)) {
+                ld_loop_drain_deadline[1] = 0;
                 ctx->backfill_active_b = false;
                 atomic_store(&app->playback_channel_paused[1], true);
                 fprintf(stderr, "[PLAYBACK] CH B end of file (channel pause)\n");
             }
             continue;
         }
-        // Loop channel A independently
-        if (eof_a) {
+        // Rounding a seek or a fractional sample ratio can leave one final
+        // batch outstanding for an equal-duration linked peer. Let it publish
+        // that batch before either channel rewinds. Different lengths stay
+        // independent, even if one channel is draining its tail.
+        if (independent && !separate && !scrub_a && !scrub_b &&
+            loop_a && loop_b && eof_a != eof_b &&
+            at_end_a && at_end_b &&
+            (gui_playback_ld_tail_needed(ctx, 0) || gui_playback_ld_tail_needed(ctx, 1)) &&
+            gui_playback_same_duration(atomic_load(&ctx->current_sample_a) + avail_a, rate_hz[0],
+                                       atomic_load(&ctx->current_sample_b) + avail_b, rate_hz[1])) {
+            int peer = eof_a ? 1 : 0;
+            uint64_t next = ((uint64_t)RAW_BUFFER_SAMPLES * rate_hz[peer] + consume_rem[peer]) / max_rate_hz;
+            if ((eof_a ? avail_b : avail_a) <= next) {
+                if (eof_a) channel_a_active = false;
+                else channel_b_active = false;
+                eof_a = eof_b = false;
+            }
+        }
+
+        const bool linked_end = !separate && eof_a && eof_b;
+        bool new_tail_a = !ld_loop_linked && eof_a && !loop_tail_a &&
+            gui_playback_start_ld_loop_tail(ctx, 0, independent, end_token_a, &ld_loop_drain_deadline[0]);
+        bool new_tail_b = !ld_loop_linked && eof_b && !loop_tail_b &&
+            gui_playback_start_ld_loop_tail(ctx, 1, independent, end_token_b, &ld_loop_drain_deadline[1]);
+        if (linked_end && (new_tail_a || new_tail_b)) {
+            ld_loop_linked = ld_loop_drain_deadline[0] || ld_loop_drain_deadline[1];
+            continue;
+        }
+        if (new_tail_a) {
+            channel_a_active = false;
+            eof_a = false;
+        }
+        if (new_tail_b) {
+            channel_b_active = false;
+            eof_b = false;
+        }
+        if (!channel_a_active && !channel_b_active) continue;
+
+        const bool linked_rewind = ld_loop_linked && linked_end;
+        if (linked_rewind && (gui_playback_transport_paused(ctx, 0) ||
+                              gui_playback_transport_paused(ctx, 1)))
+            continue;
+
+        if (eof_a && (linked_rewind || !gui_playback_transport_paused(ctx, 0))) {
+            if (loop_tail_a) gui_playback_cancel_rf_end(ctx, 0);
             fprintf(stderr, "[PLAYBACK] Channel A EOF, looping\n");
             bool loop_ok = ctx->input_is_raw[0] ? gui_playback_raw_seek(ctx, 0, 0)
-                                                : gui_playback_seek_decoder(ctx, 0, 0);
+                                                : gui_playback_seek_decoder(ctx, 0, 0, 0);
             if (loop_ok && ctx->input_is_raw[0]) {
                 ctx->decode_available_a = 0;
                 ctx->decode_pos_a = 0;
@@ -4980,18 +5312,18 @@ static int playback_thread_func(void *ctx_ptr) {
                 fprintf(stderr,"[PLAYBACK] Channel A loop seek failed\n");
                 atomic_store(&ctx->state,PLAYBACK_STATE_PAUSED); continue;
             }
-            fprintf(stderr, "[DBGA] loop store 0\n");
+            ld_loop_drain_deadline[0] = 0;
             atomic_store(&ctx->current_sample_a, 0);
             epochs[0] = atomic_fetch_add(&app->rf_stream_epoch, 1) + 1;
+            rf_discontinuity[0] = true;
             deadline_us = 0;
         }
 
-        // Loop channel B independently (a paused backfill that reaches the
-        // file end just stops the backfill instead of looping).
-        if (eof_b) {
+        if (eof_b && (linked_rewind || !gui_playback_transport_paused(ctx, 1))) {
+            if (loop_tail_b) gui_playback_cancel_rf_end(ctx, 1);
             fprintf(stderr, "[PLAYBACK] Channel B EOF, looping\n");
             bool loop_ok = ctx->input_is_raw[1] ? gui_playback_raw_seek(ctx, 1, 0)
-                                                : gui_playback_seek_decoder(ctx, 1, 0);
+                                                : gui_playback_seek_decoder(ctx, 1, 0, 0);
             if (loop_ok && ctx->input_is_raw[1]) {
                 ctx->decode_available_b = 0;
                 ctx->decode_pos_b = 0;
@@ -5000,17 +5332,26 @@ static int playback_thread_func(void *ctx_ptr) {
                 fprintf(stderr,"[PLAYBACK] Channel B loop seek failed\n");
                 atomic_store(&ctx->state,PLAYBACK_STATE_PAUSED); continue;
             }
+            ld_loop_drain_deadline[1] = 0;
             atomic_store(&ctx->current_sample_b, 0);
             epochs[1] = atomic_fetch_add(&app->rf_stream_epoch, 1) + 1;
+            rf_discontinuity[1] = true;
             deadline_us = 0;
         }
 
-        // If either channel just looped, continue to refill buffers
+        // Begin a linked lap at the same phase on both native clocks.
+        if (linked_end) consume_rem[0] = consume_rem[1] = 0;
+        // If either channel just looped, continue to refill buffers.
         if (eof_a || eof_b) {
+            ld_loop_linked = false;
             continue;
         }
 #endif
 
+        const bool live_a = channel_a_active && !scrub_a;
+        const bool live_b = channel_b_active && !scrub_b;
+        const bool playing_batch = live_a || live_b;
+        const bool master_a = live_a || (channel_a_active && !live_b);
         // Limit output to available samples
         if (channel_a_active && avail_a < samples_to_output) {
             samples_to_output = avail_a;
@@ -5051,6 +5392,7 @@ static int playback_thread_func(void *ctx_ptr) {
                     ctx->decode_pos_a += out;
                 }
 
+                gui_playback_compact_rf_buffer(ctx, ch);
                 size_t bytes = out * sizeof(int16_t);
                 buffer_id_t rf_id = ch ? BUF_CAPTURE_RF_B : BUF_CAPTURE_RF_A;
                 void *raw = bufmgr_write_begin(&app->buffers, rf_id, bytes, NULL);
@@ -5062,9 +5404,12 @@ static int playback_thread_func(void *ctx_ptr) {
                         .sample_rate_hz = (uint32_t)rate_hz[ch],
                         .start_sample = pos,
                         .epoch = epochs[ch],
+                        .discontinuity = rf_discontinuity[ch],
+                        .preview_only = ch ? scrub_b : scrub_a,
                     };
                     if (gui_extract_stamp_playback_channel(ch, &info, out)) {
                         bufmgr_write_end(&app->buffers, rf_id, bytes);
+                        rf_discontinuity[ch] = false;
                     } else {
                         fprintf(stderr, "[PLAYBACK] RF stamp queue full; CH %c block discarded\n",
                                 ch ? 'B' : 'A');
@@ -5082,7 +5427,7 @@ static int playback_thread_func(void *ctx_ptr) {
                                  atomic_load(&ctx->current_sample_a) + out);
                 }
             }
-            if (channel_a_active) {
+            if (master_a) {
                 atomic_store(&ctx->current_sample, atomic_load(&ctx->current_sample_a));
             } else if (channel_b_active) {
                 atomic_store(&ctx->current_sample, atomic_load(&ctx->current_sample_b));
@@ -5091,7 +5436,7 @@ static int playback_thread_func(void *ctx_ptr) {
 
 #if LIBFLAC_ENABLED == 1
             // Position-synced monitor audio (unchanged: follows the playhead)
-            gui_playback_audio_feed(ctx);
+            if (playing_batch) gui_playback_audio_feed(ctx);
 #endif
 
             batch_count++;
@@ -5099,9 +5444,7 @@ static int playback_thread_func(void *ctx_ptr) {
             // Pacing: the batch axis is RAW_BUFFER_SAMPLES ticks of the
             // faster file's clock (the realtime rate).
             playback_speed_t speed = atomic_load(&ctx->speed);
-            bool backfilling = atomic_load(&ctx->state) == PLAYBACK_STATE_PAUSED &&
-                               (ctx->backfill_active_a || ctx->backfill_active_b);
-            if (speed == PLAYBACK_SPEED_MAX || backfilling) deadline_us = 0;
+            if (speed == PLAYBACK_SPEED_MAX || !playing_batch) deadline_us = 0;
             else {
                 float multiplier = speed_multipliers[speed];
                 if (multiplier > 0) {
@@ -5139,25 +5482,8 @@ static int playback_thread_func(void *ctx_ptr) {
             memset(buf_b, 0, samples_to_output * sizeof(int16_t));
         }
 
-        // Compact decode buffers if needed (shift remaining data to start)
-        if (channel_a_active && ctx->decode_pos_a > ctx->decode_buf_size / 2) {
-            size_t remaining = ctx->decode_available_a - ctx->decode_pos_a;
-            if (remaining > 0) {
-                memmove(ctx->decode_buf_a, ctx->decode_buf_a + ctx->decode_pos_a,
-                        remaining * sizeof(int16_t));
-            }
-            ctx->decode_available_a = remaining;
-            ctx->decode_pos_a = 0;
-        }
-        if (channel_b_active && ctx->decode_pos_b > ctx->decode_buf_size / 2) {
-            size_t remaining = ctx->decode_available_b - ctx->decode_pos_b;
-            if (remaining > 0) {
-                memmove(ctx->decode_buf_b, ctx->decode_buf_b + ctx->decode_pos_b,
-                        remaining * sizeof(int16_t));
-            }
-            ctx->decode_available_b = remaining;
-            ctx->decode_pos_b = 0;
-        }
+        if (channel_a_active) gui_playback_compact_rf_buffer(ctx, 0);
+        if (channel_b_active) gui_playback_compact_rf_buffer(ctx, 1);
 
         // Encode decoded samples to raw 32-bit format and write to BUF_CAPTURE_RF
         // The extraction thread will read this, update statistics, display, CVBS, and recording
@@ -5173,14 +5499,20 @@ static int playback_thread_func(void *ctx_ptr) {
             }
             gui_rf_block_info_t info[2] = {
                 {.sample_rate_hz = atomic_load(&app->rf_source_rate_hz[0]),
-                 .start_sample = atomic_load(&ctx->current_sample_a), .epoch = epochs[0]},
+                 .start_sample = atomic_load(&ctx->current_sample_a), .epoch = epochs[0],
+                 .discontinuity = channel_a_active && rf_discontinuity[0],
+                  .preview_only = scrub_a},
                 {.sample_rate_hz = atomic_load(&app->rf_source_rate_hz[1]),
-                 .start_sample = atomic_load(&ctx->current_sample_b), .epoch = epochs[1]}
+                 .start_sample = atomic_load(&ctx->current_sample_b), .epoch = epochs[1],
+                 .discontinuity = channel_b_active && rf_discontinuity[1],
+                  .preview_only = scrub_b}
             };
             size_t counts[2] = {channel_a_active ? samples_to_output : 0,
                                 channel_b_active ? samples_to_output : 0};
             if (gui_extract_stamp_playback(info, counts)) {
                 bufmgr_write_end(&app->buffers, BUF_CAPTURE_RF, RAW_BUFFER_BYTES);
+                if (counts[0]) rf_discontinuity[0] = false;
+                if (counts[1]) rf_discontinuity[1] = false;
             } else {
                 fprintf(stderr, "[PLAYBACK] RF stamp queue full; uncommitted block discarded\n");
             }
@@ -5195,14 +5527,13 @@ static int playback_thread_func(void *ctx_ptr) {
         // newly published length must not turn an EOF position into zero.
         if (channel_a_active) {
             uint64_t next_a = atomic_load(&ctx->current_sample_a) + (uint64_t)samples_to_output;
-            fprintf(stderr, "[DBGA] output store %llu (state=%d)\n", (unsigned long long)next_a, (int)atomic_load(&ctx->state));
             atomic_store(&ctx->current_sample_a, next_a);
         }
         if (channel_b_active) {
             uint64_t next_b = atomic_load(&ctx->current_sample_b) + (uint64_t)samples_to_output;
             atomic_store(&ctx->current_sample_b, next_b);
         }
-        if (channel_a_active) {
+        if (master_a) {
             atomic_store(&ctx->current_sample, atomic_load(&ctx->current_sample_a));
         } else if (channel_b_active) {
             atomic_store(&ctx->current_sample, atomic_load(&ctx->current_sample_b));
@@ -5215,7 +5546,7 @@ static int playback_thread_func(void *ctx_ptr) {
         // Position-synced monitor audio (the drag-and-drop source): follows
         // the playhead through seeks/loops/speed changes; a jump flushes the
         // monitor queue (see the drag-and-drop section above).
-        gui_playback_audio_feed(ctx);
+        if (playing_batch) gui_playback_audio_feed(ctx);
 #endif
 
         batch_count++;
@@ -5223,9 +5554,7 @@ static int playback_thread_func(void *ctx_ptr) {
         // Accumulate an absolute source-sample clock. A fractional millisecond
         // block (80 MHz) retains its duration; speed/pause/seek changes re-anchor.
         playback_speed_t speed = atomic_load(&ctx->speed);
-        bool backfilling = atomic_load(&ctx->state) == PLAYBACK_STATE_PAUSED &&
-                           (ctx->backfill_active_a || ctx->backfill_active_b);
-        if (speed == PLAYBACK_SPEED_MAX || backfilling) deadline_us = 0;
+        if (speed == PLAYBACK_SPEED_MAX || !playing_batch) deadline_us = 0;
         else {
             float multiplier = speed_multipliers[speed];
             if (multiplier > 0) {
@@ -5462,6 +5791,7 @@ static void gui_playback_retire_context(void) {
     // snapshots; join before releasing the active playback context.
     gui_playback_analysis_shutdown(&s_analysis[0]);
     gui_playback_analysis_shutdown(&s_analysis[1]);
+    gui_playback_rawwin_shutdown_all();
 #endif
     gui_playback_release_context(s_playback);
     if (s_playback != &s_idle_playback) {
@@ -5538,6 +5868,7 @@ static bool gui_playback_open_native_flac(playback_ctx_t *ctx, int channel, cons
     }
 
     FLAC__stream_decoder_set_md5_checking(*decoder, false);
+    FLAC__stream_decoder_set_metadata_respond(*decoder, FLAC__METADATA_TYPE_VORBIS_COMMENT);
 
     // Unknown STREAMINFO total removes finalized RF/provisional endpoint
     // clamps while the UI independently tracks the resolved true length.
@@ -5571,6 +5902,11 @@ static bool gui_playback_open_native_flac(playback_ctx_t *ctx, int channel, cons
         snprintf(err, err_len, "FLAC has %u channels (expected mono)", stream->channels);
         return false;
     }
+    // An unfinalized capture may still have only the generated name.
+    uint32_t hifi_rate = gui_playback_hifi_rf_filename_rate(path, "flac");
+    if (info->bits_per_sample == 16 && hifi_rate && info->sample_rate == hifi_rate / 1000u) {
+        ctx->conv16_state[channel] = PLAYBACK_CONV16_SHIFT4;
+    }
     if (cancel && atomic_load(cancel)) {
         snprintf(err, err_len, "cancelled");
         return false;
@@ -5595,6 +5931,7 @@ static bool gui_playback_prepare_raw(playback_ctx_t *ctx, int channel, const cha
     if (channel) ctx->file_b = r->file;
     else ctx->file_a = r->file;
     ctx->input_is_raw[channel] = true;
+    if (r->hifi_rf_pcm16) ctx->conv16_state[channel] = PLAYBACK_CONV16_SHIFT4;
     ctx->channel_rate_hz[channel] = info->real_sample_rate_hz;
     fprintf(stderr,
             "[PLAYBACK] File %c (%s): header rate=%u Hz, %u-bit, total=%" PRIu64
@@ -5672,19 +6009,18 @@ static bool gui_playback_prepare_ogg(playback_ctx_t *ctx, int channel, const cha
 }
 #endif // LIBFLAC_ENABLED
 
-static int gui_playback_prepare(playback_ctx_t *ctx, gui_app_t *app,
+static int gui_playback_prepare(playback_ctx_t *ctx, const char *audio_path,
                                 const char *file_a, const char *file_b,
                                 const atomic_bool *cancel) {
     if (!ctx || (!file_a && !file_b) || (cancel && atomic_load(cancel))) return -1;
 #if LIBFLAC_ENABLED != 1
-    (void)app; (void)cancel;
+    (void)audio_path;
     return -1;
 #else
     fprintf(stderr, "[PLAYBACK] Starting playback\n");
     if (file_a) fprintf(stderr, "[PLAYBACK]   Channel A: %s\n", file_a);
     if (file_b) fprintf(stderr, "[PLAYBACK]   Channel B: %s\n", file_b);
 
-    ctx->app = app;
     if ((file_a && strlen(file_a) >= sizeof(ctx->info_a.filepath)) ||
         (file_b && strlen(file_b) >= sizeof(ctx->info_b.filepath))) return -1;
 
@@ -5795,19 +6131,20 @@ static int gui_playback_prepare(playback_ctx_t *ctx, gui_app_t *app,
     // Drag-and-drop audio source (settings.playback_audio_file): opened
     // off-thread with the channels. A failure is non-fatal (playback works
     // without the monitor audio); the error names the file + reason.
-    if (app->settings.playback_audio_file[0]) {
+    if (cancel && atomic_load(cancel)) return -1;
+    if (audio_path && audio_path[0]) {
         char audio_err[192] = {0};
-        ctx->audio = gui_playback_audio_open(app->settings.playback_audio_file,
+        ctx->audio = gui_playback_audio_open(audio_path,
                                              audio_err, sizeof(audio_err));
         if (ctx->audio) {
             fprintf(stderr,
                     "[PLAYBACK] Audio source: %u Hz, %u ch, %u-bit, %" PRIu64 " frames (%s)\n",
                     ctx->audio->rate_hz, ctx->audio->channels, ctx->audio->bits,
-                    ctx->audio->total_frames, app->settings.playback_audio_file);
+                    ctx->audio->total_frames, audio_path);
         } else {
             fprintf(stderr, "[PLAYBACK] Audio source unavailable: %s (%s)\n",
                     audio_err[0] ? audio_err : "open failed",
-                    app->settings.playback_audio_file);
+                    audio_path);
         }
     }
 
@@ -5817,23 +6154,13 @@ static int gui_playback_prepare(playback_ctx_t *ctx, gui_app_t *app,
 #endif
 }
 
-static int gui_playback_commit(gui_app_t *app, playback_ctx_t *prepared) {
-#if LIBFLAC_ENABLED == 1
-    // The private loader may have completed several UI frames ago. Reject an
-    // observed path/held-file change before cached lengths become active.
-    if ((prepared->info_a.valid && !gui_playback_loaded_file_matches(prepared, 0)) ||
-        (prepared->info_b.valid && !gui_playback_loaded_file_matches(prepared, 1))) {
-        gui_playback_release_context(prepared);
-        free(prepared);
-        gui_app_set_status(app, "Playback file changed while loading");
-        return -1;
-    }
-#endif
+static int gui_playback_commit_prepared(gui_app_t *app, playback_ctx_t *prepared) {
+    prepared->app = app;
     if (gui_playback_is_running(app)) gui_playback_stop(app);
     gui_playback_retire_context();
     s_playback = prepared;
 #if LIBFLAC_ENABLED == 1
-    // The loader has joined. Playback no longer belongs to its cancel job.
+    // Active playback no longer belongs to the loader's cancel job.
     s_playback->io_a.cancel = NULL;
     s_playback->io_b.cancel = NULL;
 #endif
@@ -5902,6 +6229,8 @@ static int gui_playback_commit(gui_app_t *app, playback_ctx_t *prepared) {
     // lands in the 12-bit container.
     atomic_store(&app->rf_display_full_scale[0], 2048);
     atomic_store(&app->rf_display_full_scale[1], 2048);
+    atomic_store(&app->rf_clip_rail_clamped[0], false);
+    atomic_store(&app->rf_clip_rail_clamped[1], false);
     // Independent mixed-rate mode (user request 2026-11-03: "Player should
     // run files independently"): both files with RESOLVED, DIFFERENT rates
     // run as per-channel FIFOs at their own true clocks, so the RF Preview
@@ -5915,7 +6244,28 @@ static int gui_playback_commit(gui_app_t *app, playback_ctx_t *prepared) {
     atomic_store(&app->playback_independent_mode, mixed_rate);
     atomic_store(&app->playback_channel_paused[0], false);
     atomic_store(&app->playback_channel_paused[1], false);
-    atomic_store(&app->playback_link_separate, false);
+    // Files of different duration are different recordings (harrypm
+    // 2026-11-28: "if duration not equal independent channel play/pause
+    // applies separately"): start with Link: Separate so each file's
+    // Play/Pause and Loop act on that file only. One capture's A/B pair has
+    // the same length and keeps the shared transport. Unknown length
+    // (0 samples / unresolved rate) keeps Synced. The Link toggle overrides.
+    bool other_length = false;
+    double dur_a = 0.0, dur_b = 0.0;
+    if (s_playback->file_a && s_playback->file_b &&
+        s_playback->info_a.total_samples && s_playback->info_b.total_samples) {
+        if (rate_a_hz > 0.0 && rate_b_hz > 0.0) {
+            dur_a = (double)s_playback->info_a.total_samples / rate_a_hz;
+            dur_b = (double)s_playback->info_b.total_samples / rate_b_hz;
+            other_length = fabs(dur_a - dur_b) > 0.1;   // > 0.1 s apart
+        } else {
+            other_length = s_playback->info_a.total_samples != s_playback->info_b.total_samples;
+        }
+    }
+    atomic_store(&app->playback_link_separate, other_length);
+    if (other_length)
+        fprintf(stderr, "[PLAYBACK] Link mode: SEPARATE (A %.2f s, B %.2f s: different durations)\n",
+                dur_a, dur_b);
     if (mixed_rate) {
         fprintf(stderr, "[PLAYBACK] Independent mixed-rate mode: A=%.0fHz B=%.0fHz "
                 "(per-channel FIFOs, per-channel preview)\n", rate_a_hz, rate_b_hz);
@@ -5960,10 +6310,14 @@ static int gui_playback_commit(gui_app_t *app, playback_ctx_t *prepared) {
     atomic_store(&s_playback->loop_enabled, true);  // Loop by default
     atomic_store(&s_playback->channel_loop[0], true);
     atomic_store(&s_playback->channel_loop[1], true);
-    atomic_store(&s_playback->seek_requested_a, false);
-    atomic_store(&s_playback->seek_requested_b, false);
-    atomic_store(&s_playback->seek_target_a, 0);
-    atomic_store(&s_playback->seek_target_b, 0);
+    atomic_store(&s_playback->pending_seek[0], PLAYBACK_NO_SEEK);
+    atomic_store(&s_playback->pending_seek[1], PLAYBACK_NO_SEEK);
+    atomic_store(&s_playback->cue_sample[0], PLAYBACK_NO_SEEK);
+    atomic_store(&s_playback->cue_sample[1], PLAYBACK_NO_SEEK);
+    atomic_store(&s_playback->pending_step[0], PLAYBACK_NO_SEEK);
+    atomic_store(&s_playback->pending_step[1], PLAYBACK_NO_SEEK);
+    atomic_store(&s_measured_lines[0], 0);   // a new session: measure again
+    atomic_store(&s_measured_lines[1], 0);
     atomic_store(&s_playback->current_sample, 0);
     atomic_store(&s_playback->current_sample_a, 0);
     atomic_store(&s_playback->current_sample_b, 0);
@@ -6031,11 +6385,26 @@ static void gui_playback_format_start_error(const playback_ctx_t *ctx,
         snprintf(message, capacity, "Playback failed to start");
 }
 
+static int gui_playback_commit(gui_app_t *app, playback_ctx_t *prepared) {
+#if LIBFLAC_ENABLED == 1
+    // The private loader may have completed several UI frames ago. Reject an
+    // observed path/held-file change before cached lengths become active.
+    if ((prepared->info_a.valid && !gui_playback_loaded_file_matches(prepared, 0)) ||
+        (prepared->info_b.valid && !gui_playback_loaded_file_matches(prepared, 1))) {
+        gui_playback_release_context(prepared);
+        free(prepared);
+        gui_app_set_status(app, "Playback file changed while loading");
+        return -1;
+    }
+#endif
+    return gui_playback_commit_prepared(app, prepared);
+}
+
 int gui_playback_start(gui_app_t *app, const char *file_a, const char *file_b) {
-    if (!app || s_playback_start.pending || (!file_a && !file_b)) return -1;
+    if (!app || s_playback_start || (!file_a && !file_b)) return -1;
     playback_ctx_t *prepared = calloc(1, sizeof(*prepared));
     if (!prepared) return -1;
-    if (gui_playback_prepare(prepared, app, file_a, file_b, NULL) != 0) {
+    if (gui_playback_prepare(prepared, app->settings.playback_audio_file, file_a, file_b, NULL) != 0) {
         char message[256];
         gui_playback_format_start_error(prepared, message, sizeof(message));
         gui_playback_release_context(prepared); free(prepared);
@@ -6044,79 +6413,236 @@ int gui_playback_start(gui_app_t *app, const char *file_a, const char *file_b) {
     return gui_playback_commit(app, prepared);
 }
 
-static int gui_playback_prepare_thread(void *unused) {
-    (void)unused;
-    thrd_set_priority(THRD_PRIORITY_NORMAL);
-    playback_ctx_t *ctx = s_playback_start.prepared;
-    s_playback_start.result = gui_playback_prepare(ctx, ctx->app,
-        ctx->info_a.filepath[0] ? ctx->info_a.filepath : NULL,
-        ctx->info_b.filepath[0] ? ctx->info_b.filepath : NULL,
-        &s_playback_start.cancel);
-    atomic_store(&s_playback_start.done, true);
+static int gui_playback_prepare_thread(void *opaque) {
+    playback_load_job_t *job = opaque;
+    playback_ctx_t *ctx = job->prepared;
+    const bool classifying = job->drop_count != 0;
+    if (classifying) {
+#if LIBFLAC_ENABLED == 1
+        gui_playback_classify_job(job);
+#endif
+        // Classification owns no readers after it returns. Release the worker
+        // slot before publishing the drop so playback can queue preparation.
+        atomic_fetch_sub(&s_playback_load_workers, 1);
+    } else {
+        const char *file_a = job->files[0][0] ? job->files[0] : NULL;
+        const char *file_b = job->files[1][0] ? job->files[1] : NULL;
+        job->result = gui_playback_prepare(ctx, job->files[2], file_a, file_b, &job->cancel);
+    }
+
+    // The UI requests the final identity check after observing preparation.
+    // File identity checks can read the filesystem too, so both checks run here.
+    int next = !classifying && job->result == 0 ? PLAYBACK_LOAD_PREPARED : PLAYBACK_LOAD_DONE;
+    int expected = PLAYBACK_LOAD_PREPARING;
+    atomic_compare_exchange_strong(&job->state, &expected, next);
+
+    for (;;) {
+        int state = atomic_load(&job->state);
+        if (state == PLAYBACK_LOAD_VERIFY) {
+#if LIBFLAC_ENABLED == 1
+            if ((ctx->info_a.valid && !gui_playback_loaded_file_matches(ctx, 0)) ||
+                (ctx->info_b.valid && !gui_playback_loaded_file_matches(ctx, 1))) {
+                job->result = -1;
+            }
+#endif
+            expected = PLAYBACK_LOAD_VERIFY;
+            atomic_compare_exchange_strong(&job->state, &expected, PLAYBACK_LOAD_DONE);
+        } else if (state == PLAYBACK_LOAD_DISCARD) {
+            gui_playback_release_context(ctx);
+            free(ctx);
+            break;
+        } else if (state == PLAYBACK_LOAD_ACCEPT) {
+            break;
+        } else {
+            thrd_sleep_ms(1);
+        }
+    }
+    free(job->drop_paths);
+    free(job);
+    if (!classifying) atomic_fetch_sub(&s_playback_load_workers, 1);
     return 0;
 }
 
 bool gui_playback_is_starting(gui_app_t *app) {
     (void)app;
-    return s_playback_start.pending;
+    return s_playback_start != NULL;
+}
+
+static bool gui_playback_queue_load(gui_app_t *app, playback_load_job_t *job) {
+    if (!job->drop_count) job->prepared = calloc(1, sizeof(*job->prepared));
+    if (job->drop_count || job->prepared) {
+        thrd_t thread;
+        atomic_init(&job->state, PLAYBACK_LOAD_PREPARING);
+        atomic_init(&job->cancel, false);
+        atomic_fetch_add(&s_playback_load_workers, 1);
+        if (thrd_create_with_priority(&thread, gui_playback_prepare_thread,
+                                      job, THRD_PRIORITY_NORMAL) == thrd_success) {
+            thrd_detach(thread);
+            s_playback_start = job;
+            gui_app_set_status(app, "Loading playback...");
+            return true;
+        }
+        atomic_fetch_sub(&s_playback_load_workers, 1);
+    }
+    free(job->prepared);
+    free(job->drop_paths);
+    free(job);
+    gui_app_set_status(app, "Failed to start playback loader");
+    return false;
+}
+
+static playback_load_job_t *gui_playback_new_load(gui_app_t *app) {
+    // A cancelled request can still be inside an OS file call. Bound the
+    // number of outstanding workers while allowing a different path to retry.
+    if (atomic_load(&s_playback_load_workers) >= 4) {
+        gui_app_set_status(app, "Playback readers are waiting for the filesystem");
+        return NULL;
+    }
+    playback_load_job_t *job = calloc(1, sizeof(*job));
+    if (!job) {
+        gui_app_set_status(app, "Failed to allocate playback loader");
+        return NULL;
+    }
+    snprintf(job->files[0], sizeof(job->files[0]), "%s", app->settings.playback_file_a);
+    snprintf(job->files[1], sizeof(job->files[1]), "%s", app->settings.playback_file_b);
+    snprintf(job->files[2], sizeof(job->files[2]), "%s", app->settings.playback_audio_file);
+    return job;
 }
 
 int gui_playback_start_async(gui_app_t *app, const char *file_a, const char *file_b) {
-    if (!app || s_playback_start.pending || app->is_capturing || (!file_a && !file_b)) return -1;
+    if (!app || s_playback_start || app->is_capturing || (!file_a && !file_b)) return -1;
     if ((file_a && strlen(file_a) >= FILE_PATH_MAX) ||
         (file_b && strlen(file_b) >= FILE_PATH_MAX)) {
-        gui_app_set_status(app, "Playback path is too long"); return -1;
-    }
-    playback_ctx_t *ctx = calloc(1, sizeof(*ctx));
-    if (!ctx) { gui_app_set_status(app, "Failed to allocate playback loader"); return -1; }
-    ctx->app = app;
-    if (file_a) snprintf(ctx->info_a.filepath, sizeof(ctx->info_a.filepath), "%s", file_a);
-    if (file_b) snprintf(ctx->info_b.filepath, sizeof(ctx->info_b.filepath), "%s", file_b);
-    s_playback_start.prepared = ctx;
-    atomic_store(&s_playback_start.done, false);
-    atomic_store(&s_playback_start.cancel, false);
-    s_playback_start.pending = true;
-    if (thrd_create_with_priority(&s_playback_start.thread, gui_playback_prepare_thread,
-                                  NULL, THRD_PRIORITY_NORMAL) != thrd_success) {
-        s_playback_start.pending = false; s_playback_start.prepared = NULL;
-        free(ctx); gui_app_set_status(app, "Failed to start playback loader"); return -1;
-    }
-    gui_app_set_status(app, "Loading playback...");
-    return 0;
-}
-
-void gui_playback_cancel_start(gui_app_t *app) {
-    if (!s_playback_start.pending) return;
-    atomic_store(&s_playback_start.cancel, true);
-    if (app) gui_app_set_status(app, "Cancelling playback load...");
-}
-
-int gui_playback_poll_start(gui_app_t *app) {
-    gui_playback_poll_index();
-    if (!s_playback_start.pending || !atomic_load(&s_playback_start.done)) return 0;
-    thrd_join(s_playback_start.thread, NULL);
-    playback_ctx_t *prepared = s_playback_start.prepared;
-    bool cancelled = atomic_load(&s_playback_start.cancel);
-    int result = s_playback_start.result;
-    s_playback_start.pending = false; s_playback_start.prepared = NULL;
-    if (cancelled || result != 0) {
-        char message[256];
-        gui_playback_format_start_error(prepared, message, sizeof(message));
-        gui_playback_release_context(prepared); free(prepared);
-        gui_app_set_status(app, cancelled ? "Playback load cancelled" : message);
+        gui_app_set_status(app, "Playback path is too long");
         return -1;
     }
-    return gui_playback_commit(app, prepared) == 0 ? 1 : -1;
+
+    playback_load_job_t *job = gui_playback_new_load(app);
+    if (!job) return -1;
+    snprintf(job->files[0], sizeof(job->files[0]), "%s", file_a ? file_a : "");
+    snprintf(job->files[1], sizeof(job->files[1]), "%s", file_b ? file_b : "");
+    return gui_playback_queue_load(app, job) ? 0 : -1;
+}
+
+bool gui_playback_handle_dropped_files(gui_app_t *app, const char *const *paths,
+                                       size_t count, float point_x, float point_y) {
+    if (!app || !paths || count == 0) return false;
+#if LIBFLAC_ENABLED == 1
+    if (s_playback_start) {
+        gui_app_set_status(app, "Playback is still loading - wait for it to finish");
+        return false;
+    }
+    playback_load_job_t *job = gui_playback_new_load(app);
+    if (!job) return false;
+    job->drop_paths = calloc(count, sizeof(*job->drop_paths));
+    if (!job->drop_paths) {
+        free(job);
+        gui_app_set_status(app, "Failed to allocate playback paths");
+        return false;
+    }
+    job->drop_count = count;
+    job->drop_zone = gui_playback_drop_zone(app, (Vector2){point_x, point_y});
+    for (size_t i = 0; i < count; i++) {
+        if (paths[i] && strlen(paths[i]) < sizeof(*job->drop_paths)) {
+            snprintf(job->drop_paths[i], sizeof(*job->drop_paths), "%s", paths[i]);
+        }
+    }
+    return gui_playback_queue_load(app, job);
+#else
+    (void)point_x; (void)point_y;
+    gui_app_set_status(app, "Playback drag-and-drop needs FLAC support (not compiled in)");
+    return false;
+#endif
+}
+
+static bool gui_playback_apply_drop(gui_app_t *app, const playback_load_job_t *job) {
+    if (!job->drop_picked[0] && !job->drop_picked[1] && !job->drop_picked[2]) {
+        gui_app_set_status(app, "No playable files in the drop (see the log)");
+        return false;
+    }
+    if (job->drop_picked[0]) {
+        snprintf(app->settings.playback_file_a, sizeof(app->settings.playback_file_a), "%s", job->files[0]);
+    }
+    if (job->drop_picked[1]) {
+        snprintf(app->settings.playback_file_b, sizeof(app->settings.playback_file_b), "%s", job->files[1]);
+    }
+    if (job->drop_picked[2]) {
+        snprintf(app->settings.playback_audio_file, sizeof(app->settings.playback_audio_file), "%s", job->files[2]);
+    }
+    gui_settings_save(&app->settings);
+    fprintf(stderr, "[PLAYBACK] Drop: zone=%c A=%s B=%s audio=%s (%zu rejected, %zu extra)\n",
+            job->drop_zone == 0 ? 'A' : 'B',
+            app->settings.playback_file_a[0] ? app->settings.playback_file_a : "(keep)",
+            app->settings.playback_file_b[0] ? app->settings.playback_file_b : "(keep)",
+            app->settings.playback_audio_file[0] ? app->settings.playback_audio_file : "(none)",
+            job->drop_rejected, job->drop_extras);
+
+    for (int i = 0; i < app->device_count; i++) {
+        if (app->devices[i].type == DEVICE_TYPE_PLAYBACK) {
+            if (app->is_capturing || gui_playback_is_running(app)) gui_app_stop_capture(app);
+            app->selected_device = i;
+            return true;
+        }
+    }
+    gui_app_set_status(app, "No playback device available");
+    return false;
 }
 
 void gui_playback_finish_start(gui_app_t *app) {
     (void)app;
-    if (!s_playback_start.pending) return;
-    atomic_store(&s_playback_start.cancel, true);
-    thrd_join(s_playback_start.thread, NULL);
-    gui_playback_release_context(s_playback_start.prepared);
-    free(s_playback_start.prepared);
-    s_playback_start.prepared = NULL; s_playback_start.pending = false;
+    playback_load_job_t *job = s_playback_start;
+    if (!job) return;
+    s_playback_start = NULL;
+    atomic_store(&job->cancel, true);
+    atomic_store(&job->state, PLAYBACK_LOAD_DISCARD);
+}
+
+bool gui_playback_has_load_workers(void) {
+    return atomic_load(&s_playback_load_workers) != 0;
+}
+
+void gui_playback_cancel_start(gui_app_t *app) {
+    if (!s_playback_start) return;
+    gui_playback_finish_start(app);
+    if (app) gui_app_set_status(app, "Playback load cancelled");
+}
+
+int gui_playback_poll_start(gui_app_t *app) {
+    gui_playback_poll_index();
+    playback_load_job_t *job = s_playback_start;
+    if (!job) return 0;
+
+    int state = atomic_load(&job->state);
+    if (state == PLAYBACK_LOAD_PREPARED) {
+        atomic_store(&job->state, PLAYBACK_LOAD_VERIFY);
+        return 0;
+    }
+    if (state != PLAYBACK_LOAD_DONE) return 0;
+
+    s_playback_start = NULL;
+    if (job->drop_count) {
+        bool applied = gui_playback_apply_drop(app, job);
+        atomic_store(&job->state, PLAYBACK_LOAD_DISCARD);
+        if (!applied) return -1;
+        if (!app->settings.playback_file_a[0] && !app->settings.playback_file_b[0]) {
+            gui_app_set_status(app, "Audio loaded - drop RF files on a channel panel to play");
+            return -1;
+        }
+        // Keep normal capture dispatch, including forwarding remote starts.
+        return gui_app_start_capture(app) == 0 && gui_playback_is_starting(app) ? 0 : -1;
+    }
+
+    playback_ctx_t *prepared = job->prepared;
+    if (job->result != 0) {
+        char message[256];
+        gui_playback_format_start_error(prepared, message, sizeof(message));
+        atomic_store(&job->state, PLAYBACK_LOAD_DISCARD);
+        gui_app_set_status(app, message);
+        return -1;
+    }
+
+    atomic_store(&job->state, PLAYBACK_LOAD_ACCEPT);
+    return gui_playback_commit_prepared(app, prepared) == 0 ? 1 : -1;
 }
 
 void gui_playback_stop(gui_app_t *app) {
@@ -6210,6 +6736,8 @@ void gui_playback_pause(gui_app_t *app) {
     (void)app;
     if (atomic_load(&s_playback->state) == PLAYBACK_STATE_PLAYING) {
         atomic_store(&s_playback->state, PLAYBACK_STATE_PAUSED);
+        gui_playback_cancel_rf_end(s_playback, 0);
+        gui_playback_cancel_rf_end(s_playback, 1);
     }
 }
 
@@ -6258,13 +6786,34 @@ void gui_playback_seek_sample_channel(gui_app_t *app, int channel, uint64_t samp
     if (sample >= total_samples) {
         sample = total_samples - 1;
     }
-    if (channel_b) {
-        atomic_store(&s_playback->seek_target_b, sample);
-        atomic_store(&s_playback->seek_requested_b, true);
-    } else {
-        atomic_store(&s_playback->seek_target_a, sample);
-        atomic_store(&s_playback->seek_requested_a, true);
+    atomic_store(&s_playback->pending_seek[channel_b], sample);
+}
+
+bool gui_playback_display_hold_channel(gui_app_t *app, int channel) {
+    (void)app;
+    const int c = channel == 1 ? 1 : 0;
+    if (atomic_load(&s_playback->pending_step[c]) != PLAYBACK_NO_SEEK) return true;
+    if (atomic_load(&s_playback->step_lead_in[c])) return true;
+    return get_time_ms() < atomic_load(&s_playback->step_hold_until_ms[c]);
+}
+
+void gui_playback_refresh_channel(gui_app_t *app, int channel) {
+    // A step to the cue itself is never a forward hop (step > at), so it
+    // seeks with the short step lead-in and lands on the same frame.
+    gui_playback_step_sample_channel(app, channel, gui_playback_get_cue_samples_channel(app, channel));
+}
+
+void gui_playback_step_sample_channel(gui_app_t *app, int channel, uint64_t sample) {
+    (void)app;
+    bool channel_b = (channel == 1);
+    uint64_t total_samples = channel_b ? s_playback->info_b.total_samples : s_playback->info_a.total_samples;
+    if (total_samples == 0) {
+        return;
     }
+    if (sample >= total_samples) {
+        sample = total_samples - 1;
+    }
+    atomic_store(&s_playback->pending_step[channel_b], sample);
 }
 
 void gui_playback_seek_sample(gui_app_t *app, uint64_t sample) {
@@ -6275,6 +6824,19 @@ void gui_playback_seek_sample(gui_app_t *app, uint64_t sample) {
     if (s_playback->info_b.total_samples > 0) {
         gui_playback_seek_sample_channel(app, 1, sample);
     }
+}
+
+uint64_t gui_playback_get_cue_samples_channel(gui_app_t *app, int channel) {
+    // Paused: where the user put the playhead (a queued seek, else the cue),
+    // not the preroll that is still running up to it.
+    const int c = channel == 1 ? 1 : 0;
+    if (s_playback->app && gui_playback_transport_paused(s_playback, c)) {
+        uint64_t want = atomic_load(&s_playback->pending_seek[c]);
+        if (want == PLAYBACK_NO_SEEK) want = atomic_load(&s_playback->pending_step[c]);
+        if (want == PLAYBACK_NO_SEEK) want = atomic_load(&s_playback->cue_sample[c]);
+        if (want != PLAYBACK_NO_SEEK) return want;
+    }
+    return gui_playback_get_position_samples_channel(app, channel);
 }
 
 uint64_t gui_playback_get_position_samples_channel(gui_app_t *app, int channel) {
@@ -6366,57 +6928,25 @@ bool gui_playback_get_file_info_b(gui_app_t *app, playback_file_info_t *info) {
     return s_playback->info_b.valid;
 }
 
-// --- Selected playback file info (idle readout support) ---
-// While playback runs, the live file info is authoritative. When idle, the
-// file selected in settings is validated once per path change and cached, so
-// per-frame UI readout calls stay cheap. The cache does not watch for on-disk
-// changes to the same path; re-selecting the file refreshes it.
-typedef struct {
-    char path[FILE_PATH_MAX];
-    playback_file_info_t info;
-    bool cached;
-} playback_selected_cache_t;
-
-static playback_selected_cache_t s_selected_cache[2] = {0};
-
+// UI getters never probe files. Keep the last loaded timeline for the same
+// selection after Stop; an unprobed path gets its metadata when loaded.
 bool gui_playback_get_selected_file_info(gui_app_t *app, int channel, playback_file_info_t *info) {
-    if (!app || !info) return false;
-    if (channel != 0 && channel != 1) return false;
+    if (!app || !info || (channel != 0 && channel != 1)) return false;
     memset(info, 0, sizeof(*info));
 
-    // Live playback info when this channel is actually playing.
-    if (gui_playback_is_running(app)) {
-        playback_file_info_t live = {0};
-        bool ok = (channel == 0)
-            ? gui_playback_get_file_info_a(app, &live)
-            : gui_playback_get_file_info_b(app, &live);
-        if (ok && live.valid) {
-            *info = live;
-            return true;
-        }
-    }
-
-    const char *path = (channel == 0) ? app->settings.playback_file_a
-                                      : app->settings.playback_file_b;
-    if (!path || path[0] == '\0') {
+    const playback_file_info_t *loaded = channel == 0 ? &s_playback->info_a : &s_playback->info_b;
+    const char *path = channel == 0 ? app->settings.playback_file_a : app->settings.playback_file_b;
+    if (!loaded->valid || (!gui_playback_is_running(app) && strcmp(path, loaded->filepath) != 0)) {
         return false;
     }
-
-    playback_selected_cache_t *cache = &s_selected_cache[channel];
-    if (!cache->cached || strncmp(cache->path, path, sizeof(cache->path)) != 0) {
-        snprintf(cache->path, sizeof(cache->path), "%s", path);
-        // validate_file fills info even when it returns false (e.g. wrong
-        // channel count), so the readout can still show bit depth / rate.
-        (void)gui_playback_validate_file(path, &cache->info);
-        cache->cached = true;
-    }
-
-    *info = cache->info;
-    return cache->info.valid;
+    *info = *loaded;
+    return true;
 }
 
 void gui_playback_set_loop(gui_app_t *app, bool loop) {
     (void)app;
+    atomic_store(&s_playback->channel_loop[0], loop);
+    atomic_store(&s_playback->channel_loop[1], loop);
     atomic_store(&s_playback->loop_enabled, loop);
 }
 
@@ -6440,6 +6970,8 @@ void gui_playback_set_link_separate(gui_app_t *app, bool separate) {
     if (current == separate) return;
     atomic_store(&app->playback_link_separate, separate);
     // Switching modes clears per-channel holds so both files start even.
+    gui_playback_cancel_rf_end(s_playback, 0);
+    gui_playback_cancel_rf_end(s_playback, 1);
     atomic_store(&app->playback_channel_paused[0], false);
     atomic_store(&app->playback_channel_paused[1], false);
     fprintf(stderr, "[PLAYBACK] Link mode: %s\n", separate ? "SEPARATE" : "SYNCED");
@@ -6455,6 +6987,8 @@ void gui_playback_toggle_pause_channel(gui_app_t *app, int channel) {
     // transport is paused resumes the transport (DAW behavior) instead of
     // toggling an invisible per-channel flag.
     if (atomic_load(&s_playback->state) == PLAYBACK_STATE_PAUSED) {
+        gui_playback_cancel_rf_end(s_playback, 0);
+        gui_playback_cancel_rf_end(s_playback, 1);
         atomic_store(&s_playback->state, PLAYBACK_STATE_PLAYING);
         atomic_store(&app->playback_channel_paused[0], false);
         atomic_store(&app->playback_channel_paused[1], false);
@@ -6467,11 +7001,14 @@ void gui_playback_toggle_pause_channel(gui_app_t *app, int channel) {
                            !atomic_load(&app->playback_channel_paused[1]);
         atomic_store(&app->playback_channel_paused[0], any_playing);
         atomic_store(&app->playback_channel_paused[1], any_playing);
+        gui_playback_cancel_rf_end(s_playback, 0);
+        gui_playback_cancel_rf_end(s_playback, 1);
         return;
     }
     // Separate link: toggle only this channel.
     bool was_paused = atomic_load(&app->playback_channel_paused[channel]);
     atomic_store(&app->playback_channel_paused[channel], !was_paused);
+    gui_playback_cancel_rf_end(s_playback, channel);
 }
 
 bool gui_playback_is_channel_paused(gui_app_t *app, int channel) {
@@ -6481,13 +7018,44 @@ bool gui_playback_is_channel_paused(gui_app_t *app, int channel) {
     return atomic_load(&app->playback_channel_paused[channel]);
 }
 
+playback_rf_end_t gui_playback_get_channel_rf_end(gui_app_t *app, int channel, uint64_t *token) {
+    if (token) *token = 0;
+    if (!app || channel < 0 || channel > 1 || gui_playback_get_state(app) != PLAYBACK_STATE_PLAYING)
+        return PLAYBACK_RF_END_NONE;
+    uint_fast64_t end = atomic_load(&s_playback->channel_rf_end[channel]);
+    if (!(end & 1u)) return PLAYBACK_RF_END_NONE;
+    int fifo = atomic_load(&app->playback_independent_mode) ? channel : -1;
+    uint64_t cursor = atomic_load(&s_playback->channel_rf_end_cursor[channel]);
+    bool ready = gui_extract_playback_stamps_forwarded(fifo) >= cursor;
+    if (end != atomic_load(&s_playback->channel_rf_end[channel])) return PLAYBACK_RF_END_NONE;
+    if (token) *token = end;
+    return ready ? PLAYBACK_RF_END_READY : PLAYBACK_RF_END_PENDING;
+}
+
+void gui_playback_set_ld_audio_channel(gui_app_t *app, int channel) {
+    if (!app || channel < -1 || channel > 1) return;
+    int previous = atomic_exchange(&s_playback->ld_audio_channel, channel + 1);
+    if (previous && previous != channel + 1 &&
+        !(atomic_load(&s_playback->ld_video_channels) & (1u << (previous - 1))))
+        gui_playback_cancel_rf_end(s_playback, previous - 1);
+}
+
+void gui_playback_set_ld_video_channels(gui_app_t *app, unsigned channels) {
+    if (app) atomic_store(&s_playback->ld_video_channels, channels & 3u);
+}
+
+void gui_playback_finish_ld_tail(gui_app_t *app, int channel, uint64_t token) {
+    uint64_t observed;
+    if (gui_playback_get_channel_rf_end(app, channel, &observed) == PLAYBACK_RF_END_READY && observed == token) {
+        uint_fast64_t expected = token;
+        atomic_compare_exchange_strong(&s_playback->channel_rf_end[channel], &expected, token - 1u);
+    }
+}
+
 void gui_playback_set_channel_loop(gui_app_t *app, int channel, bool loop) {
     if (!app || channel < 0 || channel > 1) return;
     if (!atomic_load(&app->playback_link_separate)) {
-        // Synced link: loop is a group setting - drive both channel flags
-        // (and the shared loop_enabled mirror) together.
-        atomic_store(&s_playback->channel_loop[0], loop);
-        atomic_store(&s_playback->channel_loop[1], loop);
+        // Synced link: both channels share the master loop setting.
         gui_playback_set_loop(app, loop);
         return;
     }
@@ -6521,7 +7089,11 @@ bool gui_playback_get_channel_loop(gui_app_t *app, int channel) {
  */
 #if LIBFLAC_ENABLED == 1
 
-#define PLAYBACK_ANALYSIS_SPAN_MIN_SECONDS 0.1
+// Floor below one field (16.7 / 20 ms): the Spectro panel's frame / field
+// spans (1 field .. 25 frames) are requested as they are. It was 0.1 s, which
+// silently widened a 1-field / 1-frame request to 5 fields while the panel
+// labelled and marked the short span (harrypm 2026-11-19: markers off).
+#define PLAYBACK_ANALYSIS_SPAN_MIN_SECONDS 0.005
 #define PLAYBACK_ANALYSIS_SPAN_MAX_SECONDS 60.0
 
 // Segment seektable gap (the recorder's seektable point spacing — see
@@ -6586,6 +7158,10 @@ static FLAC__StreamDecoderWriteStatus gui_playback_analysis_write_cb(
         return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
     }
     const FLAC__int32 *in = buffer[0];
+    if (s->fl && s->decoded < s->seg_span) {
+        uint64_t left = s->seg_span - s->decoded;
+        gui_field_locate_push(s->fl, in, left < samples ? (size_t)left : (size_t)samples);
+    }
     for (uint32_t i = 0; i < samples; i++) {
         if (s->slices_done >= s->slice_count) break;
         if (s->col_pos < s->hop) {
@@ -6718,6 +7294,9 @@ static int gui_playback_analysis_worker(void *arg) {
         uint64_t span = a->req_span;
         uint64_t center = a->req_center;
         uint64_t total = a->req_total;
+        const int sync_mode = a->req_sync_mode;
+        const int sync_lines = a->req_lines;
+        const double sync_rate = a->req_rate;
         gui_playback_analysis_unlock(a);
         if (req == 0 || req == atomic_load(&a->done_seq)) {
             thrd_sleep_ms(10);
@@ -6823,6 +7402,10 @@ static int gui_playback_analysis_worker(void *arg) {
                 break;
             }
         }
+        // Field starts (frame / field spans): one locator over the whole
+        // window, fed in order - so the decode stays sequential below.
+        const bool locate = sync_mode != 0 && sync_rate > 0.0 &&
+            gui_field_locate_begin(&a->fl, sync_mode, sync_rate, sync_lines, start, span);
         for (size_t i = 0; i < a->seg_count; i++) {
             playback_analysis_segment_t *s = &a->segs[i];
             if (s->slice_count == 0) continue;
@@ -6831,9 +7414,12 @@ static int gui_playback_analysis_worker(void *arg) {
             s->col_pos = 0;
             s->col_dc_sum = 0;
             s->dst = dst;
+            s->fl = locate ? &a->fl : NULL;
         }
+        a->mark_count[dst_idx] = 0;
 
         if (active == 0) {
+            for (size_t i = 0; i < a->seg_count; i++) a->segs[i].fl = NULL;
             gui_playback_analysis_lock(a);
             atomic_store(&a->publish_idx, dst_idx);
             atomic_store(&a->done_seq, req);
@@ -6845,7 +7431,7 @@ static int gui_playback_analysis_worker(void *arg) {
         // segment's seektable-gap forward decode; sequential for small
         // windows (the per-segment gap cost would exceed the window itself).
         bool parallel =
-            span > (2 * PLAYBACK_ANALYSIS_SEEK_GAP_SAMPLES) && active > 1;
+            !locate && span > (2 * PLAYBACK_ANALYSIS_SEEK_GAP_SAMPLES) && active > 1;
         thrd_t tids[PLAYBACK_ANALYSIS_DECODE_SEGMENTS];
         size_t spawned = 0;
         for (size_t i = 0; i < a->seg_count; i++) {
@@ -6863,6 +7449,16 @@ static int gui_playback_analysis_worker(void *arg) {
         for (size_t i = 0; i < spawned; i++) {
             thrd_join(tids[i], NULL);
         }
+        if (locate) {
+            a->mark_count[dst_idx] = gui_field_locate_finish(&a->fl, a->marks[dst_idx], 64);
+            a->found_mode[dst_idx] = a->fl.found_mode;
+            a->found_lines[dst_idx] = a->fl.found_lines;
+            gui_playback_note_measured(a == &s_analysis[1] ? 1 : 0, &a->fl);
+            a->hs_n[dst_idx] = a->fl.hs_n;
+            memcpy(a->hs_pos[dst_idx], a->fl.hs_pos, a->fl.hs_n * sizeof(uint64_t));
+            memcpy(a->hs_head[dst_idx], a->fl.hs_head, a->fl.hs_n * sizeof(int));
+        }
+        for (size_t i = 0; i < a->seg_count; i++) a->segs[i].fl = NULL;
         gui_playback_analysis_lock(a);
         atomic_store(&a->publish_idx, dst_idx);
         atomic_store(&a->done_seq, req);
@@ -6883,6 +7479,7 @@ static void gui_playback_analysis_shutdown(playback_analysis_t *a) {
 }
 
 static void gui_playback_analysis_release(playback_analysis_t *a) {
+    gui_field_locate_free(&a->fl);
     if (!a) return;
     for (size_t i = 0; i < PLAYBACK_ANALYSIS_DECODE_SEGMENTS; i++) {
         playback_analysis_segment_t *s = &a->segs[i];
@@ -7021,6 +7618,12 @@ static bool gui_playback_analysis_init(playback_analysis_t *a) {
 void gui_playback_request_analysis_window(gui_app_t *app, int channel,
                                            uint64_t center_sample,
                                            double span_seconds) {
+    gui_playback_request_analysis_window_fields(app, channel, center_sample, span_seconds, 0, 625);
+}
+
+void gui_playback_request_analysis_window_fields(gui_app_t *app, int channel,
+                                                 uint64_t center_sample, double span_seconds,
+                                                 int sync_mode, int lines_per_frame) {
     (void)app;
     if (channel != 0 && channel != 1) return;
 #if LIBFLAC_ENABLED == 1
@@ -7075,11 +7678,79 @@ void gui_playback_request_analysis_window(gui_app_t *app, int channel,
     a->req_total = total;
     a->req_span = (uint64_t)(span_seconds * rate);
     if (a->req_span == 0) a->req_span = 1;
+    a->req_sync_mode = sync_mode;
+    a->req_lines = (lines_per_frame == 525 || lines_per_frame == 625) ? lines_per_frame : 0;   // 0 = measured
+    a->req_rate = rate;
     atomic_fetch_add(&a->req_seq, 1);
     gui_playback_analysis_unlock(a);
 #else
     (void)center_sample;
     (void)span_seconds;
+    (void)sync_mode;
+    (void)lines_per_frame;
+#endif
+}
+
+bool gui_playback_analysis_field_info(gui_app_t *app, int channel, int *mode, int *lines) {
+    (void)app;
+    if (mode) *mode = 0;
+    if (lines) *lines = 0;
+    if (channel != 0 && channel != 1) return false;
+#if LIBFLAC_ENABLED == 1
+    playback_analysis_t *a = &s_analysis[channel];
+    bool ok = false;
+    gui_playback_analysis_lock(a);
+    if (a->reader_idx >= 0 && a->reader_idx < 3 && a->found_mode[a->reader_idx]) {
+        if (mode) *mode = a->found_mode[a->reader_idx];
+        if (lines) *lines = a->found_lines[a->reader_idx];
+        ok = true;
+    }
+    gui_playback_analysis_unlock(a);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+size_t gui_playback_analysis_head_switches(gui_app_t *app, int channel, uint64_t *pos, int *head,
+                                           size_t max) {
+    (void)app;
+    if ((channel != 0 && channel != 1) || !pos || max == 0) return 0;
+#if LIBFLAC_ENABLED == 1
+    playback_analysis_t *a = &s_analysis[channel];
+    size_t n = 0;
+    gui_playback_analysis_lock(a);
+    if (a->reader_idx >= 0 && a->reader_idx < 3) {
+        n = a->hs_n[a->reader_idx];
+        if (n > max) n = max;
+        memcpy(pos, a->hs_pos[a->reader_idx], n * sizeof(uint64_t));
+        if (head) memcpy(head, a->hs_head[a->reader_idx], n * sizeof(int));
+    }
+    gui_playback_analysis_unlock(a);
+    return n;
+#else
+    (void)head;
+    return 0;
+#endif
+}
+
+size_t gui_playback_analysis_field_marks(gui_app_t *app, int channel,
+                                         gui_field_mark_t *out, size_t max) {
+    (void)app;
+    if ((channel != 0 && channel != 1) || !out || max == 0) return 0;
+#if LIBFLAC_ENABLED == 1
+    playback_analysis_t *a = &s_analysis[channel];
+    gui_playback_analysis_lock(a);
+    size_t n = 0;
+    if (a->reader_idx >= 0 && a->reader_idx < 3) {
+        n = a->mark_count[a->reader_idx];
+        if (n > max) n = max;
+        memcpy(out, a->marks[a->reader_idx], n * sizeof(*out));
+    }
+    gui_playback_analysis_unlock(a);
+    return n;
+#else
+    return 0;
 #endif
 }
 
@@ -7113,5 +7784,295 @@ bool gui_playback_poll_analysis_window(gui_app_t *app, int channel,
 #else
     (void)io_seq; (void)out_magnitudes; (void)out_slice_count; (void)out_bins;
     return false;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Paused raw window (harrypm 2026-11-19: "use field data to also add pos
+// markings for waveform in player mode" - paused only). While paused the
+// Waveform panel shows samples read straight from the file around the
+// playhead, so every point has an exact file position, plus the field
+// starts of the stretch before it (the Spectro's field locator) for the
+// field / line marks. One worker + private FLAC decoder per channel,
+// created on the first request, shut down with the session. Samples land
+// in the same 12-bit display container playback uses (conv16 snapshot).
+// ---------------------------------------------------------------------------
+#if LIBFLAC_ENABLED == 1
+#define PLAYBACK_RAWWIN_MAX ((size_t)1u << 21)
+
+typedef struct {
+    bool worker_valid;
+    thrd_t worker;
+    atomic_bool stop;
+    atomic_bool failed;
+    char path[FILE_PATH_MAX];
+    atomic_flag lock;
+    // Request (render thread)
+    uint64_t req_start, req_pre, req_total;
+    size_t req_count;
+    int req_mode, req_lines, req_conv;
+    double req_rate;
+    atomic_uint_fast64_t req_seq;
+    // Result (worker publishes under lock)
+    int16_t *res, *work;
+    size_t res_count;
+    uint64_t res_start, res_seq;
+    double res_rate;
+    gui_field_mark_t res_marks[GUI_PLAYBACK_RAWWIN_MARKS];
+    size_t res_marks_n;
+    int res_mode, res_lines;
+    uint64_t res_hs_pos[GUI_FIELD_LOCATE_MAX_HS];
+    int res_hs_head[GUI_FIELD_LOCATE_MAX_HS];
+    size_t res_hs_n;
+    // Worker decoder + per-request decode state
+    FILE *file;
+    playback_io_t io;
+    FLAC__StreamDecoder *dec;
+    bool dec_ready;
+    uint64_t dec_start, dec_count, decoded, dst_from;
+    size_t dst_n, dst_got;
+    int conv;
+    bool fl_on;
+    gui_field_locate_t fl;
+} playback_rawwin_t;
+
+static playback_rawwin_t s_rawwin[2];
+
+static void rawwin_lock(playback_rawwin_t *r) {
+    while (atomic_flag_test_and_set_explicit(&r->lock, memory_order_acquire)) {}
+}
+static void rawwin_unlock(playback_rawwin_t *r) {
+    atomic_flag_clear_explicit(&r->lock, memory_order_release);
+}
+
+static FLAC__StreamDecoderWriteStatus rawwin_write_cb(
+    const FLAC__StreamDecoder *decoder, const FLAC__Frame *frame,
+    const FLAC__int32 *const buffer[], void *client_data) {
+    (void)decoder;
+    playback_io_t *io = (playback_io_t *)client_data;
+    playback_rawwin_t *r = io ? (playback_rawwin_t *)io->owner : NULL;
+    if (!r || !frame || !buffer || !buffer[0]) return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+    const uint32_t samples = frame->header.blocksize;
+    const unsigned bps = frame->header.bits_per_sample;
+    const FLAC__int32 *in = buffer[0];
+    if (r->decoded >= r->dec_count) return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+    const uint64_t left = r->dec_count - r->decoded;
+    const size_t use = left < samples ? (size_t)left : (size_t)samples;
+    if (r->fl_on) gui_field_locate_push(&r->fl, in, use);
+    const uint64_t base = r->dec_start + r->decoded;
+    for (size_t i = 0; i < use; i++) {
+        const uint64_t abs = base + i;
+        if (abs < r->dst_from || abs >= r->dst_from + r->dst_n) continue;
+        int32_t v = in[i];
+        int16_t out;
+        if (bps == 16) out = gui_playback_apply_conv16(r->conv, v);
+        else if (bps == 8) out = (int16_t)(v << 4);
+        else out = (int16_t)v;
+        r->work[abs - r->dst_from] = out;
+        r->dst_got = (size_t)(abs - r->dst_from) + 1;
+    }
+    r->decoded += use;
+    return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+}
+
+static void rawwin_meta_cb(const FLAC__StreamDecoder *decoder,
+                           const FLAC__StreamMetadata *metadata, void *client_data) {
+    (void)decoder; (void)metadata; (void)client_data;
+}
+
+static void rawwin_error_cb(const FLAC__StreamDecoder *decoder,
+                            FLAC__StreamDecoderErrorStatus status, void *client_data) {
+    (void)decoder; (void)status; (void)client_data;
+}
+
+static bool rawwin_init(playback_rawwin_t *r) {
+    r->res = (int16_t *)calloc(PLAYBACK_RAWWIN_MAX, sizeof(int16_t));
+    r->work = (int16_t *)calloc(PLAYBACK_RAWWIN_MAX, sizeof(int16_t));
+    if (!r->res || !r->work) return false;
+    r->file = file_open_read_utf8(r->path);
+    if (!r->file) return false;
+    gui_playback_io_reset(&r->io, r->file, r, PLAYBACK_IO_SI_TOTAL_MOD);
+    r->io.cancel = &r->stop;
+    r->dec = FLAC__stream_decoder_new();
+    if (!r->dec) return false;
+    FLAC__stream_decoder_set_md5_checking(r->dec, false);
+    if (FLAC__stream_decoder_init_stream(r->dec, gui_playback_io_read_cb, gui_playback_io_seek_cb,
+            gui_playback_io_tell_cb, gui_playback_io_length_cb, gui_playback_io_eof_cb,
+            rawwin_write_cb, rawwin_meta_cb, rawwin_error_cb, &r->io) !=
+        FLAC__STREAM_DECODER_INIT_STATUS_OK)
+        return false;
+    if (!FLAC__stream_decoder_process_until_end_of_metadata(r->dec)) return false;
+    r->dec_ready = true;
+    return true;
+}
+
+static int rawwin_worker(void *arg) {
+    playback_rawwin_t *r = (playback_rawwin_t *)arg;
+    uint64_t done = 0;
+    while (!atomic_load(&r->stop)) {
+        const uint64_t seq = atomic_load(&r->req_seq);
+        if (seq == done) {
+            thrd_sleep_ms(4);
+            continue;
+        }
+        rawwin_lock(r);
+        const uint64_t start = r->req_start, pre = r->req_pre, total = r->req_total;
+        const size_t count = r->req_count;
+        const int mode = r->req_mode, lines = r->req_lines;
+        const double rate = r->req_rate;
+        r->conv = r->req_conv;
+        rawwin_unlock(r);
+        done = seq;
+        if (!r->dec_ready && !rawwin_init(r)) {
+            fprintf(stderr, "[PLAYBACK] Raw window: decoder init failed (FLAC files only)\n");
+            atomic_store(&r->failed, true);
+            break;
+        }
+        uint64_t from = start > pre ? start - pre : 0;
+        uint64_t end = start + count;
+        if (end > total) end = total;
+        if (from >= end) continue;
+        r->dec_start = from;
+        r->dec_count = end - from;
+        r->decoded = 0;
+        r->dst_from = start;
+        r->dst_n = count;
+        r->dst_got = 0;
+        r->fl_on = mode != 0;
+        if (r->fl_on) gui_field_locate_begin(&r->fl, mode, rate, lines, from, (size_t)r->dec_count);
+        if (!FLAC__stream_decoder_seek_absolute(r->dec, from)) {
+            FLAC__stream_decoder_flush(r->dec);
+            continue;
+        }
+        bool superseded = false;
+        while (r->decoded < r->dec_count &&
+               FLAC__stream_decoder_get_state(r->dec) != FLAC__STREAM_DECODER_END_OF_STREAM) {
+            if (atomic_load(&r->stop)) break;
+            if (atomic_load(&r->req_seq) != done) { superseded = true; break; }
+            if (!FLAC__stream_decoder_process_single(r->dec)) break;
+        }
+        if (superseded || atomic_load(&r->stop)) continue;
+        gui_field_mark_t marks[GUI_PLAYBACK_RAWWIN_MARKS];
+        size_t nm = r->fl_on ? gui_field_locate_finish(&r->fl, marks, GUI_PLAYBACK_RAWWIN_MARKS) : 0;
+        const int found_mode = r->fl_on ? r->fl.found_mode : 0, found_lines = r->fl_on ? r->fl.found_lines : 0;
+        if (r->fl_on) gui_playback_note_measured(r == &s_rawwin[1] ? 1 : 0, &r->fl);
+        rawwin_lock(r);
+        int16_t *swap = r->res;
+        r->res = r->work;
+        r->work = swap;
+        r->res_count = r->dst_got;
+        r->res_start = start;
+        r->res_rate = rate;
+        memcpy(r->res_marks, marks, nm * sizeof(marks[0]));
+        r->res_marks_n = nm;
+        r->res_mode = found_mode;
+        r->res_lines = found_lines;
+        r->res_hs_n = r->fl_on ? r->fl.hs_n : 0;
+        memcpy(r->res_hs_pos, r->fl.hs_pos, r->res_hs_n * sizeof(uint64_t));
+        memcpy(r->res_hs_head, r->fl.hs_head, r->res_hs_n * sizeof(int));
+        r->res_seq = done;
+        rawwin_unlock(r);
+    }
+    return 0;
+}
+
+static void rawwin_shutdown(playback_rawwin_t *r) {
+    if (r->worker_valid) {
+        atomic_store(&r->stop, true);
+        thrd_join(r->worker, NULL);
+        r->worker_valid = false;
+    }
+    if (r->dec) {
+        FLAC__stream_decoder_finish(r->dec);
+        FLAC__stream_decoder_delete(r->dec);
+    }
+    if (r->file) fclose(r->file);
+    free(r->res);
+    free(r->work);
+    gui_field_locate_free(&r->fl);
+    memset(r, 0, sizeof(*r));
+}
+#endif
+
+void gui_playback_request_raw_window(gui_app_t *app, int channel, uint64_t start, size_t count,
+                                     size_t field_lead, int sync_mode, int lines_per_frame) {
+    (void)app;
+    if (channel != 0 && channel != 1) return;
+#if LIBFLAC_ENABLED == 1
+    playback_rawwin_t *r = &s_rawwin[channel];
+    if (atomic_load(&r->failed) || count == 0) return;
+    if (count > PLAYBACK_RAWWIN_MAX) count = PLAYBACK_RAWWIN_MAX;
+    const double rate = channel == 0 ? (double)s_playback->info_a.real_sample_rate_hz
+                                     : (double)s_playback->info_b.real_sample_rate_hz;
+    const uint64_t total = channel == 0 ? s_playback->info_a.total_samples
+                                        : s_playback->info_b.total_samples;
+    FILE *file = channel == 1 ? s_playback->file_b : s_playback->file_a;
+    if (!atomic_load(&s_playback->running) || !file || !(rate > 0.0) || total == 0) return;
+    if (!r->worker_valid) {
+        const char *session = channel == 1
+            ? (s_playback->decode_path[1][0] ? s_playback->decode_path[1] : s_playback->info_b.filepath)
+            : (s_playback->decode_path[0][0] ? s_playback->decode_path[0] : s_playback->info_a.filepath);
+        snprintf(r->path, sizeof(r->path), "%s", session);
+        atomic_store(&r->stop, false);
+        atomic_flag_clear(&r->lock);
+        if (thrd_create_with_priority(&r->worker, rawwin_worker, r, THRD_PRIORITY_NORMAL) != thrd_success) {
+            atomic_store(&r->failed, true);
+            return;
+        }
+        r->worker_valid = true;
+    }
+    rawwin_lock(r);
+    r->req_start = start;
+    r->req_count = count;
+    r->req_pre = field_lead;
+    r->req_total = total;
+    r->req_mode = sync_mode;
+    r->req_lines = (lines_per_frame == 525 || lines_per_frame == 625) ? lines_per_frame : 0;   // 0 = measured
+    r->req_rate = rate;
+    r->req_conv = s_playback->conv16_state[channel];
+    atomic_fetch_add(&r->req_seq, 1);
+    rawwin_unlock(r);
+#else
+    (void)start; (void)count; (void)field_lead; (void)sync_mode; (void)lines_per_frame;
+#endif
+}
+
+bool gui_playback_poll_raw_window(gui_app_t *app, int channel, uint64_t seen_seq,
+                                  int16_t *dst, size_t cap, gui_playback_raw_window_t *info) {
+    (void)app;
+    if ((channel != 0 && channel != 1) || !dst || !info) return false;
+#if LIBFLAC_ENABLED == 1
+    playback_rawwin_t *r = &s_rawwin[channel];
+    if (!r->worker_valid) return false;
+    bool fresh = false;
+    rawwin_lock(r);
+    if (r->res_seq != 0 && r->res_seq != seen_seq && r->res) {
+        size_t n = r->res_count < cap ? r->res_count : cap;
+        memcpy(dst, r->res, n * sizeof(int16_t));
+        info->start = r->res_start;
+        info->count = n;
+        info->rate = r->res_rate;
+        info->seq = r->res_seq;
+        info->mark_count = r->res_marks_n;
+        info->found_mode = r->res_mode;
+        info->found_lines = r->res_lines;
+        info->hs_n = r->res_hs_n;
+        memcpy(info->hs_pos, r->res_hs_pos, r->res_hs_n * sizeof(uint64_t));
+        memcpy(info->hs_head, r->res_hs_head, r->res_hs_n * sizeof(int));
+        memcpy(info->marks, r->res_marks, r->res_marks_n * sizeof(r->res_marks[0]));
+        fresh = true;
+    }
+    rawwin_unlock(r);
+    return fresh;
+#else
+    (void)seen_seq; (void)cap;
+    return false;
+#endif
+}
+
+static void gui_playback_rawwin_shutdown_all(void) {
+#if LIBFLAC_ENABLED == 1
+    rawwin_shutdown(&s_rawwin[0]);
+    rawwin_shutdown(&s_rawwin[1]);
 #endif
 }

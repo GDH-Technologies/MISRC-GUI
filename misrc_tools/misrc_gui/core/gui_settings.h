@@ -98,7 +98,7 @@ typedef struct {
     bool flac_verification;                    // Verify encoder output
     int flac_threads;                          // Number of threads
     bool flac_affinity_enabled;                // Linux-only: pin FLAC work to selected CPU cores
-    char flac_affinity_cpu_list[64];           // Linux-only CPU list/range string, e.g. "10-17,20"
+    char flac_affinity_cpu_list[64];           // Linux/Windows affinity list, e.g. "10-17,20"
 
     // Audio output options
     bool enable_audio_4ch;
@@ -212,8 +212,20 @@ typedef struct {
     char usbref_h264_preset[16];             // ultrafast .. medium
     int  usbref_h264_keyint;                 // 1-300 frames
     int  usbref_interlace;                   // 0 auto, 1 interlaced, 2 progressive
-    // (The nine ingest metadata fields were retired: capture metadata lives
-    // in core/gui_capture_meta.h, outside the settings, and is never saved.)
+    // Upstream's Ingest metadata (Ingest window, saved, synced to M-Client
+    // peers, written as the capture log's "Ingest metadata" block). Back on
+    // the fork since the v1.2.8 sync (Reece, 2026-12-01): it is independent of
+    // the per-run capture metadata in core/gui_capture_meta.h, which is never
+    // saved.
+    char ingest_project[128];
+    char ingest_tape_id[128];
+    char ingest_tape_format[128];
+    char ingest_tape_size[128];
+    char ingest_tape_speed[128];
+    char ingest_tape_condition[128];
+    char ingest_operator[128];
+    char ingest_location[128];
+    char ingest_notes[256];
 
     // Display settings (existing)
     bool show_grid;
@@ -314,15 +326,33 @@ typedef struct {
     char net_client_host[128];                // Host to connect to when Client.
     char net_client_port_str[16];             // Editable string mirror of net_client_port.
     uint16_t net_client_port;                 // Port to connect to when Client.
-    // Where a Client's Record button records: false = on the server (default;
-    // it drives the server's recording), true = on this machine, from the RF
-    // and audio the server streams. /rf drops the oldest data when the link
-    // cannot keep up, so a local file can have gaps: monitoring grade.
-    bool net_client_record_local;
     /* M-Client ONLY: local output selection. Does not activate file transfer.
      * Never include this path in monitor HTTP commands or server settings. */
     char monitor_local_save_path[FILE_PATH_MAX];
     bool monitor_local_save_enabled;  /* M-Client only; never synced to M-Server */
+
+    // Upstream v1.2.8 fields (rows appended in gui_settings_table.c).
+    bool titlebar_app;                  // Windows: app-drawn title bar (true) or system dark caption
+    bool ddd_use_winusb;                // Windows DdD v1 USB transport preference
+    bool ddd_libusb_raw_io;             // Windows DdD v1 libusb RAW_IO preference
+    // Hi-Fi decode on CH3/4 (processing/gui_hifi34.c). Source: 0 = Auto,
+    // 1 = RF A, 2 = RF B. Format: 0 = Auto, 1 = VHS PAL, 2 = VHS NTSC,
+    // 3 = Beta NTSC. Decodes only when picked by hand (hifi34_enabled).
+    int  hifi34_source;
+    int  hifi34_format;
+    bool hifi34_enabled;
+    char popout_windows[192];           // Pop-out panels: "slot:open,x,y,w,h,fullscreen" ';'-joined
+    int  level_autostop_channel;        // Autostop trigger channel: 0 = A, 1 = B
+    int  rtlsdr_vga_index;              // Blog V4 manual VGA register index (0 to 8)
+    bool rtlsdr_hifi_rf_record;         // Record mono real RF instead of native I/Q
+    char rtlsdr_hifi_rf_tag[32];        // Optional mono RF filename label
+    int  demod_region;                  // 0 Auto, 1 Europe/UK, 2 Americas, 3 Japan
+    // Per-channel panel setup restored at launch, same syntax as --panel-view /
+    // the Video decoder spec (gui_cvbs.h).
+    char panel_view_a[48];
+    char panel_view_b[48];
+    char video_decoder_a[96];
+    char video_decoder_b[96];
 } gui_settings_t;
 
 /* ----------------------------------------------------------------------------

@@ -1017,7 +1017,11 @@ int gui_session_selftest_main(void) {
         ST_CHECK(strstr(raw, "/session/out") == NULL, "the session output_path leaked into the file");
         ST_CHECK(strstr(raw, "Kuhn Family") == NULL && strstr(raw, "asset_019abc") == NULL,
                  "the asset leaked into the settings file");
-        ST_CHECK(strstr(raw, "ingest_") == NULL, "a retired ingest_* key is still written");
+        /* Upstream's ingest_* settings are saved again since the v1.2.8 sync;
+         * what must not happen is the session's retired "ingest"/"log_tags"
+         * blocks reaching them. */
+        ST_CHECK(strstr(raw, "\"retired\"") == NULL && strcmp(disk->ingest_project, "retired") != 0,
+                 "the session's retired \"ingest\" block reached upstream's ingest_* settings");
         ST_CHECK(strstr(raw, "rf_channels") == NULL && strstr(raw, "rf_requested") == NULL,
                  "the rf_channels request leaked into the settings file");
         free(raw);

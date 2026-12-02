@@ -45,6 +45,11 @@
   }
   #define thrd_join(a,b) thrd_join_impl(a,b)
 
+  static inline void thrd_detach(thrd_t thread) {
+    extern __declspec(dllimport) int __stdcall CloseHandle(void*);
+    CloseHandle(thread);
+  }
+
   /* Sleep for milliseconds */
   static inline void thrd_sleep_ms(int ms) {
     extern __declspec(dllimport) void __stdcall Sleep(unsigned long);
@@ -145,6 +150,16 @@
   #include <dirent.h>
   #include <sys/syscall.h>
 #endif
+/* Big.LITTLE thread pinning (common/threading.h users): needs glibc's GNU
+ * affinity API (cpu_set_t / CPU_SET, sched_setaffinity,
+ * pthread_attr_setaffinity_np). meson defines _GNU_SOURCE on Linux; a
+ * compile without it (CI guard harnesses) or Android bionic (no
+ * pthread_attr_setaffinity_np) keeps the default affinity. */
+#if defined(__linux__) && !defined(__ANDROID__) && defined(CPU_SET)
+#define MISRC_THRD_BIG_CORE_AFFINITY 1
+#else
+#define MISRC_THRD_BIG_CORE_AFFINITY 0
+#endif
 
   typedef pthread_t thrd_t;
 
@@ -152,6 +167,7 @@
 
   #define thrd_create(a,b,c) pthread_create(a,NULL,(void* (*)(void *))b,c)
   #define thrd_join(a,b) pthread_join(a,(void**)(b))
+  #define thrd_detach(thread) pthread_detach(thread)
 
   /* Sleep for milliseconds */
   static inline void thrd_sleep_ms(int ms) {
@@ -167,6 +183,51 @@
   #define THRD_PRIORITY_ABOVE     1
   #define THRD_PRIORITY_HIGH      2
   #define THRD_PRIORITY_CRITICAL  3
+#if MISRC_THRD_BIG_CORE_AFFINITY
+/* Detect the big CPU cluster once: the CPUs with the highest max frequency
+ * (e.g. RK3399 A72s). Returns the cluster size, or 0 when the SoC is
+ * symmetric or detection fails, in which case callers keep the default
+ * affinity. Mirrors the Apple Silicon QoS work: capture-critical threads
+ * spend most wall time blocked, so energy-aware schedulers migrate them to
+ * the efficiency cluster; pinning keeps the hot path on the big cores. */
+#include <sched.h>
+#include <unistd.h>
+#include <stdio.h>
+static inline int thrd_big_core_mask(cpu_set_t *mask) {
+  static cpu_set_t cached_mask;
+  static int cached_count = -1;
+  if (cached_count < 0) {
+    cpu_set_t big;
+    long best = -1;
+    int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    int count = 0;
+    CPU_ZERO(&big);
+    if (ncpu > 0 && ncpu <= CPU_SETSIZE) {
+      for (int i = 0; i < ncpu; i++) {
+        char path[96];
+        long freq = -1;
+        FILE *f;
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        f = fopen(path, "r");
+        if (!f) continue;
+        if (fscanf(f, "%ld", &freq) != 1) freq = -1;
+        fclose(f);
+        if (freq <= 0) continue;
+        if (freq > best) { best = freq; CPU_ZERO(&big); }
+        if (freq == best) CPU_SET(i, &big);
+      }
+      count = CPU_COUNT(&big);
+      if (best < 0 || count == 0 || count == ncpu) count = 0;
+      else cached_mask = big;
+    }
+    cached_count = count;
+  }
+  if (mask && cached_count > 0) *mask = cached_mask;
+  return cached_count;
+}
+#endif
+
   static inline int thrd_create_with_priority(thrd_t *thread,
                                               int (*func)(void *),
                                               void *arg,
@@ -210,8 +271,27 @@
     (void)pthread_attr_destroy(&attr);
     return rc;
 #else
+#if MISRC_THRD_BIG_CORE_AFFINITY
+    /* Linux big.LITTLE: mirror the Apple Silicon QoS work - pin ABOVE+
+     * threads to the big cluster at creation. No privileges required. */
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc != 0) {
+      return rc;
+    }
+    if (priority >= THRD_PRIORITY_ABOVE) {
+      cpu_set_t big_mask;
+      if (thrd_big_core_mask(&big_mask) > 0) {
+        (void)pthread_attr_setaffinity_np(&attr, sizeof(big_mask), &big_mask);
+      }
+    }
+    rc = pthread_create(thread, &attr, (void* (*)(void *))func, arg);
+    (void)pthread_attr_destroy(&attr);
+    return rc;
+#else
     (void)priority;
     return thrd_create(thread, func, arg);
+#endif
 #endif
   }
 
@@ -693,6 +773,20 @@
     if (qos_rc == 0) return;
     if (priority >= THRD_PRIORITY_ABOVE) {
       thrd_log_priority_failure_once("Thread QoS", priority, qos_rc, 0);
+    }
+#endif
+#if MISRC_THRD_BIG_CORE_AFFINITY
+    /* Linux big.LITTLE: the capture hot path (USB callback, ringbuffer
+     * writer, parser) spends most wall time blocked, so energy-aware
+     * schedulers migrate it to the little cluster - the same failure the
+     * Apple Silicon branch solves with non-timeshare classes. Pin ABOVE+
+     * threads to the big cluster; sched_setaffinity needs no privileges,
+     * unlike the RT attempt below. */
+    if (priority >= THRD_PRIORITY_ABOVE) {
+      cpu_set_t big_mask;
+      if (thrd_big_core_mask(&big_mask) > 0) {
+        (void)sched_setaffinity(0, sizeof(big_mask), &big_mask);
+      }
     }
 #endif
     int rt_err = 0;

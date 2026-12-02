@@ -58,7 +58,9 @@ bool gui_capture_meta_panel_toggle(void)
  * a value typed here would reach no file. */
 static bool meta_seat_records_elsewhere(const gui_app_t *app)
 {
-    return gui_net_is_client(app) && !app->settings.net_client_record_local;
+    /* An M-Client records on the server (its files carry the server's own
+     * metadata); a legacy client records here since the v1.2.8 sync. */
+    return app->settings.net_mode == GUI_NET_MODE_MONITOR_CLIENT;
 }
 
 /* The selected device has no channel B: a single-channel device (DdD, FX3)

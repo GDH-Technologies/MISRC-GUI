@@ -19,6 +19,9 @@
 #define COLOR_CHANNEL_B       (Color){ 220, 200, 80, 255 }
 #define COLOR_SYNC_GREEN      (Color){ 50, 200, 80, 255 }
 #define COLOR_SYNC_RED        (Color){ 200, 60, 60, 255 }
+// Playback cut markers (FLAC-Chop IN / OUT): scrub bar, Spectro, marker icon.
+#define COLOR_CUT_IN          (Color){ 90, 230, 130, 255 }
+#define COLOR_CUT_OUT         (Color){ 240, 80, 80, 255 }
 #define COLOR_CLIP_RED        (Color){ 255, 50, 50, 255 }
 #define COLOR_GRID            (Color){ 90, 90, 110, 130 }
 #define COLOR_GRID_MAJOR      (Color){ 130, 130, 160, 180 }
@@ -48,6 +51,25 @@ void gui_render_layout(gui_app_t *app);
 void gui_handle_interactions(gui_app_t *app);
 // Reconcile mode/device constraints immediately after device selection changes.
 void gui_ui_sync_capture_mode_state(gui_app_t *app);
+// True while a text field / editor window owns the keyboard.
+bool gui_ui_keyboard_captured(void);
+
+// Playback cut markers (FLAC-Chop IN / OUT; marker button beside Play/Loop,
+// I / O keys, --markers). Sets the status line; false when the channel has
+// no running playback file or the action had nothing to act on.
+typedef enum {
+    GUI_CUT_ACTION_SET_IN,
+    GUI_CUT_ACTION_SET_OUT,
+    GUI_CUT_ACTION_GOTO_IN,
+    GUI_CUT_ACTION_GOTO_OUT,
+    GUI_CUT_ACTION_CLEAR,
+    GUI_CUT_ACTION_COPY_COMMAND,
+    GUI_CUT_ACTION_COUNT
+} gui_cut_action_t;
+bool gui_ui_cut_marker_action(gui_app_t *app, int channel, gui_cut_action_t action);
+// --markers <a|b>:...,menu=open - open that channel's marker menu.
+void gui_ui_open_cut_marker_menu(int channel);
+void gui_ui_net_mode_apply(gui_app_t *app, int mode);
 void gui_ui_sync_android_keyboard_state(void);
 
 /* Server side of the net setter (GET /set): apply one key on the main thread
@@ -64,6 +86,14 @@ bool gui_ui_text_edit_active(void);
 // logical units while the renderer scales them into the window framebuffer.
 void gui_ui_set_scale_percent(int percent);
 float gui_ui_get_scale_factor(void);
+// Windows app-drawn title bar: title text + icon, and (after Clay_EndLayout)
+// publishing the drawn strip to the window hit test (gui_win32_modal.c).
+void gui_ui_set_window_caption(const char *title, Texture2D icon);
+void gui_ui_publish_caption_layout(void);
+// MISRC_DEBUG_CAPTION_CLICK=<min|max|close>@<s>: one simulated title-bar
+// button press (begin before the pointer update, end after interactions).
+void gui_ui_debug_caption_click_begin(void);
+void gui_ui_debug_caption_click_end(void);
 // Physical framebuffer pixels per logical UI unit. This includes both the
 // application zoom and any OS backing scale such as macOS Retina.
 Vector2 gui_ui_get_render_scale(void);
@@ -104,6 +134,15 @@ void gui_ui_show_scale_hud(int percent);
 int gui_ui_get_layout_width(void);
 int gui_ui_get_layout_height(void);
 Vector2 gui_ui_get_mouse_position(void);
+// Pop-out windows: substitute that window's mouse (logical) while active.
+void gui_ui_set_mouse_override(bool active, Vector2 logical_pos);
+// Pop-out windows: that window's buttons (bit = raylib MouseButton) while
+// the override is active. Panels read buttons through these, not raylib.
+void gui_ui_set_mouse_override_buttons(unsigned down_mask, unsigned pressed_mask);
+void gui_ui_set_mouse_override_released(unsigned released_mask);
+bool gui_ui_mouse_button_released(int button);
+bool gui_ui_mouse_button_pressed(int button);
+bool gui_ui_mouse_button_down(int button);
 
 // Check if UI consumed the current frame's click (prevents click-through to oscilloscope)
 bool gui_ui_click_consumed(void);
@@ -140,6 +179,7 @@ typedef enum {
     UI_TEXT_FIELD_FLAC_AFFINITY,
     UI_TEXT_FIELD_RF_TAG_A,
     UI_TEXT_FIELD_RF_TAG_B,
+    UI_TEXT_FIELD_RTLSDR_HIFI_RF_TAG,  // upstream v1.2.8: mono Hi-Fi RF filename label
     UI_TEXT_FIELD_AUDIO_TAG_4CH,
     UI_TEXT_FIELD_VIDEO_TAG,
     UI_TEXT_FIELD_CC_TAG,
@@ -156,7 +196,18 @@ typedef enum {
     // core/gui_capture_meta.c, never in the settings.
     UI_TEXT_FIELD_META_FIRST,
     UI_TEXT_FIELD_META_LAST = UI_TEXT_FIELD_META_FIRST + GUI_META_FIELD_COUNT - 1,
+    // upstream's Ingest metadata (saved settings; back since the v1.2.8 sync)
+    UI_TEXT_FIELD_INGEST_PROJECT,
+    UI_TEXT_FIELD_INGEST_TAPE_ID,
+    UI_TEXT_FIELD_INGEST_TAPE_FORMAT,
+    UI_TEXT_FIELD_INGEST_TAPE_SIZE,
+    UI_TEXT_FIELD_INGEST_TAPE_SPEED,
+    UI_TEXT_FIELD_INGEST_TAPE_CONDITION,
+    UI_TEXT_FIELD_INGEST_OPERATOR,
+    UI_TEXT_FIELD_INGEST_LOCATION,
+    UI_TEXT_FIELD_INGEST_NOTES,
     UI_TEXT_FIELD_RTLSDR_FREQ,         // RTL-SDR center frequency (Hz, digits only)
+    UI_TEXT_FIELD_RTLSDR_RATE,         // upstream v1.2.8: RTL-SDR sample rate (S/s, digits only)
     UI_TEXT_FIELD_NET_SERVER_PORT,      // Network server port (digits only)
     UI_TEXT_FIELD_NET_CLIENT_HOST,      // Network client server host (IP/hostname)
     UI_TEXT_FIELD_NET_CLIENT_PORT,      // Network client server port (digits only)

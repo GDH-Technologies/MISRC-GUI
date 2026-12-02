@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
@@ -14,7 +15,9 @@ import android.hardware.usb.UsbManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -33,10 +36,17 @@ import android.widget.EditText;
 import android.widget.Toast;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * NativeActivity entry point for the MISRC GUI Android build with USB Host
@@ -56,9 +66,8 @@ import java.util.Map;
  *      permission; a BroadcastReceiver catches the granted result.
  *   3. On grant, openUsbDeviceAndHandFd() opens the device, reads its file
  *      descriptor, and calls native nativeSetUsbFd(fd).
- *   4. The native capture path (hsdaoh_open on Android) reads that fd via
- *      android_usb_get_fd() and uses uvc_wrap() instead of
- *      uvc_find_device()+uvc_open().
+ *   4. JNI duplicates the descriptor before Java closes the connection. Each
+ *      native capture obtains its own duplicate to use with uvc_wrap().
  */
 public class MainActivity extends NativeActivity {
     private static final String TAG = "MISRC";
@@ -87,8 +96,10 @@ public class MainActivity extends NativeActivity {
         }
     }
     private static final String ACTION_USB_PERMISSION = "dev.misrc.gui.USB_PERMISSION";
+    private static final String ACTION_RTL_USB_PERMISSION = "dev.misrc.gui.RTL_USB_PERMISSION";
+    private static final String EXTRA_RTL_USB_TOKEN = "dev.misrc.gui.RTL_USB_TOKEN";
+    private static final int REQ_RTL_USB_PERMISSION = 0x5254;
     private static final int REQ_CAMERA = 0x5143;  // 'CA' -> CAMERA runtime request code
-    private static final int REQ_MEDIA = 0x4d45;   // 'ME' -> media runtime request code
     private static final int REQ_PICK_OUTPUT_DIR = 0x4f44;  // 'OD'
     private static final int REQ_PICK_PLAYBACK_A = 0x5041;  // 'PA'
     private static final int REQ_PICK_PLAYBACK_B = 0x5042;  // 'PB'
@@ -109,12 +120,14 @@ public class MainActivity extends NativeActivity {
     private UsbManager mUsbManager;
     private BroadcastReceiver mUsbReceiver;
     private boolean mReceiverRegistered = false;
-    private final HashMap<String, UsbDeviceConnection> mOpenConnections = new HashMap<>();
-    private int mPendingPlaybackChannel = -1;
+    private UsbDevice mPendingRtlUsbDevice;
+    private String mPendingRtlUsbToken;
+    private int mActivePickerKind; // Owned by the UI thread.
+    private PlaybackImport mPlaybackImport;
     private NativeTextInputEditText mNativeTextInputView;
 
     /** Native bridge: store the granted USB device file descriptor. */
-    private native void nativeSetUsbFd(int fd);
+    private native boolean nativeSetUsbFd(int fd);
     /** Native bridge: register this Activity so native can call
      * requestPermissionFromNative() when the user presses "connect". */
     private native void nativeRegisterActivity(android.app.Activity activity);
@@ -126,7 +139,7 @@ public class MainActivity extends NativeActivity {
      * logs/FLAC files to a retrievable path on Android 11+. */
     private native void nativeSetStoragePath(String path);
     /** Native bridge: resolve async Android picker responses in native code. */
-    private native void nativePickerResult(int kind, boolean accepted, String path);
+    private native boolean nativePickerResult(int kind, boolean accepted, byte[] utf8Path);
     /** Native bridge: forward Java text input into native UI text fields. */
     private native void nativePushTextInput(String text);
     /** Native bridge: report whether a known/UVC USB capture device is
@@ -134,6 +147,9 @@ public class MainActivity extends NativeActivity {
      * MS2130 entry when it is really present (the hsdaoh Android patch
      * cannot enumerate /dev/bus/usb without root, so Java owns presence). */
     private native void nativeSetUsbDevicePresent(boolean present);
+    private native boolean nativeIsRtlUsbDevice(int vid, int pid);
+    private native void nativeSetRtlUsbDevices(int[] devices);
+    private native void nativeRtlUsbPermissionResult(int deviceId, boolean granted, String serial);
 
     /** Hide the Android system bars; swipes can temporarily reveal them. */
     private void enforceImmersiveMode() {
@@ -208,7 +224,6 @@ public class MainActivity extends NativeActivity {
         // complete so callback paths (nativeSetUsbFd/nativeUsbPermissionResult)
         // are live when the USB dialog result arrives.
         requestCameraPermissionThenUsb();
-        requestMediaPermissionIfNeeded();
     }
 
     /** Request dangerous capture permissions at runtime before USB permission. */
@@ -244,26 +259,6 @@ public class MainActivity extends NativeActivity {
             // Whether or not all capture permissions were granted, still
             // attempt USB permission so retry behavior stays deterministic.
             requestPermissionForKnownDevices();
-        } else if (requestCode == REQ_MEDIA) {
-            boolean granted = grantResults.length > 0;
-            for (int result : grantResults) {
-                if (result != PackageManager.PERMISSION_GRANTED) {
-                    granted = false;
-                    break;
-                }
-            }
-            Log.i(TAG, "Media permission result: granted=" + granted);
-            if (!granted && mPendingPlaybackChannel >= 0) {
-                int pendingChannel = mPendingPlaybackChannel;
-                mPendingPlaybackChannel = -1;
-                signalNativePickerResult(pickerKindForPlaybackChannel(pendingChannel), false, null);
-                return;
-            }
-            if (granted && mPendingPlaybackChannel >= 0) {
-                int pendingChannel = mPendingPlaybackChannel;
-                mPendingPlaybackChannel = -1;
-                launchPlaybackFilePicker(pendingChannel);
-            }
         }
     }
 
@@ -342,12 +337,30 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    private void signalNativePickerResult(int kind, boolean accepted, String path) {
+    private boolean signalNativePickerResult(int kind, boolean accepted, String path) {
         try {
-            nativePickerResult(kind, accepted, path);
+            // JNI strings use modified UTF-8, but native filesystem paths use standard UTF-8.
+            return nativePickerResult(kind, accepted,
+                    path == null ? null : path.getBytes(StandardCharsets.UTF_8));
         } catch (UnsatisfiedLinkError e) {
             Log.e(TAG, "nativePickerResult unavailable: " + e.getMessage());
+            return false;
         }
+    }
+
+    private boolean beginPicker(int kind) {
+        if (isFinishing() || isDestroyed()) {
+            signalNativePickerResult(kind, false, null);
+            return false;
+        }
+        mActivePickerKind = kind;
+        return true;
+    }
+
+    private boolean completePicker(int kind, boolean accepted, String path) {
+        if (mActivePickerKind != kind) return false;
+        mActivePickerKind = 0;
+        return signalNativePickerResult(kind, accepted, path);
     }
 
     private void clearNativeUsbFd() {
@@ -379,16 +392,122 @@ public class MainActivity extends NativeActivity {
             Log.e(TAG, "nativeSetUsbDevicePresent unavailable: " + e.getMessage());
         }
         Log.i(TAG, "USB capture device present: " + present);
+        updateRtlUsbDevices();
     }
 
-    private void closeUsbConnectionForDeviceName(String deviceName) {
-        if (deviceName == null || deviceName.isEmpty()) return;
-        UsbDeviceConnection conn = mOpenConnections.remove(deviceName);
-        if (conn != null) {
-            try { conn.close(); } catch (Exception ignored) {}
+    private boolean isRtlUsbDevice(UsbDevice device) {
+        return device != null && nativeIsRtlUsbDevice(device.getVendorId(), device.getProductId());
+    }
+
+    private void updateRtlUsbDevices() {
+        ArrayList<UsbDevice> rtlDevices = new ArrayList<>();
+        if (mUsbManager != null) {
+            for (UsbDevice device : mUsbManager.getDeviceList().values()) {
+                if (isRtlUsbDevice(device)) rtlDevices.add(device);
+            }
+        }
+        Collections.sort(rtlDevices, new Comparator<UsbDevice>() {
+            @Override public int compare(UsbDevice first, UsbDevice second) {
+                return Integer.compare(first.getDeviceId(), second.getDeviceId());
+            }
+        });
+        int[] devices = new int[rtlDevices.size() * 3];
+        for (int i = 0; i < rtlDevices.size(); ++i) {
+            UsbDevice device = rtlDevices.get(i);
+            devices[3 * i] = device.getDeviceId();
+            devices[3 * i + 1] = device.getVendorId();
+            devices[3 * i + 2] = device.getProductId();
+        }
+        nativeSetRtlUsbDevices(devices);
+    }
+
+    private UsbDevice findRtlUsbDevice(int deviceId) {
+        if (mUsbManager == null) return null;
+        for (UsbDevice device : mUsbManager.getDeviceList().values()) {
+            if (device.getDeviceId() == deviceId && isRtlUsbDevice(device)) return device;
+        }
+        return null;
+    }
+
+    private static String rtlUsbSerial(UsbDevice device) {
+        try {
+            return device.getSerialNumber();
+        } catch (SecurityException e) {
+            // Permission can disappear if the adapter is unplugged.
+            return null;
         }
     }
 
+    private void finishRtlUsbPermission(boolean granted) {
+        UsbDevice device = mPendingRtlUsbDevice;
+        if (device == null) return;
+        mPendingRtlUsbDevice = null;
+        mPendingRtlUsbToken = null;
+        nativeRtlUsbPermissionResult(device.getDeviceId(), granted,
+                granted ? rtlUsbSerial(device) : null);
+    }
+
+    public int requestRtlUsbPermissionFromNative(final int deviceId) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                requestRtlUsbPermission(deviceId);
+            }
+        });
+        return 1;
+    }
+
+    private void requestRtlUsbPermission(int deviceId) {
+        UsbDevice device = findRtlUsbDevice(deviceId);
+        if (isDestroyed() || device == null) {
+            nativeRtlUsbPermissionResult(deviceId, false, null);
+            return;
+        }
+        if (mUsbManager.hasPermission(device)) {
+            nativeRtlUsbPermissionResult(deviceId, true, rtlUsbSerial(device));
+            return;
+        }
+        if (!mReceiverRegistered) {
+            nativeRtlUsbPermissionResult(deviceId, false, null);
+            return;
+        }
+        mPendingRtlUsbDevice = device;
+        mPendingRtlUsbToken = UUID.randomUUID().toString();
+        Intent reply = new Intent(ACTION_RTL_USB_PERMISSION).setPackage(getPackageName());
+        reply.putExtra(EXTRA_RTL_USB_TOKEN, mPendingRtlUsbToken);
+        try {
+            PendingIntent pending = PendingIntent.getBroadcast(this, REQ_RTL_USB_PERMISSION,
+                    reply, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_ONE_SHOT
+                            | PendingIntent.FLAG_CANCEL_CURRENT);
+            mUsbManager.requestPermission(device, pending);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "RTL-SDR USB permission request failed", e);
+            finishRtlUsbPermission(false);
+        }
+    }
+
+    /** Returns a descriptor owned by native code, or -1. */
+    public int openRtlUsbFdFromNative(int deviceId, int vendorId, int productId,
+                                      String expectedSerial) {
+        UsbDevice device = findRtlUsbDevice(deviceId);
+        if (device == null || !mUsbManager.hasPermission(device)
+                || device.getVendorId() != vendorId || device.getProductId() != productId
+                || (expectedSerial != null && !expectedSerial.equals(rtlUsbSerial(device)))) {
+            return -1;
+        }
+        UsbDeviceConnection connection = null;
+        try {
+            connection = mUsbManager.openDevice(device);
+            if (connection == null || connection.getFileDescriptor() < 0) return -1;
+            try (ParcelFileDescriptor duplicate = ParcelFileDescriptor.fromFd(connection.getFileDescriptor())) {
+                return duplicate.detachFd();
+            }
+        } catch (java.io.IOException | RuntimeException e) {
+            Log.w(TAG, "Could not open the selected RTL-SDR USB device", e);
+            return -1;
+        } finally {
+            if (connection != null) connection.close();
+        }
+    }
 
     private void registerUsbReceiver() {
         if (mReceiverRegistered) return;
@@ -413,6 +532,14 @@ public class MainActivity extends NativeActivity {
                     // Signal the native thread that may be blocked in
                     // android_request_usb_permission() waiting on the result.
                     signalNativeUsbPermissionResult(fdReady);
+                } else if (ACTION_RTL_USB_PERMISSION.equals(action)) {
+                    if (mPendingRtlUsbDevice == null || !mPendingRtlUsbToken.equals(
+                            intent.getStringExtra(EXTRA_RTL_USB_TOKEN))) return;
+                    UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                    UsbDevice attached = findRtlUsbDevice(mPendingRtlUsbDevice.getDeviceId());
+                    finishRtlUsbPermission(attached != null && attached.equals(device)
+                            && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                            && mUsbManager.hasPermission(attached));
                 } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                     UsbDevice device = (UsbDevice)
                             intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
@@ -425,9 +552,11 @@ public class MainActivity extends NativeActivity {
                     UsbDevice device = (UsbDevice)
                             intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                     updateUsbDevicePresence();
+                    if (device != null && device.equals(mPendingRtlUsbDevice)) {
+                        finishRtlUsbPermission(false);
+                    }
                     if (device != null && isPermissionCandidate(device)) {
                         Log.i(TAG, "USB device detached: " + device.getDeviceName());
-                        closeUsbConnectionForDeviceName(device.getDeviceName());
                         clearNativeUsbFd();
                         signalNativeUsbPermissionResult(false);
                     }
@@ -435,6 +564,7 @@ public class MainActivity extends NativeActivity {
             }
         };
         IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
+        filter.addAction(ACTION_RTL_USB_PERMISSION);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         // CRITICAL: use RECEIVER_EXPORTED, not NOT_EXPORTED. The permission-
@@ -481,11 +611,7 @@ public class MainActivity extends NativeActivity {
                     signalNativePickerResult(pickerKindForPlaybackChannel(channel), false, null);
                     return;
                 }
-                if (!hasMediaPermission()) {
-                    mPendingPlaybackChannel = channel;
-                    requestMediaPermissionIfNeeded();
-                    return;
-                }
+                // ACTION_OPEN_DOCUMENT grants read access to the selected URI.
                 launchPlaybackFilePicker(channel);
             }
         });
@@ -726,7 +852,7 @@ public class MainActivity extends NativeActivity {
                 if (openUsbDeviceAndHandFd(device)) {
                     openedFdCount++;
                 }
-            } else {
+            } else if (mReceiverRegistered) {
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
                 // CRITICAL: the intent MUST be explicit (set our package) or
@@ -773,67 +899,34 @@ public class MainActivity extends NativeActivity {
 
     private boolean openUsbDeviceAndHandFd(UsbDevice device) {
         if (device == null || mUsbManager == null) return false;
-        String key = device.getDeviceName();
-        // Always reopen on handoff to avoid stale/reused descriptors after
-        // previous native sessions close wrapped libusb handles.
-        closeUsbConnectionForDeviceName(key);
         UsbDeviceConnection connection = mUsbManager.openDevice(device);
         if (connection == null) {
             Log.e(TAG, "openDevice() returned null for " + device.getDeviceName());
             return false;
         }
 
-        int fd = connection.getFileDescriptor();
-        if (fd < 0) {
-            try { connection.close(); } catch (Exception ignored) {}
-            Log.e(TAG, "openDevice() returned invalid fd for " + device.getDeviceName());
-            return false;
-        }
-        mOpenConnections.put(key, connection);
-
-        Log.i(TAG, "USB granted for " + device.getDeviceName() + ", fd=" + fd);
-        Toast.makeText(this, "USB fd handed to native: " + fd, Toast.LENGTH_LONG).show();
         try {
-            nativeSetUsbFd(fd);
+            int fd = connection.getFileDescriptor();
+            if (fd < 0 || !nativeSetUsbFd(fd)) {
+                Log.e(TAG, "Could not hand off USB descriptor for " + device.getDeviceName());
+                return false;
+            }
+            Log.i(TAG, "USB granted for " + device.getDeviceName());
             return true;
         } catch (UnsatisfiedLinkError e) {
             Log.e(TAG, "nativeSetUsbFd unavailable: " + e.getMessage());
+            return false;
+        } finally {
+            connection.close();
         }
-        return false;
-        // Keep the connection alive: native code (libusb) now owns the fd, but
-        // Android requires the UsbDeviceConnection to stay reachable so the fd
-        // remains valid. We intentionally do not close it here; it is closed when
-        // the native side is done (hsdaoh_close / app teardown).
     }
 
     private int pickerKindForPlaybackChannel(int channel) {
         return channel == 1 ? PICKER_KIND_PLAYBACK_B : PICKER_KIND_PLAYBACK_A;
     }
 
-    private String[] mediaPermissionList() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            return new String[]{android.Manifest.permission.READ_MEDIA_AUDIO};
-        }
-        return new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE};
-    }
-
-    private boolean hasMediaPermission() {
-        String[] perms = mediaPermissionList();
-        for (String perm : perms) {
-            if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private void requestMediaPermissionIfNeeded() {
-        if (hasMediaPermission()) return;
-        Log.i(TAG, "Requesting media read permission for Android file picker");
-        requestPermissions(mediaPermissionList(), REQ_MEDIA);
-    }
-
     private void launchOutputFolderPicker() {
+        if (!beginPicker(PICKER_KIND_OUTPUT_DIR)) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -842,15 +935,17 @@ public class MainActivity extends NativeActivity {
             startActivityForResult(intent, REQ_PICK_OUTPUT_DIR);
         } catch (Exception e) {
             Log.e(TAG, "Failed to launch output folder picker: " + e.getMessage());
-            signalNativePickerResult(PICKER_KIND_OUTPUT_DIR, false, null);
+            completePicker(PICKER_KIND_OUTPUT_DIR, false, null);
         }
     }
 
     private void launchPlaybackFilePicker(int channel) {
+        int kind = pickerKindForPlaybackChannel(channel);
+        if (!beginPicker(kind)) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("audio/*");
-        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"audio/flac", "audio/x-flac"});
+        // Document providers can label .s16 as arbitrary binary data.
+        intent.setType("*/*");
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         int requestCode = channel == 1 ? REQ_PICK_PLAYBACK_B : REQ_PICK_PLAYBACK_A;
@@ -858,7 +953,7 @@ public class MainActivity extends NativeActivity {
             startActivityForResult(intent, requestCode);
         } catch (Exception e) {
             Log.e(TAG, "Failed to launch playback file picker: " + e.getMessage());
-            signalNativePickerResult(pickerKindForPlaybackChannel(channel), false, null);
+            completePicker(kind, false, null);
         }
     }
 
@@ -889,9 +984,10 @@ public class MainActivity extends NativeActivity {
     }
 
     private void handleOutputDirPickerResult(int resultCode, Intent data) {
+        if (mActivePickerKind != PICKER_KIND_OUTPUT_DIR) return;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             Toast.makeText(this, "Folder picker: no result (resultCode=" + resultCode + ")", Toast.LENGTH_LONG).show();
-            signalNativePickerResult(PICKER_KIND_OUTPUT_DIR, false, null);
+            completePicker(PICKER_KIND_OUTPUT_DIR, false, null);
             return;
         }
         Uri uri = data.getData();
@@ -906,7 +1002,7 @@ public class MainActivity extends NativeActivity {
                     "Folder needs 'All files access' — enable it for MISRC, then pick the folder again",
                     Toast.LENGTH_LONG).show();
             requestAllFilesAccess();
-            signalNativePickerResult(PICKER_KIND_OUTPUT_DIR, false, null);
+            completePicker(PICKER_KIND_OUTPUT_DIR, false, null);
             return;
         }
         if (path == null) {
@@ -919,21 +1015,57 @@ public class MainActivity extends NativeActivity {
         } else {
             Toast.makeText(this, "Folder picked: " + path, Toast.LENGTH_LONG).show();
         }
-        signalNativePickerResult(PICKER_KIND_OUTPUT_DIR, path != null && !path.isEmpty(), path);
+        completePicker(PICKER_KIND_OUTPUT_DIR, path != null && !path.isEmpty(), path);
     }
 
     private void handlePlaybackPickerResult(int channel, int resultCode, Intent data) {
         int kind = pickerKindForPlaybackChannel(channel);
+        if (mActivePickerKind != kind || mPlaybackImport != null) return;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             Toast.makeText(this, "File picker: no result (ch=" + channel + ")", Toast.LENGTH_LONG).show();
-            signalNativePickerResult(kind, false, null);
+            completePicker(kind, false, null);
             return;
         }
         Uri uri = data.getData();
         persistGrantedUriPermissions(data, uri);
-        String copiedPath = copyDocumentToAppPlaybackFile(uri, channel);
-        Toast.makeText(this, "File imported: " + (copiedPath != null ? copiedPath : "(failed)"), Toast.LENGTH_LONG).show();
-        signalNativePickerResult(kind, copiedPath != null && !copiedPath.isEmpty(), copiedPath);
+        mPlaybackImport = new PlaybackImport(uri, channel);
+        mPlaybackImport.start();
+    }
+
+    private final class PlaybackImport extends Thread {
+        private final Uri uri;
+        private final int channel;
+
+        PlaybackImport(Uri uri, int channel) {
+            super("MISRC playback import");
+            this.uri = uri;
+            this.channel = channel;
+        }
+
+        @Override
+        public void run() {
+            File imported = null;
+            try {
+                imported = copyDocumentToAppPlaybackFile(uri, channel);
+            } catch (RuntimeException e) {
+                Log.e(TAG, "Playback import failed", e);
+            }
+            File result = imported;
+            runOnUiThread(() -> {
+                if (mPlaybackImport != this) {
+                    if (result != null) deletePlaybackImport(result);
+                    return;
+                }
+                mPlaybackImport = null;
+                String path = result != null ? result.getAbsolutePath() : null;
+                boolean accepted = completePicker(pickerKindForPlaybackChannel(channel), path != null, path);
+                if (!accepted && result != null) deletePlaybackImport(result);
+                Toast.makeText(MainActivity.this,
+                        accepted && path != null ? "File imported: " + path :
+                                "Playback import failed. Select a FLAC or .s16 RF file.",
+                        Toast.LENGTH_LONG).show();
+            });
+        }
     }
 
     private void persistGrantedUriPermissions(Intent data, Uri uri) {
@@ -996,8 +1128,49 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    private String copyDocumentToAppPlaybackFile(Uri uri, int channel) {
+    private String playbackDisplayName(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (column >= 0) return cursor.getString(column);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Could not read playback document name", e);
+        }
+        return null;
+    }
+
+    private static String playbackImportName(String displayName, String mimeType, int channel) {
+        if (displayName != null && displayName.indexOf('/') < 0 && displayName.indexOf('\0') < 0) {
+            String lower = displayName.toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".s16") || lower.endsWith(".flac")) return displayName;
+        }
+        if ("audio/flac".equalsIgnoreCase(mimeType) || "audio/x-flac".equalsIgnoreCase(mimeType)) {
+            return channel == 1 ? "playback_b.flac" : "playback_a.flac";
+        }
+        return null;
+    }
+
+    private static void deletePlaybackImport(File file) {
+        file.delete();
+        file.getParentFile().delete();
+    }
+
+    private File copyDocumentToAppPlaybackFile(Uri uri, int channel) {
         if (uri == null) return null;
+        String displayName = playbackDisplayName(uri);
+        String name;
+        try {
+            name = playbackImportName(displayName, getContentResolver().getType(uri), channel);
+        } catch (RuntimeException e) {
+            name = playbackImportName(displayName, null, channel);
+        }
+        if (name == null) {
+            Log.w(TAG, "Unsupported playback document; select a FLAC or .s16 file");
+            return null;
+        }
+
         File baseDir = getExternalFilesDir(null);
         if (baseDir == null) baseDir = getFilesDir();
         if (baseDir == null) return null;
@@ -1008,36 +1181,45 @@ public class MainActivity extends NativeActivity {
             return null;
         }
 
-        String name = (channel == 1 ? "playback_b_" : "playback_a_")
-                + System.currentTimeMillis() + ".flac";
-        File outFile = new File(playbackDir, name);
-        try (InputStream in = getContentResolver().openInputStream(uri);
-             OutputStream out = new FileOutputStream(outFile)) {
-            if (in == null) return null;
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
+        // Keep the exact filename for RAW sample-rate and scaling detection.
+        // A unique parent avoids collisions without lengthening the filename.
+        File importDir = new File(playbackDir, UUID.randomUUID().toString());
+        if (!importDir.mkdir()) {
+            Log.e(TAG, "Failed to create playback import directory: " + importDir.getAbsolutePath());
+            return null;
+        }
+        File outFile = new File(importDir, name);
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("Document provider returned no input stream");
+            try (OutputStream out = new FileOutputStream(outFile)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while (!Thread.currentThread().isInterrupted() && (n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Playback import canceled");
+                }
             }
-            out.flush();
-            Log.i(TAG, "Imported playback file to " + outFile.getAbsolutePath());
-            return outFile.getAbsolutePath();
         } catch (Exception e) {
+            deletePlaybackImport(outFile);
             Log.e(TAG, "Playback import failed: " + e.getMessage());
             return null;
         }
+        Log.i(TAG, "Imported playback file to " + outFile.getAbsolutePath());
+        return outFile;
     }
 
     @Override
     protected void onDestroy() {
-        clearNativeUsbFd();
-        for (Map.Entry<String, UsbDeviceConnection> entry : mOpenConnections.entrySet()) {
-            UsbDeviceConnection conn = entry.getValue();
-            if (conn != null) {
-                try { conn.close(); } catch (Exception ignored) {}
-            }
+        if (mPlaybackImport != null) {
+            PlaybackImport pending = mPlaybackImport;
+            mPlaybackImport = null;
+            pending.interrupt();
         }
-        mOpenConnections.clear();
+        if (mActivePickerKind != 0) completePicker(mActivePickerKind, false, null);
+        finishRtlUsbPermission(false);
+        clearNativeUsbFd();
         if (mReceiverRegistered) {
             try { unregisterReceiver(mUsbReceiver); } catch (Exception ignored) {}
             mReceiverRegistered = false;

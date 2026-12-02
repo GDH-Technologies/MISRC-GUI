@@ -42,6 +42,7 @@
 #undef CloseWindow
 
 #include "gui_win32_modal.h"
+#include "gui_caption_logic.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -128,6 +129,205 @@ static void gui_win32_snap_track_cursor(void)
     } else {
         s_top_zone_enter_ms = 0;
     }
+}
+
+// Dark title bar (harrypm 2026-11-30: "fix top bar theme to darkmode for
+// windows"): the app is dark-themed, but Windows draws the caption in the
+// light system theme. DWMWA_USE_IMMERSIVE_DARK_MODE is 20 from Windows 10
+// 20H1 and 19 on 1809..1909; older builds reject both and keep the light
+// bar. dwmapi.dll is loaded at runtime so the link line does not change.
+// SWP_FRAMECHANGED repaints a caption that is already on screen.
+//
+// Caption colour (harrypm 2026-11-30: "would be nice if it matched the blue
+// of the actual window kinda like VScode does"): Windows 11 (build 22000+)
+// takes DWMWA_BORDER_COLOR / CAPTION_COLOR / TEXT_COLOR (34 / 35 / 36), set
+// to the top bar's COLOR_TOOLBAR_BG (50, 50, 58) and the UI's light text.
+// Windows 10 rejects them and keeps the dark caption; a matching caption
+// there would need a custom-drawn title bar (as VS Code does).
+// COLORREF is 0x00BBGGRR (RGB() lives in wingdi, excluded by NOGDI).
+#define GUI_WIN32_COLORREF(r, g, b) ((COLORREF)((r) | ((g) << 8) | ((b) << 16)))
+#define GUI_WIN32_CAPTION_RGB GUI_WIN32_COLORREF(50, 50, 58)     // = COLOR_TOOLBAR_BG
+#define GUI_WIN32_CAPTION_TEXT GUI_WIN32_COLORREF(220, 220, 225)
+typedef HRESULT (WINAPI *gui_dwm_set_attr_fn)(HWND, DWORD, LPCVOID, DWORD);
+
+static void gui_win32_dark_title_bar(HWND hwnd)
+{
+    static gui_dwm_set_attr_fn set_attr = NULL;
+    static bool loaded = false;
+    if (!hwnd) return;
+    if (!loaded) {
+        loaded = true;
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        if (dwm) set_attr = (gui_dwm_set_attr_fn)(VOID *)GetProcAddress(dwm, "DwmSetWindowAttribute");
+    }
+    if (!set_attr) return;
+    BOOL on = TRUE;
+    if (FAILED(set_attr(hwnd, 20, &on, sizeof(on))) &&
+        FAILED(set_attr(hwnd, 19, &on, sizeof(on)))) return;
+    const COLORREF caption = GUI_WIN32_CAPTION_RGB, text = GUI_WIN32_CAPTION_TEXT;
+    (void)set_attr(hwnd, 34, &caption, sizeof(caption));   // Win11 only
+    (void)set_attr(hwnd, 35, &caption, sizeof(caption));
+    (void)set_attr(hwnd, 36, &text, sizeof(text));
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+// Extra windows (pop-out panels): only the render timer, no snap logic.
+#define GUI_WIN32_MODAL_EXTRA 8
+static struct { HWND hwnd; WNDPROC orig; bool in_loop; } s_extra[GUI_WIN32_MODAL_EXTRA];
+
+static LRESULT CALLBACK gui_win32_extra_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    int i = 0;
+    while (i < GUI_WIN32_MODAL_EXTRA && s_extra[i].hwnd != hwnd) i++;
+    if (i == GUI_WIN32_MODAL_EXTRA) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+        case WM_ENTERSIZEMOVE:
+            s_extra[i].in_loop = true;
+            SetTimer(hwnd, GUI_WIN32_MODAL_TIMER_ID, GUI_WIN32_MODAL_TIMER_MS, NULL);
+            break;
+        case WM_TIMER:
+            if (wp == GUI_WIN32_MODAL_TIMER_ID && s_extra[i].in_loop && s_frame_cb) {
+                s_frame_cb(s_frame_ctx);   // render-only frame, the main window's too
+                return 0;
+            }
+            break;
+        case WM_EXITSIZEMOVE:
+            s_extra[i].in_loop = false;
+            KillTimer(hwnd, GUI_WIN32_MODAL_TIMER_ID);
+            break;
+        default:
+            break;
+    }
+    return CallWindowProcW(s_extra[i].orig, hwnd, msg, wp, lp);
+}
+
+bool gui_win32_modal_attach_window(void *window)
+{
+    HWND hwnd = (HWND)window;
+    if (!hwnd) return false;
+    gui_win32_dark_title_bar(hwnd);
+    int free_slot = -1;
+    for (int i = 0; i < GUI_WIN32_MODAL_EXTRA; i++) {
+        if (s_extra[i].hwnd == hwnd) return true;
+        if (!s_extra[i].hwnd && free_slot < 0) free_slot = i;
+    }
+    if (free_slot < 0) return false;
+    WNDPROC orig = (WNDPROC)(VOID *)SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
+                                                      (LONG_PTR)(VOID *)gui_win32_extra_proc);
+    if (!orig) return false;
+    s_extra[free_slot].hwnd = hwnd;
+    s_extra[free_slot].orig = orig;
+    s_extra[free_slot].in_loop = false;
+    return true;
+}
+
+void gui_win32_modal_detach_window(void *window)
+{
+    HWND hwnd = (HWND)window;
+    for (int i = 0; i < GUI_WIN32_MODAL_EXTRA; i++) {
+        if (!hwnd || s_extra[i].hwnd != hwnd) continue;
+        KillTimer(hwnd, GUI_WIN32_MODAL_TIMER_ID);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)(VOID *)s_extra[i].orig);
+        s_extra[i].hwnd = NULL;
+        s_extra[i].orig = NULL;
+        s_extra[i].in_loop = false;
+    }
+}
+
+bool gui_win32_modal_in_loop(void)
+{
+    if (s_in_modal_loop) return true;
+    for (int i = 0; i < GUI_WIN32_MODAL_EXTRA; i++) if (s_extra[i].in_loop) return true;
+    return false;
+}
+
+// App-drawn caption (harrypm 2026-11-30: "I want its colour to not be black
+// but the same ... as the app like how vs-code is"). Windows 10 has no
+// per-app caption colour, so the app draws its own caption strip (title +
+// min / max / close, gui_ui.c "TitleBar") in the top bar's colour, and the
+// window keeps its real frame: WM_NCCALCSIZE removes only the system
+// caption (left / right / bottom borders stay native), WM_NCHITTEST maps
+// the drawn strip to HTCAPTION (native drag, snap, double-click maximise,
+// Alt+Space menu) and the top edge to HTTOP* (resize). The buttons stay
+// HTCLIENT and are clicked through the normal UI. Off for a window without
+// WS_CAPTION (F11 borderless fullscreen).
+static bool s_caption_app = false;
+static int s_caption_h_px = 0;        // drawn strip height (client px)
+static int s_caption_buttons_x0 = 0;  // first caption button (client px)
+
+static int gui_win32_frame_px(HWND hwnd)
+{
+    (void)hwnd;
+    return GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+}
+
+static bool gui_win32_has_caption_style(HWND hwnd)
+{
+    return (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+}
+
+bool gui_win32_caption_active(void)
+{
+    return s_caption_app && s_hwnd && gui_win32_has_caption_style(s_hwnd);
+}
+
+void gui_win32_caption_enable(bool on)
+{
+    s_caption_app = on;
+    if (s_hwnd)
+        SetWindowPos(s_hwnd, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+void gui_win32_caption_set_layout(int height_px, int buttons_x0_px)
+{
+    s_caption_h_px = height_px > 0 ? height_px : 0;
+    s_caption_buttons_x0 = buttons_x0_px;
+}
+
+bool gui_win32_caption_is_maximized(void)
+{
+    return s_hwnd && IsZoomed(s_hwnd);
+}
+
+void gui_win32_caption_command(int cmd)
+{
+    if (!s_hwnd) return;
+    WPARAM sc = cmd == 0 ? SC_MINIMIZE : cmd == 2 ? SC_CLOSE
+              : (IsZoomed(s_hwnd) ? SC_RESTORE : SC_MAXIMIZE);
+    PostMessageW(s_hwnd, WM_SYSCOMMAND, sc, 0);
+}
+
+// Returns true (and *out) when the app caption handles the message.
+static bool gui_win32_caption_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT *out)
+{
+    if (!s_caption_app || !gui_win32_has_caption_style(hwnd)) return false;
+    if (msg == WM_NCCALCSIZE && wp) {
+        NCCALCSIZE_PARAMS *pr = (NCCALCSIZE_PARAMS *)lp;
+        const LONG top = pr->rgrc[0].top;
+        *out = CallWindowProcW(s_orig_proc, hwnd, msg, wp, lp);
+        pr->rgrc[0].top = top;   // drop the system caption + top border only
+        if (IsZoomed(hwnd)) pr->rgrc[0].top += gui_win32_frame_px(hwnd);
+        return true;
+    }
+    if (msg == WM_NCHITTEST) {
+        LRESULT hit = CallWindowProcW(s_orig_proc, hwnd, msg, wp, lp);
+        POINT pt = { (SHORT)LOWORD(lp), (SHORT)HIWORD(lp) };
+        ScreenToClient(hwnd, &pt);
+        RECT rc; GetClientRect(hwnd, &rc);
+        switch (gui_caption_hit(hit == HTCLIENT, pt.x, pt.y, rc.right, gui_win32_frame_px(hwnd),
+                                IsZoomed(hwnd) != 0, s_caption_h_px, s_caption_buttons_x0)) {
+            case GUI_CAPTION_HIT_CLIENT:   *out = HTCLIENT; break;
+            case GUI_CAPTION_HIT_CAPTION:  *out = HTCAPTION; break;
+            case GUI_CAPTION_HIT_TOP:      *out = HTTOP; break;
+            case GUI_CAPTION_HIT_TOPLEFT:  *out = HTTOPLEFT; break;
+            case GUI_CAPTION_HIT_TOPRIGHT: *out = HTTOPRIGHT; break;
+            default:                       *out = hit; break;
+        }
+        return true;
+    }
+    return false;
 }
 
 static LRESULT CALLBACK gui_win32_modal_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -277,7 +477,14 @@ static LRESULT CALLBACK gui_win32_modal_proc(HWND hwnd, UINT msg, WPARAM wp, LPA
                 break;
         }
     }
+    LRESULT caption_result = 0;
+    if (gui_win32_caption_proc(hwnd, msg, wp, lp, &caption_result)) return caption_result;
     return CallWindowProcW(s_orig_proc, hwnd, msg, wp, lp);
+}
+
+void gui_win32_window_theme(void *window)
+{
+    gui_win32_dark_title_bar((HWND)window);
 }
 
 bool gui_win32_modal_install(void)
@@ -285,6 +492,7 @@ bool gui_win32_modal_install(void)
     HWND hwnd = (HWND)GetWindowHandle();
     if (!hwnd) return false;
     if (s_hwnd == hwnd) return true;    // already installed
+    gui_win32_dark_title_bar(hwnd);
     s_orig_proc = (WNDPROC)(VOID *)SetWindowLongPtrW(
         hwnd, GWLP_WNDPROC, (LONG_PTR)(VOID *)gui_win32_modal_proc);
     if (!s_orig_proc) return false;

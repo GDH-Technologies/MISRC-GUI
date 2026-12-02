@@ -24,6 +24,12 @@
 #include "../assets/misrc_icon_png_data.h"
 #include "../assets/space_mono_font_data.h"
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <stdio.h>             // fprintf (GPU rescue supervisor)
+#include <sys/wait.h>          // waitpid (GPU rescue supervisor)
+#include <time.h>              // nanosleep (GPU rescue supervisor)
+#include <unistd.h>            // fork, execv (GPU rescue supervisor)
+#endif
 #include "gui_app.h"
 #include "gui_updater.h"
 #if !defined(__ANDROID__)
@@ -36,6 +42,19 @@
 #endif
 #include "../input/gui_playback.h"
 #include "../visualization/gui_text.h"
+#include "../visualization/gui_wfm_panel.h"
+#include "../visualization/gui_histogram_panel.h"   // --histogram
+#include "../signal/gui_demod.h"   // --radio
+#include "../visualization/gui_vectorscope_panel.h"
+#include "../visualization/gui_hifi_panel.h"
+#include "../visualization/gui_popout.h"
+#include "../processing/gui_hifi34.h"
+#include "../input/gui_source_meta.h"
+#include "../signal/gui_rf_scopes.h"
+#include "../visualization/gui_spectrogram.h"
+#include "../signal/gui_cvbs.h"   // gui_video_panel_sync_source (field step)
+#include "../input/gui_cut_markers.h"   // --markers preset
+#include "../visualization/gui_oscilloscope.h"   // --wave
 #include "../input/gui_capture.h"
 #include "../input/gui_preview_v4l2.h"
 #include "../output/gui_video_record.h"
@@ -53,6 +72,7 @@
 #include "gui_session.h"
 #include "gui_capture_meta.h"
 #include "../net/gui_monitor_audio.h"
+#include "../net/gui_monitor_transport.h"
 #include "../../common/threading.h"
 #include "../../common/utf8_argv.h"
 #include "version.h"
@@ -64,12 +84,12 @@
 #include <string.h>
 #include <math.h>
 #include <ctype.h>
+#include <limits.h>
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <signal.h>
 #endif
 #if defined(__APPLE__)
 #include <unistd.h>
-#include <limits.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
@@ -141,7 +161,6 @@ static void print_usage(const char *program_name) {
             "  --session-selftest                         (--session overlay is never saved)\n"
             "  --capture-meta-selftest [keep_dir] [secs]  (sidecar, log block, FLAC tags)\n"
             "  --record-gate-selftest                     (no record start while finalizing)\n"
-            "  --record-order-selftest [keep_dir]         (every sample once, in order, through an overflow)\n"
             "\n"
             "Headless update mode (the same pipeline as the in-app updater;\n"
             "prints key: value lines for humans and automated tests):\n"
@@ -181,6 +200,78 @@ static void print_usage(const char *program_name) {
             "--gen-format <format> preload the Test Gen tape format: vhs|svhs|\n"
             "           betamax|video8|hi8 (or 0-4). Mirrors the Fmt button on\n"
             "           FM RF waveform panels (the RF modulation family).\n"
+            "--panel-view <a|b>:<left>[,<right>] set a channel's panel view(s) at\n"
+            "           launch: waveform|fft|video|hifi|vector|wfm|histogram|spectro|radio\n"
+            "           (waterfall = spectro with Dir Vertical). One view = single\n"
+            "           panel, two = split. Repeatable for both channels.\n"
+            "--wfm <key=value,...> launch state of WFM (waveform monitor) panels:\n"
+            "           channel=y|yc|c, range=active|frame, units=ire|mv,\n"
+            "           phosphor=on|off, intensity=0.1..10, system=auto|pal|ntsc|\n"
+            "           secam (any subset; defaults y, active, ire, off, 3.0, auto).\n"
+            "--histogram <key=value,...> launch state of Histogram panels:\n"
+            "           mode=amplitude|parade (Parade = R / G / B raster of the\n"
+            "           channel's Video panel picture), channel=rgb|r|g|b|w\n"
+            "           (w = luma), area=active|full, range=8|10 (8-bit 0..255 /\n"
+            "           10-bit 0..1023 scale), bins=64..4096 (any subset;\n"
+            "           defaults parade, rgb, active, 8, 4096).\n"
+            "--popout <a|b>:<left|right>[,...] open those panels in pop-out windows\n"
+            "           (own window per panel, any screen, F11 = fullscreen).\n"
+            "--hifi <key=value,...> Hi-Fi audio decode on CH3/4 + HiFi panels:\n"
+            "           decode=off|auto|pal|ntsc|beta (the Decoder button; off default),\n"
+            "           src=auto|a|b (RF channel; auto = carrier probe),\n"
+            "           fmt=auto|pal|ntsc|beta (auto = VHS PAL / NTSC carrier pair),\n"
+            "           span=10|20|50|100|250|500|1000|2000 (HiFi panel ms).\n"
+            "--vector <key=value,...> launch state of Vector (vectorscope) panels:\n"
+            "           mode=standard|advanced, lines=active|whole|burst|porch\n"
+            "           (porch: SECAM's burst window), field=active|whole,\n"
+            "           graticule=75|100|both|off,\n"
+            "           plot=points|density, colour=mono|multi|blend, trace=on|off,\n"
+            "           intensity=1..10, system=auto|pal|ntsc|secam (any subset;\n"
+            "           defaults standard, whole, active, 75, points, mono, on, 3,\n"
+            "           auto; lines/field apply to the Advanced mode).\n"
+            "--spectro <key=value,...> launch state of Spectro panels:\n"
+            "           dir=horizontal|vertical (readout direction: time across,\n"
+            "           newest right / time down, newest top - the former\n"
+            "           Waterfall), palette=phosphor|heat, span=1field|1frame|\n"
+            "           2frames|3frames|5frames|10frames|25frames|1s|3s|10s|30s|60s\n"
+            "           (the paused window; any subset; defaults horizontal,\n"
+            "           heat, 1frame).\n"
+            "--video-frame active|full  launch Frame of Video panels (default full)\n"
+            "--titlebar app|system      Windows title bar: app colours (default) or system dark\n"
+            "--radio <key=value,...> Radio panel: tune=<Hz> (tuning line: offset\n"
+            "           from the I/Q centre, or the frequency on a real input; k / M\n"
+            "           suffixes), input=auto|iq|real (auto: I/Q on an SDR, else\n"
+            "           the panel's channel as a real signal), region=auto|eu|us|jp\n"
+            "           (WFM de-emphasis 50 / 75 us + AM 9 / 10 kHz raster; saved),\n"
+            "           range=1..6 (real input: RF zone, e.g. 5 = 80-100 MHz at 40 MSPS;\n"
+            "           tune=95.2M picks it by itself), zoom=1|2|4|8|16|32 (spectrum\n"
+            "           zoom around the tuning line; Ctrl + wheel; Shift = 100 Hz steps),\n"
+            "           mode=wfm|nfm|am|usb|lsb, bw=auto|<Hz>, sql=off|<dBFS -100..-1>,\n"
+            "           vol=0..2, out=12|34, and on an SDR: freq=<tuned MHz|Hz>,\n"
+            "           band=fm|air|2m|marine|70cm|pmr, gain=auto|<dB>, agc=on|off,\n"
+            "           rate=0.25M|1.024M|1.2M|1.536M|2.0M|2.048M|2.4M|2.56M|2.88M|3.2M\n"
+            "           (above 2.56M many RTL-SDRs drop samples; all saved),\n"
+            "           sweep=off|<lo>-<hi> (SDR wide view by retuning, e.g. 80M-100M)\n"
+            "--rtl-layout on|off  first capture on an RTL-SDR sets CH1 to a single\n"
+            "           Radio panel (default on)\n"
+            "--name-hints on|off  player mode: a playback file's name picks its\n"
+            "           channel's Video decoder (cvbs / rf, fm, vhs, beta, ld) and\n"
+            "           TV system (pal / ntsc / secam / mesecam) on open (default on)\n"
+            "--video <key=value,...> decoder mode of Video panels: decoder=cvbs|rf,\n"
+            "           system=pal|ntsc|secam|mesecam, format=vhs|betamax|laserdisc\n"
+            "           (RF Preview); overrides the saved panel setup\n"
+            "--video-fields frame|split|field  launch field view of Video panels\n"
+            "           (Frame = woven frame, Split = the two fields stacked,\n"
+            "           Field = the newest field stretched; the View button).\n"
+            "--wave <key=value,...>  launch state of Waveform panels: zoom=<1..128>\n"
+            "           (samples per pixel), lock=line|hs (paused player-mode Lock).\n"
+            "--auto-pause <seconds>  pause playback once, that long after it starts\n"
+            "           (the transport Pause; for paused-view automation).\n"
+            "--markers <a|b>:in=<samples>,out=<samples>,menu=open|closed\n"
+            "           cut markers (FLAC-Chop IN / OUT) for the first file that\n"
+            "           channel plays, in real RF samples, and / or open its\n"
+            "           marker menu (any subset). In the GUI: the [ | ] button\n"
+            "           beside Play / Loop, or I / O at the playhead.\n"
             "--auto-capture starts capture unattended ~1 s after launch (Local mode;\n"
             "           no --config required).\n"
             "--auto-record <seconds> runs a full unattended record cycle: start\n"
@@ -384,7 +475,13 @@ typedef struct {
     ddd_device_profile_t ddd_profile;
     char ddd_usb_path[DDD_STABLE_ID_MAX];
 #endif
+#if defined(__ANDROID__) && defined(ENABLE_RTLSDR)
+    android_rtlsdr_usb_identity_t rtl_identity;
+#endif
 } gui_reconnect_target_t;
+#if defined(__ANDROID__) && defined(ENABLE_RTLSDR)
+enum { GUI_RECONNECT_CONFIRM_RTL = -2 };
+#endif
 // Portable case-insensitive substring search (POSIX strcasestr is not
 // available on every target; keeps the binary dependency-light).
 static const char *gui_strcasestr_local(const char *haystack, const char *needle) {
@@ -419,6 +516,9 @@ static void gui_set_reconnect_target_from_selected(const gui_app_t *app, gui_rec
     target->index = -1;
     target->name[0] = '\0';
     target->serial[0] = '\0';
+#if defined(__ANDROID__) && defined(ENABLE_RTLSDR)
+    target->rtl_identity = (android_rtlsdr_usb_identity_t){.usb = {.id = -1}};
+#endif
 #ifdef ENABLE_DDD
     target->ddd_profile = DDD_DEVICE_NOT_DDD;
     target->ddd_usb_path[0] = '\0';
@@ -431,6 +531,11 @@ static void gui_set_reconnect_target_from_selected(const gui_app_t *app, gui_rec
     target->index = dev->index;
     snprintf(target->name, sizeof(target->name), "%s", dev->name);
     snprintf(target->serial, sizeof(target->serial), "%s", dev->serial);
+#if defined(__ANDROID__) && defined(ENABLE_RTLSDR)
+    if (dev->type == DEVICE_TYPE_RTLSDR) {
+        (void)gui_app_rtlsdr_reconnect_identity(dev->index, &target->rtl_identity);
+    }
+#endif
 #ifdef ENABLE_DDD
     if (dev->type == DEVICE_TYPE_DDD) {
         target->ddd_profile = dev->ddd_profile;
@@ -439,8 +544,50 @@ static void gui_set_reconnect_target_from_selected(const gui_app_t *app, gui_rec
     }
 #endif
 }
+#if defined(__ANDROID__) && defined(ENABLE_RTLSDR)
+static int gui_find_android_rtl_reconnect_device(const gui_app_t *app,
+                                                const gui_reconnect_target_t *target)
+{
+    android_rtlsdr_usb_device_t attached[ANDROID_RTL_USB_MAX_DEVICES];
+    int count = android_rtlsdr_list_usb_devices(attached, ANDROID_RTL_USB_MAX_DEVICES);
+    const android_rtlsdr_usb_identity_t *identity = &target->rtl_identity;
+    int candidate = -1;
+    unsigned matches = 0;
+    for (int i = 0; i < app->device_count; ++i) {
+        const device_info_t *device = &app->devices[i];
+        if (device->type != DEVICE_TYPE_RTLSDR) continue;
+        for (int j = 0; j < count; ++j) {
+            if (attached[j].id != device->index) continue;
+            bool same_model = identity->usb.id >= 0 &&
+                              attached[j].vid == identity->usb.vid &&
+                              attached[j].pid == identity->usb.pid;
+            if (device->index == target->index && strcmp(device->name, target->name) == 0 &&
+                (identity->usb.id < 0 || same_model)) return i;
+            if (same_model) {
+                candidate = i;
+                ++matches;
+            }
+            break;
+        }
+    }
+    if (!matches) return -1;
+
+    /* getDeviceId() is attachment-scoped. A single candidate can request
+     * permission so its serial can be verified before opening its descriptor. */
+    const char *serial = identity->serial;
+    while (*serial == '0') ++serial;
+    if (matches != 1 || !*serial || strcmp(serial, "1") == 0) {
+        return GUI_RECONNECT_CONFIRM_RTL;
+    }
+    return candidate;
+}
+#endif
+
 static int gui_find_reconnect_device(const gui_app_t *app, const gui_reconnect_target_t *target) {
     if (!app || !target || !target->valid) return -1;
+#if defined(__ANDROID__) && defined(ENABLE_RTLSDR)
+    if (target->type == DEVICE_TYPE_RTLSDR) return gui_find_android_rtl_reconnect_device(app, target);
+#endif
     int fallback_same_type = -1;
     for (int i = 0; i < app->device_count; i++) {
         const device_info_t *dev = &app->devices[i];
@@ -465,6 +612,14 @@ static int gui_find_reconnect_device(const gui_app_t *app, const gui_reconnect_t
                 return i;
             }
         } else if (target->type == DEVICE_TYPE_CXADC) {
+#if defined(__APPLE__)
+            // Native entries share index=1 (capture card count) and may share
+            // names. Never let those fallbacks select a different physical card.
+            if (strncmp(target->serial, "CXADC_MACOS_", 12) == 0) {
+                if (strcmp(dev->serial, target->serial) == 0) return i;
+                continue;
+            }
+#endif
             // Multiple synthetic CXADC entries can exist (e.g. CXADC Clockgen).
             // Match by marker serial/name first so reconnect preserves the
             // selected variant. (MISRC Clockgen now has its own device type.)
@@ -512,6 +667,10 @@ static int gui_find_reconnect_device(const gui_app_t *app, const gui_reconnect_t
     // DdD profiles are not interchangeable. If the selected profile/path is
     // absent, wait for it instead of falling back to another DdD device.
     if (target->type == DEVICE_TYPE_DDD) return -1;
+#endif
+#if defined(__APPLE__)
+    if (target->type == DEVICE_TYPE_CXADC &&
+        strncmp(target->serial, "CXADC_MACOS_", 12) == 0) return -1;
 #endif
     return fallback_same_type;
 }
@@ -712,12 +871,19 @@ static int gui_parse_gen_format(const char *text)
 // Shared Clay layout build (the main loop + the Windows modal frames).
 // Extracted so the modal-loop render driver renders the SAME layout the
 // main loop renders, from one source of truth.
+// Windows title bar: --titlebar app|system overrides the saved setting
+// (settings.titlebar_app, Settings panel "Title bar" toggle). -1 = unset.
+static int s_titlebar_arg = -1;
+
 static Clay_RenderCommandArray app_build_render_commands(gui_app_t *app)
 {
     Clay_BeginLayout();
+    gui_hifi34_update(app);   // before the routes: it may own the CH3/4 monitor source
     gui_video_update_rf_routes(app);
     gui_render_layout(app);
-    return Clay_EndLayout();
+    Clay_RenderCommandArray commands = Clay_EndLayout();
+    gui_ui_publish_caption_layout();   // Windows title bar hit test
+    return commands;
 }
 
 // One render-only frame driven from INSIDE the Windows modal move/size loop
@@ -743,9 +909,14 @@ static void app_modal_frame(void *ctx)
 
     Clay_RenderCommandArray render_commands = app_build_render_commands(app);
 
+    // Pop-out windows keep drawing while the main window or a pop-out is
+    // dragged (render-only inside the modal loop; harrypm 2026-11-26).
+    gui_popout_frame(app);
+
     BeginDrawing();
     ClearBackground(COLOR_BG);
     Clay_Raylib_Render(render_commands, fonts);
+    gui_popout_draw_fullscreen(app);
     rlDrawRenderBatchActive();
     SwapScreenBuffer();
 }
@@ -793,6 +964,7 @@ static int gui_run_role_headless_server(const char *config_path,
     bool started_once = false;
     double next_probe = gui_runtime_time();
     while (!s_headless_stop && !atomic_load(&do_exit)) {
+        gui_record_check_popup(&app);
         gui_net_poll_commands(&app);
         if (app.is_capturing) started_once = true;
         gui_app_poll_capture_start(&app);
@@ -911,6 +1083,374 @@ static int usbref_resolve_device_main(const char *config_path)
     return 0;
 }
 
+// --panel-view <a|b>:<left>[,<right>] (see print_usage). View names are the
+// view picker's names, lower case ("video", "vector", ...). Unknown values
+// print the accepted names and fail (hard rule: flags fail fast + log).
+// Playback field step (harrypm 2026-11-19: "add arrow keys to move by field
+// on a tap and slow frame advance on hold"): Left / Right move every playing
+// channel's playhead one FIELD a tap; held (after 0.4 s) they advance a FRAME
+// every 150 ms. Playing playback pauses on the first press. The field length
+// follows channel A's Video panel system (625 / 525), else the Video System
+// setting. Stands down while an editor owns the keyboard.
+#define FIELD_STEP_HOLD_DELAY_S 0.40
+#define FIELD_STEP_HOLD_PERIOD_S 0.15
+
+static double gui_field_step_seconds(const gui_app_t *app) {
+    int lines = app->settings.video_system == 1 ? 525 : 625;
+    const channel_panel_config_t *cfg = &app->panel_config_a;
+    const void *video = cfg->left_view == PANEL_VIEW_CVBS ? cfg->left_state
+                      : (cfg->split && cfg->right_view == PANEL_VIEW_CVBS) ? cfg->right_state : NULL;
+    if (video) (void)gui_video_panel_sync_source(video, NULL, &lines);
+    return lines == 525 ? 1001.0 / 60000.0 : 1.0 / 50.0;
+}
+
+static void gui_field_step(gui_app_t *app, int fields) {
+    const double field_s = gui_field_step_seconds(app);
+    for (int ch = 0; ch < 2; ch++) {
+        playback_file_info_t info = {0};
+        if (!gui_playback_get_selected_file_info(app, ch, &info) || !(info.real_sample_rate_hz > 0.0) ||
+            info.total_samples == 0) continue;
+        const double pos = (double)gui_playback_get_cue_samples_channel(app, ch);
+        double next = pos + (double)fields * field_s * info.real_sample_rate_hz;
+        if (next < 0.0) next = 0.0;
+        if (next > (double)(info.total_samples - 1)) next = (double)(info.total_samples - 1);
+        gui_playback_step_sample_channel(app, ch, (uint64_t)(next + 0.5));
+    }
+}
+
+static void gui_field_step_keys(gui_app_t *app) {
+    static int held_dir = 0;
+    static double next_at = 0.0;
+    const bool playback_dev = app->selected_device >= 0 && app->selected_device < app->device_count &&
+                              app->devices[app->selected_device].type == DEVICE_TYPE_PLAYBACK;
+    if (!playback_dev || !app->is_capturing || !gui_playback_is_running(app) ||
+        app->settings_panel_open || gui_ui_keyboard_captured()) {
+        held_dir = 0;
+        return;
+    }
+    const bool right = IsKeyDown(KEY_RIGHT), left = IsKeyDown(KEY_LEFT);
+    const int dir = right == left ? 0 : (right ? 1 : -1);
+    const double now = GetTime();
+    if ((IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_LEFT)) && dir != 0) {
+        if (gui_playback_get_state(app) == PLAYBACK_STATE_PLAYING) gui_playback_pause(app);
+        gui_field_step(app, dir);
+        held_dir = dir;
+        next_at = now + FIELD_STEP_HOLD_DELAY_S;
+        gui_app_set_status(app, dir > 0 ? "Field +1 (hold: frame advance)" : "Field -1 (hold: frame back)");
+        return;
+    }
+    if (dir == 0 || dir != held_dir) {
+        held_dir = 0;
+        return;
+    }
+    // Held: the next frame only once the last step has landed on screen
+    // (a step-back lead-in holds the Video panel; see gui_playback.c).
+    if (now >= next_at && !gui_playback_display_hold_channel(app, 0) &&
+        !gui_playback_display_hold_channel(app, 1)) {
+        gui_field_step(app, 2 * dir);
+        next_at = now + FIELD_STEP_HOLD_PERIOD_S;
+    }
+}
+
+// Cut markers from the keyboard: I / O set IN / OUT at the playhead of every
+// channel with a running playback file (the marker menu's Set IN / Set OUT).
+// Same gate as the field-step arrows; Ctrl / Cmd chords are left alone.
+// Player mode: the first time a channel opens a playback file, its Video
+// panels take the decoder / TV system the file name implies (harrypm
+// 2026-11-26; gui_video_name_hint). A changed path counts as a new open;
+// replays, loops and seeks of the same file keep the user's choice.
+static void gui_playback_name_hints(gui_app_t *app) {
+    static char last[2][sizeof(app->settings.playback_file_a)];
+    const bool playback_dev = app->selected_device >= 0 && app->selected_device < app->device_count &&
+                              app->devices[app->selected_device].type == DEVICE_TYPE_PLAYBACK;
+    if (!playback_dev || !app->is_capturing || !gui_playback_is_running(app)) return;
+    for (int ch = 0; ch < 2; ch++) {
+        const char *path = ch ? app->settings.playback_file_b : app->settings.playback_file_a;
+        if (!path[0] || strcmp(path, last[ch]) == 0) continue;
+        snprintf(last[ch], sizeof(last[ch]), "%s", path);
+        char summary[64];
+        if (gui_video_apply_name_hints(app, ch, path, summary, sizeof(summary))) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "CH%c Video: %s (from the file name)", ch ? 'B' : 'A', summary);
+            gui_app_set_status(app, msg);
+            fprintf(stderr, "[AUTO] name hint: channel %c -> %s\n", ch ? 'B' : 'A', summary);
+        }
+    }
+}
+
+// RTL-SDR stock layout (harrypm 2026-11-27: "channel 1 should be single
+// with view set to radio for stock mode with an RTLSDR enabled"): the first
+// capture on an RTL-SDR after another device (or at launch) sets CH1 to a
+// single Radio panel. Later reconnects keep whatever the user picked.
+static bool s_rtl_layout_enabled = true;   // --rtl-layout on|off
+static void gui_rtl_default_layout(gui_app_t *app) {
+    static bool was_rtl = false;
+    if (!app->is_capturing) return;
+    const bool rtl = app->selected_device >= 0 && app->selected_device < app->device_count &&
+                     app->devices[app->selected_device].type == DEVICE_TYPE_RTLSDR;
+    if (rtl && !was_rtl && s_rtl_layout_enabled && panel_view_type_available(PANEL_VIEW_DEMOD)) {
+        while (atomic_flag_test_and_set(&app->panel_config_lock)) {
+        }
+        panel_config_set_split(&app->panel_config_a, false);
+        panel_config_set_left_view(&app->panel_config_a, PANEL_VIEW_DEMOD);
+        atomic_flag_clear(&app->panel_config_lock);
+        fprintf(stderr, "[AUTO] RTL-SDR layout: CH1 single Radio\n");
+    }
+    was_rtl = rtl;
+}
+
+static bool gui_apply_panel_view_spec(gui_app_t *app, const char *arg, const char *source);
+
+// Diagnostics: MISRC_DEBUG_VIEW_SWITCH=<a|b>:<view>[,<view>]@<seconds>
+// applies a panel-view change mid-run (automated checks of what a panel
+// does when it is switched away, e.g. the Radio releasing its feed).
+static void gui_debug_view_switch(gui_app_t *app) {
+    static int state = 0;   // 0 unparsed, 1 armed, 2 done / off
+    static char spec[64];
+    static double at = 0.0;
+    if (state == 2) return;
+    if (state == 0) {
+        const char *env = getenv("MISRC_DEBUG_VIEW_SWITCH");
+        const char *amp = env ? strchr(env, '@') : NULL;
+        if (!env || !amp || (size_t)(amp - env) >= sizeof(spec)) { state = 2; return; }
+        memcpy(spec, env, (size_t)(amp - env));
+        spec[amp - env] = 0;
+        at = GetTime() + atof(amp + 1);
+        state = 1;
+    }
+    if (GetTime() < at) return;
+    state = 2;
+    while (atomic_flag_test_and_set(&app->panel_config_lock)) {
+    }
+    (void)gui_apply_panel_view_spec(app, spec, "MISRC_DEBUG_VIEW_SWITCH");
+    atomic_flag_clear(&app->panel_config_lock);
+}
+
+// Diagnostics: MISRC_DEBUG_CHANNEL_PAUSE=<a|b>@<start s>:<period s>[x<count>]
+// toggles one channel's Play/Pause (same call as its timeline button) on a
+// timer, for automated checks of per-channel transport (2026-11-28 crash).
+static void gui_debug_channel_pause(gui_app_t *app) {
+    static int state = 0;   // 0 unparsed, 1 armed, 2 off
+    static int ch = 0, left = 0;
+    static double next = 0.0, period = 1.0;
+    if (state == 2) return;
+    if (state == 0) {
+        const char *env = getenv("MISRC_DEBUG_CHANNEL_PAUSE");
+        char c = 0; double start = 0.0; int count = 20;
+        if (!env || sscanf(env, "%c@%lf:%lfx%d", &c, &start, &period, &count) < 3 ||
+            (c != 'a' && c != 'b') || period <= 0.0) { state = 2; return; }
+        ch = c == 'b'; left = count; next = GetTime() + start; state = 1;
+    }
+    if (GetTime() < next) return;
+    next += period;
+    if (!app->is_capturing || !gui_playback_is_running(app)) return;
+    const bool was = gui_playback_is_channel_paused(app, ch);
+    gui_playback_toggle_pause_channel(app, ch);
+    fprintf(stderr, "[DEBUG] channel %c %s (%d left)\n", ch ? 'B' : 'A',
+            was ? "resumed" : "paused", left - 1);
+    if (--left <= 0) state = 2;
+}
+
+static void gui_cut_marker_keys(gui_app_t *app) {
+    const bool playback_dev = app->selected_device >= 0 && app->selected_device < app->device_count &&
+                              app->devices[app->selected_device].type == DEVICE_TYPE_PLAYBACK;
+    if (!playback_dev || !app->is_capturing || !gui_playback_is_running(app) ||
+        app->settings_panel_open || gui_ui_keyboard_captured()) return;
+    if (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
+        IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER)) return;
+    const bool set_in = IsKeyPressed(KEY_I), set_out = IsKeyPressed(KEY_O);
+    if (set_in == set_out) return;
+    for (int ch = 0; ch < 2; ch++) {
+        const char *path = ch ? app->settings.playback_file_b : app->settings.playback_file_a;
+        if (!path[0]) continue;
+        (void)gui_ui_cut_marker_action(app, ch, set_in ? GUI_CUT_ACTION_SET_IN : GUI_CUT_ACTION_SET_OUT);
+    }
+}
+
+// --markers <a|b>:in=<samples>,out=<samples>,menu=open|closed (any subset):
+// launch cut markers for the first file the channel plays, and / or open its
+// marker menu (hard rule dev/gui_automation_flags_rules.md).
+static bool gui_parse_markers_arg(const char *arg) {
+    uint64_t in = UINT64_MAX, out = UINT64_MAX;
+    bool menu = false;
+    int ch = 0;
+    const char *p = arg;
+    if (!arg || !(tolower((unsigned char)arg[0]) == 'a' || tolower((unsigned char)arg[0]) == 'b') ||
+        arg[1] != ':' || !arg[2]) goto bad;
+    ch = tolower((unsigned char)arg[0]) == 'b';
+    p = arg + 2;
+    while (*p) {
+        const char *end = strchr(p, ',');
+        const size_t len = end ? (size_t)(end - p) : strlen(p);
+        char kv[64];
+        if (len == 0 || len >= sizeof(kv)) goto bad;
+        memcpy(kv, p, len);
+        kv[len] = '\0';
+        char *eq = strchr(kv, '=');
+        if (!eq) goto bad;
+        *eq = '\0';
+        const char *v = eq + 1;
+        if (strcmp(kv, "in") == 0 || strcmp(kv, "out") == 0) {
+            char *e = NULL;
+            if (!isdigit((unsigned char)v[0])) goto bad;
+            const unsigned long long n = strtoull(v, &e, 10);
+            if (!e || *e || n == ULLONG_MAX) goto bad;
+            if (kv[0] == 'i') in = (uint64_t)n; else out = (uint64_t)n;
+        } else if (strcmp(kv, "menu") == 0) {
+            if (strcmp(v, "open") == 0) menu = true;
+            else if (strcmp(v, "closed") == 0) menu = false;
+            else goto bad;
+        } else {
+            goto bad;
+        }
+        p = end ? end + 1 : p + len;
+    }
+    if (in != UINT64_MAX && out != UINT64_MAX && out <= in) {
+        fprintf(stderr, "--markers: out must be after in (got '%s')\n", arg);
+        return false;
+    }
+    if (in != UINT64_MAX || out != UINT64_MAX) gui_cut_marks_preset(ch, in, out);
+    if (menu) gui_ui_open_cut_marker_menu(ch);
+    {
+        char ib[24] = "unset", ob[24] = "unset";
+        if (in != UINT64_MAX) snprintf(ib, sizeof(ib), "%llu", (unsigned long long)in);
+        if (out != UINT64_MAX) snprintf(ob, sizeof(ob), "%llu", (unsigned long long)out);
+        fprintf(stderr, "[AUTO] --markers: channel %c IN %s OUT %s (samples), menu %s\n",
+                ch ? 'B' : 'A', ib, ob, menu ? "open" : "closed");
+    }
+    return true;
+bad:
+    fprintf(stderr, "--markers: expected <a|b>:in=<samples>,out=<samples>,menu=open|closed "
+                    "(any subset) (got '%s')\n", arg ? arg : "");
+    return false;
+}
+
+// "waterfall" (the merged Waterfall view, 2026-11-18) is accepted as Spectro
+// with Dir: Vertical; *vertical reports it.
+static int gui_parse_panel_view_name(const char *name, size_t len, bool *vertical) {
+    *vertical = false;
+    // Renamed views (2026-11-26): saved settings and flags keep working.
+    static const struct { const char *old; panel_view_type_t view; } legacy_names[] = {
+        { "demod", PANEL_VIEW_DEMOD },          // now "Radio"
+    };
+    for (size_t li = 0; li < sizeof(legacy_names) / sizeof(legacy_names[0]); li++) {
+        const char *o = legacy_names[li].old;
+        if (strlen(o) != len) continue;
+        size_t k = 0;
+        while (k < len && tolower((unsigned char)name[k]) == o[k]) k++;
+        if (k == len && panel_view_type_available(legacy_names[li].view)) return (int)legacy_names[li].view;
+    }
+    static const char legacy[] = "waterfall";
+    if (len == sizeof(legacy) - 1 && panel_view_type_available(PANEL_VIEW_SPECTROGRAPH)) {
+        size_t k = 0;
+        while (k < len && tolower((unsigned char)name[k]) == legacy[k]) k++;
+        if (k == len) {
+            *vertical = true;
+            return PANEL_VIEW_SPECTROGRAPH;
+        }
+    }
+    for (int vt = 0; vt < PANEL_VIEW_COUNT; vt++) {
+        const char *known = panel_view_type_name((panel_view_type_t)vt);
+        if (strlen(known) != len) continue;
+        size_t k = 0;
+        while (k < len && tolower((unsigned char)name[k]) == tolower((unsigned char)known[k])) k++;
+        if (k == len && panel_view_type_available((panel_view_type_t)vt)) return vt;
+    }
+    return -1;
+}
+
+static bool gui_apply_panel_view_spec(gui_app_t *app, const char *arg, const char *source);
+
+static bool gui_apply_panel_view_arg(gui_app_t *app, const char *arg) {
+    return gui_apply_panel_view_spec(app, arg, "--panel-view");
+}
+
+static bool gui_apply_panel_view_spec(gui_app_t *app, const char *arg, const char *source) {
+    const char *usage = "--panel-view: expected <a|b>:<left>[,<right>] with views "
+                        "waveform|fft|video|hifi|vector|wfm|histogram|spectro|radio "
+                        "(waterfall = spectro, Dir Vertical)";
+    char ch = arg ? (char)tolower((unsigned char)arg[0]) : 0;
+    if ((ch != 'a' && ch != 'b') || arg[1] != ':') {
+        fprintf(stderr, "%s (got '%s')\n", usage, arg ? arg : "");
+        return false;
+    }
+    const char *left = arg + 2;
+    const char *comma = strchr(left, ',');
+    bool lvert = false, rvert = false;
+    int lv = gui_parse_panel_view_name(left, comma ? (size_t)(comma - left) : strlen(left), &lvert);
+    int rv = comma ? gui_parse_panel_view_name(comma + 1, strlen(comma + 1), &rvert) : -1;
+    if (lv < 0 || (comma && rv < 0)) {
+        fprintf(stderr, "%s (got '%s')\n", usage, arg);
+        return false;
+    }
+    channel_panel_config_t *config = (ch == 'a') ? &app->panel_config_a : &app->panel_config_b;
+    panel_config_set_split(config, comma != NULL);
+    panel_config_set_left_view(config, (panel_view_type_t)lv);
+    if (comma) panel_config_set_right_view(config, (panel_view_type_t)rv);
+    if (lvert && config->left_state) gui_spectrogram_set_vertical(config->left_state, true);
+    if (rvert && config->right_state) gui_spectrogram_set_vertical(config->right_state, true);
+    fprintf(stderr, "[AUTO] %s: channel %c %s%s%s%s%s\n", source, ch == 'a' ? 'A' : 'B',
+            panel_view_type_name((panel_view_type_t)lv), lvert ? " (Dir Vertical)" : "",
+            comma ? " | " : "",
+            comma ? panel_view_type_name((panel_view_type_t)rv) : "", rvert ? " (Dir Vertical)" : "");
+    return true;
+}
+
+// Saved panel setup (settings panel_view_* / video_decoder_*; harrypm
+// 2026-11-19: keep the per-channel monitoring config across launches).
+
+static void gui_panel_settings_capture(gui_app_t *app) {
+    for (int ch = 0; ch < 2; ch++) {
+        const channel_panel_config_t *cfg = ch ? &app->panel_config_b : &app->panel_config_a;
+        char *views = ch ? app->settings.panel_view_b : app->settings.panel_view_a;
+        char *decs = ch ? app->settings.video_decoder_b : app->settings.video_decoder_a;
+        const size_t vsz = sizeof(app->settings.panel_view_a), dsz = sizeof(app->settings.video_decoder_a);
+        while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+        const panel_view_type_t lv = cfg->left_view, rv = cfg->right_view;
+        const bool split = cfg->split;
+        char l[48] = "-", r[48] = "-";
+        if (lv == PANEL_VIEW_CVBS && cfg->left_state) gui_video_panel_describe(cfg->left_state, l, sizeof(l));
+        if (split && rv == PANEL_VIEW_CVBS && cfg->right_state)
+            gui_video_panel_describe(cfg->right_state, r, sizeof(r));
+        if (!l[0]) snprintf(l, sizeof(l), "-");
+        if (!r[0]) snprintf(r, sizeof(r), "-");
+        atomic_flag_clear(&app->panel_config_lock);
+        if (split) {
+            snprintf(views, vsz, "%s,%s", panel_view_type_name(lv), panel_view_type_name(rv));
+        } else {
+            snprintf(views, vsz, "%s", panel_view_type_name(lv));
+        }
+        if (split) snprintf(decs, dsz, "%s,%s", l, r);
+        else snprintf(decs, dsz, "%s", l);
+    }
+}
+
+static void gui_panel_settings_apply_decoder(void *state, const char *key, size_t len) {
+    if (len == 0 || (len == 1 && key[0] == '-')) return;
+    (void)gui_video_panel_restore(state, key, len);
+    gui_video_panel_apply_launch(state);   // --video wins over the saved setup
+}
+
+static void gui_panel_settings_apply(gui_app_t *app) {
+    for (int ch = 0; ch < 2; ch++) {
+        const char *views = ch ? app->settings.panel_view_b : app->settings.panel_view_a;
+        const char *decs = ch ? app->settings.video_decoder_b : app->settings.video_decoder_a;
+        if (!views[0]) continue;
+        char spec[64];
+        snprintf(spec, sizeof(spec), "%c:%s", ch ? 'b' : 'a', views);
+        if (!gui_apply_panel_view_spec(app, spec, "saved panels")) continue;   // stale names: keep defaults
+        channel_panel_config_t *cfg = ch ? &app->panel_config_b : &app->panel_config_a;
+        const char *comma = strchr(decs, ',');
+        const size_t llen = comma ? (size_t)(comma - decs) : strlen(decs);
+        if (cfg->left_view == PANEL_VIEW_CVBS && cfg->left_state)
+            gui_panel_settings_apply_decoder(cfg->left_state, decs, llen);
+        if (comma && cfg->split && cfg->right_view == PANEL_VIEW_CVBS && cfg->right_state)
+            gui_panel_settings_apply_decoder(cfg->right_state, comma + 1, strlen(comma + 1));
+        fprintf(stderr, "[AUTO] saved panels: channel %c video decoders %s\n", ch ? 'B' : 'A',
+                decs[0] ? decs : "(none)");
+    }
+}
+
 int main(int argc, char **argv) {
     if (!file_init_utf8_argv(&argc, &argv)) return 1;
     bool debug_view = false;
@@ -924,9 +1464,14 @@ int main(int argc, char **argv) {
     bool session_flag = false;       /* --session seen (with or without a path) */
     const char *session_path = NULL; /* --session <path.json> overlay */
     const char *select_device_arg = NULL;  /* --select-device <index-or-name> */
+    int hifi_src_arg = -1, hifi_fmt_arg = -1, hifi_on_arg = -1;   /* --hifi (applied after settings load) */
     const char *gen_system_arg = NULL;    /* --gen-system <pal|ntsc|secam|mesecam|0-3> */
     const char *gen_format_arg = NULL;    /* --gen-format <vhs|svhs|betamax|video8|hi8|0-4> */
+    const char *panel_view_args[2] = {0}; /* --panel-view <a|b>:<left>[,<right>] */
+    int panel_view_arg_count = 0;
     bool auto_capture = false;             /* --auto-capture */
+    double auto_pause_s = -1.0;            /* --auto-pause <seconds> */
+    double auto_step_at = -1.0;            /* MISRC_DEBUG_AUTOSTEP schedule */
     bool auto_record_given = false;        /* --auto-record <seconds> seen */
     int auto_record_seconds = 0;           /* --auto-record seconds */
     gui_update_cli_mode_t update_cli_mode = GUI_UPDATE_CLI_NONE; /* headless update CLI */
@@ -999,10 +1544,6 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--record-gate-selftest") == 0) {
             return gui_record_finalize_gate_selftest_main();
-        }
-        if (strcmp(a, "--record-order-selftest") == 0) {
-            const char *keep = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[i + 1] : NULL;
-            return gui_record_order_selftest_main(keep);
         }
         /* Headless preview diagnostics. These run without a window so the
          * reader can be exercised -- and its unplug, teardown and scheduling
@@ -1181,8 +1722,184 @@ int main(int argc, char **argv) {
             }
             continue;
         }
+        if (strcmp(a, "--panel-view") == 0) {
+            // --panel-view <a|b>:<left>[,<right>]: preset a channel's panel
+            // view(s) (hard rule dev/gui_automation_flags_rules.md).
+            // Validated after app init, fail fast.
+            if (i + 1 < argc && panel_view_arg_count < 2) {
+                panel_view_args[panel_view_arg_count++] = argv[++i];
+            } else {
+                fprintf(stderr, "--panel-view requires <a|b>:<left>[,<right>] (at most twice)\n");
+                return 1;
+            }
+            continue;
+        }
+        if (strcmp(a, "--wfm") == 0) {
+            // --wfm <key=value,...>: launch state of new WFM panels (hard rule
+            // dev/gui_automation_flags_rules.md). Validated here, fail fast;
+            // applied before --panel-view creates any panel.
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--wfm requires <key=value,...>\n");
+                return 1;
+            }
+            if (!gui_wfm_panel_apply_launch_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--histogram") == 0) {
+            // --histogram <key=value,...>: launch state of new Histogram
+            // panels incl. the Parade mode (hard rule
+            // dev/gui_automation_flags_rules.md).
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--histogram requires <key=value,...>\n");
+                return 1;
+            }
+            if (!gui_histogram_panel_apply_launch_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--popout") == 0) {
+            // --popout <a|b>:<left|right>[,...]: open pop-out panel windows
+            // at launch (hard rule dev/gui_automation_flags_rules.md).
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--popout requires <a|b>:<left|right>[,...]\n");
+                return 1;
+            }
+            if (!gui_popout_apply_launch_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--hifi") == 0) {
+            // --hifi <key=value,...>: Hi-Fi on CH3/4 source / format
+            // (settings, applied after the settings load) and the HiFi
+            // panel span (hard rule dev/gui_automation_flags_rules.md).
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--hifi requires <key=value,...>\n");
+                return 1;
+            }
+            if (!gui_hifi_panel_apply_launch_arg(argv[++i], &hifi_src_arg, &hifi_fmt_arg, &hifi_on_arg)) return 1;
+            continue;
+        }
+        if (strcmp(a, "--vector") == 0) {
+            // --vector <key=value,...>: launch state of new vectorscope
+            // panels (hard rule dev/gui_automation_flags_rules.md).
+            // Validated here, fail fast; applied before --panel-view
+            // creates any panel.
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--vector requires <key=value,...>\n");
+                return 1;
+            }
+            if (!gui_vectorscope_panel_apply_launch_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--titlebar") == 0) {
+            // --titlebar app|system: Windows caption drawn by the app in its
+            // own colours (default) or the system dark caption.
+            if (i + 1 >= argc || (strcmp(argv[i + 1], "app") && strcmp(argv[i + 1], "system"))) {
+                fprintf(stderr, "--titlebar requires app|system\n");
+                return 1;
+            }
+            s_titlebar_arg = strcmp(argv[++i], "app") == 0;
+            fprintf(stderr, "[AUTO] --titlebar: %s\n", s_titlebar_arg ? "app" : "system");
+            continue;
+        }
+        if (strcmp(a, "--video-frame") == 0) {
+            // --video-frame active|full: Frame of new Video panels (default Full).
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--video-frame requires active|full\n");
+                return 1;
+            }
+            if (!gui_video_apply_frame_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--radio") == 0) {
+            // --radio tune=<Hz>: Radio panel tuning line (offset from the
+            // I/Q centre; hard rule dev/gui_automation_flags_rules.md).
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--radio requires <key=value,...>\n");
+                return 1;
+            }
+            if (!gui_demod_apply_launch_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--rtl-layout") == 0) {
+            // --rtl-layout on|off: CH1 single Radio on an RTL-SDR (default on).
+            if (i + 1 >= argc || (strcmp(argv[i + 1], "on") != 0 && strcmp(argv[i + 1], "off") != 0)) {
+                fprintf(stderr, "--rtl-layout requires on|off\n");
+                return 1;
+            }
+            s_rtl_layout_enabled = strcmp(argv[++i], "on") == 0;
+            fprintf(stderr, "[AUTO] --rtl-layout: %s\n", s_rtl_layout_enabled ? "on" : "off");
+            continue;
+        }
+        if (strcmp(a, "--name-hints") == 0) {
+            // --name-hints on|off: player-mode decoder / TV system from the
+            // playback file name (default on).
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--name-hints requires on|off\n");
+                return 1;
+            }
+            if (!gui_video_apply_name_hints_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--video") == 0) {
+            // --video decoder=cvbs|rf,system=..,format=..: decoder mode of new
+            // Video panels (hard rule dev/gui_automation_flags_rules.md).
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--video requires <key=value,...>\n");
+                return 1;
+            }
+            if (!gui_video_apply_decoder_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--video-fields") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--video-fields requires frame|split|field\n");
+                return 1;
+            }
+            if (!gui_video_apply_field_view_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--wave") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--wave requires key=value[,...]\n");
+                return 1;
+            }
+            if (!gui_waveform_apply_launch_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--markers") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--markers requires <a|b>:in=<samples>,out=<samples>,menu=open|closed\n");
+                return 1;
+            }
+            if (!gui_parse_markers_arg(argv[++i])) return 1;
+            continue;
+        }
+        if (strcmp(a, "--spectro") == 0) {
+            // --spectro <key=value,...>: launch state of new Spectro panels
+            // (hard rule dev/gui_automation_flags_rules.md). Validated here,
+            // fail fast; applied before --panel-view creates any panel.
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--spectro requires <key=value,...>\n");
+                return 1;
+            }
+            if (!gui_spectrogram_apply_launch_arg(argv[++i])) return 1;
+            continue;
+        }
         if (strcmp(a, "--auto-capture") == 0) {
             auto_capture = true;
+            continue;
+        }
+        if (strcmp(a, "--auto-pause") == 0) {
+            // --auto-pause <seconds>: pause playback once, that long after it
+            // starts (the Pause control's launch state; automated paused-view
+            // checks - dev/gui_automation_flags_rules.md).
+            char *end = NULL;
+            if (i + 1 >= argc || (auto_pause_s = strtod(argv[i + 1], &end), !end || *end) ||
+                !(auto_pause_s >= 0.0) || auto_pause_s > 3600.0) {
+                fprintf(stderr, "--auto-pause requires <seconds> (0..3600)\n");
+                return 1;
+            }
+            i++;
+            fprintf(stderr, "[AUTO] --auto-pause: %.2f s after playback starts\n", auto_pause_s);
             continue;
         }
         if (strcmp(a, "--auto-record") == 0) {
@@ -1405,12 +2122,73 @@ int main(int argc, char **argv) {
     // in the user's last-selected system instead of hardcoded PAL
     // (MESECAM: composite decoders start in SECAM, RF preview in MESECAM).
     gui_cvbs_set_default_system(app.settings.video_system);
+    if (hifi_src_arg >= 0) app.settings.hifi34_source = hifi_src_arg;
+    if (hifi_fmt_arg >= 0) app.settings.hifi34_format = hifi_fmt_arg;
+    if (hifi_on_arg >= 0) app.settings.hifi34_enabled = hifi_on_arg != 0;
+    gui_demod_apply_launch_settings(&app);   // --radio settings keys (before any capture opens)
+    // 50 ohm CVBS mode only on a DdD source (device or DdD file), and the
+    // Hi-Fi on CH3/4 decoder's RF tap / monitor hooks.
+    gui_cvbs_set_ddd_query(gui_source_is_ddd);
+    gui_hifi34_init(&app);
+    gui_video_set_rf_scope_provider(gui_rf_scopes_sink);   // Vector / WFM on RF Preview output
+    gui_popout_restore(&app);   // queues saved pop-outs; opened on the first frame
 
     // Capture limit should not persist across relaunches.
     app.settings.capture_limit_seconds = 0;
 
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* GPU rescue: several ARM SBC GPU drivers (Panfrost/Mali, Pi-class V3D)
+     * cannot provide the desktop OpenGL context raylib requests, and raylib
+     * 5.5 dies inside InitWindow() on GLFW error 65543 (GLXBadFBConfig)
+     * before control returns, so the failure cannot be detected after the
+     * call. Supervise the first attempt in a forked child instead: if it
+     * exits nonzero within the grace window, re-exec once with llvmpipe
+     * software rendering and MSAA disabled (see window_flags below). The
+     * MISRC_GL_RESCUE_ACTIVE env guard prevents retry loops, and the
+     * supervisor exits 0 once the child survives early init, so healthy
+     * systems only lose this short-lived parent process. */
+    if (getenv("DISPLAY") != NULL && getenv("MISRC_GL_RESCUE_ACTIVE") == NULL)
+    {
+        pid_t rescue_child = fork();
+        if (rescue_child > 0)
+        {
+            int rescue_status = 0;
+            bool rescue_dead = false;
+            for (int rescue_waited_ms = 0; rescue_waited_ms < 2000; rescue_waited_ms += 50)
+            {
+                if (waitpid(rescue_child, &rescue_status, WNOHANG) == rescue_child)
+                {
+                    rescue_dead = true;
+                    break;
+                }
+                const struct timespec rescue_nap = { .tv_sec = 0, .tv_nsec = 50000000 };
+                nanosleep(&rescue_nap, NULL);
+            }
+            if (rescue_dead && rescue_status != 0)
+            {
+                fprintf(stderr, "misrc_gui: hardware OpenGL unavailable - retrying with software rendering\n");
+                setenv("MISRC_GL_RESCUE_ACTIVE", "1", 1);
+                setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+                execv("/proc/self/exe", argv);
+                fprintf(stderr, "misrc_gui: GPU rescue re-exec failed\n");
+                _exit(127);
+            }
+            _exit(0);
+        }
+        /* Child (or failed fork) falls through to the real init below. */
+    }
+#endif
+
     // Initialize raylib window
-    unsigned int window_flags = FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT;
+    unsigned int window_flags = FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (getenv("MISRC_GL_RESCUE_ACTIVE") == NULL)
+#endif
+        window_flags |= FLAG_MSAA_4X_HINT;
+#if defined(_WIN32)
+    // Created hidden, shown once the caption is themed (no light flash).
+    window_flags |= FLAG_WINDOW_HIDDEN;
+#endif
     SetConfigFlags(window_flags);
     // Keep defaults usable while fitting common laptop screens.
     const int default_window_width = 1425;
@@ -1450,6 +2228,26 @@ int main(int argc, char **argv) {
     // standard cursor loads the theme at Xcursor.size instead. Set once:
     // raylib allocates a new GLFW cursor on every call.
     SetMouseCursor(MOUSE_CURSOR_ARROW);
+    Image app_icon = LoadImageFromMemory(".png", misrc_icon_png_data, misrc_icon_png_data_size);
+    if (app_icon.data != NULL) {
+        // Main window: gui_install_window_icons() above (a size ladder, X11
+        // only); the pop-outs take this image.
+        gui_popout_set_icon(app_icon);   // pop-out windows: same icon
+#if defined(_WIN32)
+        gui_ui_set_window_caption(window_title, LoadTextureFromImage(app_icon));
+#endif
+        UnloadImage(app_icon);
+    }
+#if defined(_WIN32)
+    gui_win32_window_theme(GetWindowHandle());
+    // Subclass now (idempotent; the modal frame callback is set later) so
+    // the app-drawn caption is in place before the first show.
+    (void)gui_win32_modal_install();
+    if (s_titlebar_arg >= 0) app.settings.titlebar_app = s_titlebar_arg != 0;
+    gui_win32_caption_enable(app.settings.titlebar_app);
+    ClearWindowState(FLAG_WINDOW_HIDDEN);
+#endif
+    SetWindowMinSize(min_window_width, min_window_height);
     SetTraceLogLevel(debug_view ? LOG_INFO : LOG_WARNING);
 
     // Adopt the display's scale before the first frame so a HiDPI panel is
@@ -1539,8 +2337,11 @@ int main(int argc, char **argv) {
 
     // Load embedded Inter font directly from memory (Apache 2.0 licensed)
     // Font data is ~342KB and embedded as a C array for complete portability
+    int inter_codepoints[257];
+    for (int i = 0; i < 256; i++) inter_codepoints[i] = i + 32;
+    inter_codepoints[256] = 0x03A9;  // Ω, CVBS 50-ohm control
     fonts[0] = LoadFontFromMemory(".ttf", inter_font_data, inter_font_data_size,
-                                  UI_FONT_ATLAS_SIZE, NULL, 256);
+                                  UI_FONT_ATLAS_SIZE, inter_codepoints, 257);
     if (fonts[0].texture.id == 0) {
         fprintf(stderr, "Error: Failed to load embedded Inter font data\n");
         CloseWindow();
@@ -1616,6 +2417,14 @@ int main(int argc, char **argv) {
         } else {
             gui_app_set_status(&app, "the remembered USB preview device is not present");
         }
+    }
+
+    // Saved per-channel panel setup, then the --panel-view launch overrides
+    // (after gui_app_init built the default panels; before the first frame
+    // renders or processes them).
+    gui_panel_settings_apply(&app);
+    for (int pv = 0; pv < panel_view_arg_count; pv++) {
+        if (!gui_apply_panel_view_arg(&app, panel_view_args[pv])) return 1;
     }
 
     // Set app for text rendering font access
@@ -2009,8 +2818,9 @@ int main(int argc, char **argv) {
                              (int)((float)min_window_height * min_scale));
         }
 
-        // Check for pending popup result (for async confirmations like file overwrite)
-        gui_record_check_popup(&app);
+        // (gui_record_check_popup runs after the net pollers below: upstream
+        // v1.2.8 moved it there so a queued remote Record Off can cancel an
+        // unconsumed overwrite result.)
         gui_preview_tick();
         /* Cheap: a waitpid(WNOHANG) on one child. Without it a mediamtx that
          * died mid-session stays "running" in the panel until something tries
@@ -2158,10 +2968,41 @@ int main(int argc, char **argv) {
                 }
             }
 
-            // On a net client both keys act on the SERVER's state: its own
-            // is_capturing only means the ingest is up, and its is_recording
-            // is set only by a local recording of the server's feed
-            // (net_client_record_local; see gui_app_effective_recording).
+            gui_field_step_keys(&app);
+            // Diagnostics only (no GUI control): MISRC_DEBUG_AUTOSTEP=<n> steps
+            // forward one field per second n times after --auto-pause, as the
+            // Right arrow does - for paused-view jump traces without input.
+            {
+                static int steps_left = -1;
+                if (steps_left < 0) {
+                    const char *ev = getenv("MISRC_DEBUG_AUTOSTEP");
+                    steps_left = ev ? atoi(ev) : 0;
+                }
+                if (steps_left > 0 && auto_step_at > 0.0 && GetTime() >= auto_step_at) {
+                    gui_field_step(&app, 1);
+                    fprintf(stderr, "[TRACE] autostep: field +1 (%d left)\n", steps_left - 1);
+                    steps_left--;
+                    auto_step_at = GetTime() + 1.0;
+                }
+            }
+            if (auto_pause_s >= 0.0) {
+                static double playing_since = -1.0;
+                if (gui_playback_is_running(&app) && gui_playback_get_state(&app) == PLAYBACK_STATE_PLAYING) {
+                    if (playing_since < 0.0) playing_since = GetTime();
+                    if (GetTime() - playing_since >= auto_pause_s) {
+                        gui_playback_pause(&app);
+                        fprintf(stderr, "[AUTO] --auto-pause: playback paused\n");
+                        auto_pause_s = -1.0;
+                        auto_step_at = GetTime() + 2.0;   // MISRC_DEBUG_AUTOSTEP (diagnostics)
+                    }
+                }
+            }
+            gui_cut_marker_keys(&app);
+            gui_playback_name_hints(&app);
+            gui_rtl_default_layout(&app);
+            gui_debug_view_switch(&app);
+            gui_debug_channel_pause(&app);
+
             if (IsKeyPressed(KEY_SPACE) && !app.settings_panel_open) {
                 // Space = play/pause (DAW-style). In playback mode it toggles
                 // pause; for live capture devices (no pause concept for a
@@ -2191,10 +3032,18 @@ int main(int argc, char **argv) {
                     if (app.is_recording) {
                         gui_app_set_status(&app, "Stop recording before disconnecting (protects the capture file)");
                     } else {
+#ifdef __ANDROID__
+                        gui_app_stop_capture_async(&app);
+#else
                         gui_app_stop_capture(&app);
+#endif
                     }
                 } else {
+#ifdef __ANDROID__
+                    gui_app_start_capture_async(&app);
+#else
                     gui_app_start_capture(&app);
+#endif
                 }
             }
 
@@ -2246,10 +3095,8 @@ int main(int argc, char **argv) {
                 }
             } else if (auto_rec_phase == AUTO_REC_RECORDING) {
                 if (!app.is_recording) {
-                    fprintf(stderr, "[AUTO] recording stopped early; finishing\n");
-#if defined(__APPLE__)
-                    if (gui_cxadc_macos_active()) auto_rec_failed = true;
-#endif
+                    fprintf(stderr, "[AUTO] ERROR: recording stopped before the requested duration\n");
+                    auto_rec_failed = true;
                     auto_rec_phase = AUTO_REC_FINALIZING;
                 } else if (auto_now >= auto_rec_deadline) {
                     gui_app_stop_recording(&app);
@@ -2282,6 +3129,7 @@ int main(int argc, char **argv) {
 #if defined(__ANDROID__)
         gui_android_viewport_update();
 #endif
+        gui_ui_debug_caption_click_begin();   // MISRC_DEBUG_CAPTION_CLICK
         // Update Clay mouse state
         Vector2 mouse_pos = gui_ui_get_mouse_position();
         Clay_SetPointerState((Clay_Vector2){ mouse_pos.x, mouse_pos.y },
@@ -2300,7 +3148,10 @@ int main(int argc, char **argv) {
         // are no-ops when net_mode == Local.
         gui_net_poll_commands(&app);
         gui_net_poll_mirror(&app);
-        gui_capture_service_channel_b(&app);
+        // A queued remote Record Off can cancel an unconsumed overwrite result.
+        gui_record_check_popup(&app);
+#ifndef __ANDROID__
+        // Android completes this handoff inside gui_net_poll_mirror.
         // Deferred device re-enumeration after an async net mode transition:
         // the transition worker (gui_net_request_apply_mode) set the flag on
         // completion; the device array is main-thread-owned, so the enumerate
@@ -2308,15 +3159,24 @@ int main(int argc, char **argv) {
         if (atomic_exchange(&app.net_reenumerate_pending, false)) {
             gui_app_enumerate_devices(&app);
         }
+#endif
 
         // stop-on-dropout requests are posted from capture callbacks and consumed here.
-        if (app.is_capturing && atomic_exchange(&app.dropout_stop_requested, false)) {
+        if (
+#ifdef __ANDROID__
+            !gui_app_capture_busy() && !gui_net_capture_controls_locked(&app) &&
+#endif
+            app.is_capturing && atomic_exchange(&app.dropout_stop_requested, false)) {
             gui_dropout_reason_t reason =
                 (gui_dropout_reason_t)atomic_exchange(&app.dropout_stop_reason, GUI_DROPOUT_NONE);
+#ifdef __ANDROID__
+            gui_app_stop_capture_on_dropout_async(&app, gui_dropout_reason_status(reason));
+#else
             gui_app_stop_capture(&app);
             app.reconnect_pending = false;
             app.reconnect_attempts = 0;
             gui_app_set_status(&app, gui_dropout_reason_status(reason));
+#endif
             continue;
         }
 
@@ -2343,9 +3203,12 @@ int main(int argc, char **argv) {
             if (level > 0.8f)      level = 0.8f;
             if (sustain_s < 0.1f)  sustain_s = 0.1f;
 
-            // Peak is stored as unsigned magnitude (0..full_scale). Use the larger of pos/neg on channel A.
-            uint16_t peak_pos = (uint16_t)atomic_load(&app.peak_a_pos);
-            uint16_t peak_neg = (uint16_t)atomic_load(&app.peak_a_neg);
+            // Peak is stored as unsigned magnitude (0..full_scale). Use the larger of
+            // pos/neg on the trigger channel (A/B box, harrypm 2026-11-30: "A/B box to
+            // select channel for trigger targeting for auto level trigger stop").
+            const bool trig_b = app.settings.level_autostop_channel == 1;
+            uint16_t peak_pos = (uint16_t)atomic_load(trig_b ? &app.peak_b_pos : &app.peak_a_pos);
+            uint16_t peak_neg = (uint16_t)atomic_load(trig_b ? &app.peak_b_neg : &app.peak_a_neg);
             uint16_t peak = (peak_pos > peak_neg) ? peak_pos : peak_neg;
 
             // Threshold counts = level * active backend's peak full scale.
@@ -2370,7 +3233,8 @@ int main(int argc, char **argv) {
                         // Reset low_signal state so a future recording re-arms
                         // only after a real signal is seen again.
                         gui_record_log_capture_event(&app, "INFO",
-                            "Level autostop: sustained low signal (tape end); stopping recording",
+                            trig_b ? "Level autostop: sustained low signal on CH B (tape end); stopping recording"
+                                   : "Level autostop: sustained low signal on CH A (tape end); stopping recording",
                             GUI_ERROR_CLASS_NONE, 0);
                         gui_app_stop_recording(&app);
                         app.low_signal_time = 0.0f;
@@ -2432,16 +3296,14 @@ int main(int argc, char **argv) {
 
             // Attempt reconnection if pending
             if (app.reconnect_pending && !app.is_capturing &&
+#ifdef __ANDROID__
+                app.settings.net_mode != GUI_NET_MODE_CLIENT &&
+                app.settings.net_mode != GUI_NET_MODE_MONITOR_CLIENT &&
+                !gui_net_capture_controls_locked(&app) &&
+#endif
                 !gui_playback_is_starting(&app)) {
 #if defined(__ANDROID__)
-                /* If a USB permission request is mid-flight, the per-frame
-                 * poll in gui_handle_interactions completes the connect; just
-                 * wait and don't burn a reconnect attempt. */
-                extern int android_permission_pending(void);
-                extern int android_usb_has_fd(void);
-                extern int android_request_usb_permission_async(void);
-                extern void android_usb_clear_fd(void);
-                if (android_permission_pending() || gui_app_capture_busy()) {
+                if (gui_app_capture_busy()) {
                     /* wait for the async permission poll / in-flight start-stop
                      * worker to finish before attempting reconnect */
                 } else
@@ -2458,6 +3320,15 @@ int main(int argc, char **argv) {
                     if (app.device_count > 0) {
                         if (reconnect_target.valid) {
                             int reconnect_dev = gui_find_reconnect_device(&app, &reconnect_target);
+#if defined(__ANDROID__) && defined(ENABLE_RTLSDR)
+                            if (reconnect_dev == GUI_RECONNECT_CONFIRM_RTL) {
+                                app.reconnect_pending = false;
+                                app.reconnect_attempts = 0;
+                                gui_app_set_status(&app,
+                                    "RTL-SDR identity is ambiguous. Select a device and connect manually.");
+                                continue;
+                            }
+#endif
                             if (reconnect_dev < 0) {
                                 if (reconnect_target.type == DEVICE_TYPE_HSDAOH) {
                                     char status_waiting[128];
@@ -2478,27 +3349,12 @@ int main(int argc, char **argv) {
                         snprintf(status_buf, sizeof(status_buf), "Reconnecting (attempt %d)...", app.reconnect_attempts);
                         gui_app_set_status(&app, status_buf);
 #if defined(__ANDROID__)
-                        /* Software Test Signal must bypass USB permissions
-                         * even during watchdog/auto reconnect. Real USB
-                         * capture still waits for its Android-granted fd.
-                         * Start on a worker to keep the render loop alive. */
-                        if (app.selected_device >= 0 && app.selected_device < app.device_count &&
-                            app.devices[app.selected_device].type == DEVICE_TYPE_PLAYBACK) {
-                            (void)gui_app_start_capture(&app);
-                        } else if ((app.selected_device >= 0 &&
-                                    app.selected_device < app.device_count &&
-                                    app.devices[app.selected_device].type == DEVICE_TYPE_SIMULATED) ||
-                                   android_usb_has_fd()) {
-                            gui_app_start_capture_async(&app);
-                            gui_set_reconnect_target_from_selected(&app, &reconnect_target);
-                            app.reconnect_pending = false;
-                            app.reconnect_attempts = 0;
-                            gui_app_set_status(&app, "Reconnecting...");
-                        } else {
-                            android_usb_clear_fd();
-                            android_request_usb_permission_async();
-                            gui_app_set_status(&app, "Requesting USB permission (reconnect)...");
-                        }
+#ifdef ENABLE_RTLSDR
+                        if (reconnect_target.valid && reconnect_target.type == DEVICE_TYPE_RTLSDR) {
+                            gui_app_start_rtlsdr_reconnect_async(&app, reconnect_target.rtl_identity.serial);
+                        } else
+#endif
+                        gui_app_start_capture_async(&app);
 #else
                         int reconnect_rc = gui_app_start_capture(&app);
                         if (reconnect_rc == 0 && !gui_playback_is_starting(&app)) {
@@ -2526,6 +3382,63 @@ int main(int argc, char **argv) {
         // Monitor & Remote Opus audio is a separate client-owned output.
         // Release it before the legacy Local/Client audio pump starts.
         gui_monitor_audio_client_update(&app);
+        // Diagnostics only (no GUI control): MISRC_DEBUG_RECONNECT=<n> runs the
+        // Connect button's Disconnect / Connect n times (stop, 1.5 s, start,
+        // 4 s) from 8 s after launch, for traces of capture restarts.
+        {
+            static int reconnects_left = -1;
+            static double reconnect_at = 0.0;
+            if (reconnects_left < 0) {
+                const char *ev = getenv("MISRC_DEBUG_RECONNECT");
+                reconnects_left = ev ? atoi(ev) : 0;
+                reconnect_at = GetTime() + 8.0;
+            }
+            if (reconnects_left > 0 && GetTime() >= reconnect_at) {
+                if (app.is_capturing) {
+                    fprintf(stderr, "[TRACE] reconnect: Disconnect\n");
+                    gui_app_stop_capture(&app);
+                    const char *gap = getenv("MISRC_DEBUG_RECONNECT_GAP");   // seconds, default 1.5
+                    reconnect_at = GetTime() + (gap ? atof(gap) : 1.5);
+                } else {
+                    fprintf(stderr, "[TRACE] reconnect: Connect (%d left)\n", reconnects_left - 1);
+                    (void)gui_app_start_capture(&app);
+                    reconnects_left--;
+                    reconnect_at = GetTime() + 4.0;
+                }
+            }
+        }
+        // Diagnostics only: MISRC_DEBUG_DEVSWAP=<n> switches the device n times
+        // between the selected one and Simulated every 4 s, exactly as the
+        // device dropdown does (stop + start in the same frame).
+        {
+            static int swaps_left = -1;
+            static double swap_at = 0.0;
+            static int home_device = -1;
+            if (swaps_left < 0) {
+                const char *ev = getenv("MISRC_DEBUG_DEVSWAP");
+                swaps_left = ev ? atoi(ev) : 0;
+                swap_at = GetTime() + 10.0;
+            }
+            if (swaps_left > 0 && app.is_capturing && GetTime() >= swap_at) {
+                int sim = -1;
+                for (int d = 0; d < app.device_count; d++)
+                    if (app.devices[d].type == DEVICE_TYPE_SIMULATED) sim = d;
+                if (home_device < 0) home_device = app.selected_device;
+                const int next = app.selected_device == sim ? home_device : sim;
+                if (sim >= 0 && next >= 0) {
+                    fprintf(stderr, "[TRACE] devswap: %s -> %s (%d left)\n",
+                            app.devices[app.selected_device].name, app.devices[next].name, swaps_left - 1);
+                    gui_app_stop_capture(&app);
+                    app.selected_device = next;
+                    gui_ui_sync_capture_mode_state(&app);
+                    app.reconnect_pending = false;
+                    app.reconnect_attempts = 0;
+                    (void)gui_app_start_capture(&app);
+                }
+                swaps_left--;
+                swap_at = GetTime() + 4.0;
+            }
+        }
         // Pump audio playback monitoring (system output)
         gui_audio_update_playback(&app);
 
@@ -2542,6 +3455,7 @@ int main(int argc, char **argv) {
 
         // Handle Clay interactions
         gui_handle_interactions(&app);
+        gui_ui_debug_caption_click_end();
         gui_ui_sync_android_keyboard_state();
         if (!was_capturing && app.is_capturing) {
             gui_set_reconnect_target_from_selected(&app, &reconnect_target);
@@ -2556,6 +3470,10 @@ int main(int argc, char **argv) {
             panel_handle_all_scrolls(&app, wheel);
         }
 
+        // Pop-out panel windows: input, render to texture, present (before the
+        // main frame; each pop-out swaps without waiting for vsync).
+        gui_popout_frame(&app);
+
         // Render
         BeginDrawing();
 #if defined(__ANDROID__)
@@ -2565,6 +3483,8 @@ int main(int argc, char **argv) {
 
         // Render Clay UI (custom elements are handled via CLAY_RENDER_COMMAND_TYPE_CUSTOM)
         Clay_Raylib_Render(render_commands, fonts);
+        // Full-screen panel (mobile / no pop-out windows) over the whole UI.
+        gui_popout_draw_fullscreen(&app);
 
         // Draw FPS in debug mode
         #ifdef DEBUG
@@ -2583,17 +3503,26 @@ int main(int argc, char **argv) {
          * here: outside the view app->settings is this machine's own, so the
          * files are named from its own output settings. */
         gui_app_service_local_record_request(&app);
+        if (app.settings.net_mode == GUI_NET_MODE_MONITOR_CLIENT)
+            gui_monitor_client_device_frame_rendered();
     }
 
     // Restore the original window proc (Windows modal move/size driver)
     gui_win32_modal_shutdown();
 
     // Cleanup
+#ifdef __ANDROID__
+    gui_app_finish_capture_transitions(&app);
+#endif
     if (app.is_recording) {
         gui_app_stop_recording(&app);
         gui_app_service_local_record_request(&app);  /* a client's local stop is queued */
     }
-    if (app.is_capturing) {
+    if (app.is_capturing
+#ifdef __ANDROID__
+        && !gui_net_is_client(&app)
+#endif
+    ) {
         gui_app_stop_capture(&app);
     }
 
@@ -2602,9 +3531,14 @@ int main(int argc, char **argv) {
     gui_record_cleanup();
 
     // Save settings before cleanup
+    // Save settings before cleanup (with the live per-channel panel setup)
+    gui_panel_settings_capture(&app);
+    gui_popout_capture_settings(&app);   // open pop-outs + window geometry
     gui_settings_save(&app.settings);
     // Raylib output must be destroyed on the GUI thread before net cleanup.
     gui_monitor_audio_client_update(NULL);
+    gui_hifi34_shutdown();
+    gui_popout_shutdown();
     
     gui_video_record_shutdown();
     gui_cc_record_shutdown();
@@ -2632,5 +3566,12 @@ int main(int argc, char **argv) {
 
     // Nonzero exit when the unattended --auto-record cycle failed (0 for
     // normal interactive exits and successful cycles).
+    if (auto_record_seconds > 0 &&
+        (auto_rec_phase != AUTO_REC_IDLE || gui_record_last_stop_failed())) auto_rec_failed = true;
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    // A blocked playback reader can hold a stdio lock after CloseWindow().
+    // Skip C runtime teardown if a loader is still running.
+    if (gui_playback_has_load_workers()) _Exit(auto_rec_failed ? 1 : 0);
+#endif
     return auto_rec_failed ? 1 : 0;
 }

@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../../common/file_utils.h"
+#include "../signal/gui_field_locate.h"
 
 // Forward declaration
 typedef struct gui_app gui_app_t;
@@ -109,15 +110,17 @@ typedef struct {
 // Returns 0 on success, -1 on error
 int gui_playback_start(gui_app_t *app, const char *file_a, const char *file_b);
 
-// UI startup: file preparation is private to a joinable background loader.
+// UI startup: a background loader owns the request paths and readers.
 // Poll every render frame (also publishes background lengths):
-// 1 startup committed, -1 failed/cancelled, 0 no startup result.
+// 1 startup committed, -1 load ended without starting playback, 0 no result.
 int gui_playback_start_async(gui_app_t *app, const char *file_a, const char *file_b);
 bool gui_playback_is_starting(gui_app_t *app);
 int gui_playback_poll_start(gui_app_t *app);
 void gui_playback_cancel_start(gui_app_t *app);
-// Shutdown only: cancel and join before releasing the app and its buffers.
+// Shutdown: abandon the loader without waiting for pending file I/O.
 void gui_playback_finish_start(gui_app_t *app);
+// Windows and desktop Linux may bypass stdio cleanup while a reader is blocked.
+bool gui_playback_has_load_workers(void);
 
 
 // Stop playback and close files
@@ -155,10 +158,50 @@ void gui_playback_toggle_pause(gui_app_t *app);
 void gui_playback_seek_normalized(gui_app_t *app, double position);
 void gui_playback_seek_sample(gui_app_t *app, uint64_t sample);
 void gui_playback_seek_sample_channel(gui_app_t *app, int channel, uint64_t sample); // channel: 0=A, 1=B
+// Field / frame step to sample: while paused, a short hop forward runs the
+// preview on to it (no rewind); otherwise a seek with a 0.2 s lead-in
+// instead of the scrub's 3 s / 256-batch one.
+void gui_playback_step_sample_channel(gui_app_t *app, int channel, uint64_t sample);
+// True while a step seek's lead-in (and its short settle) runs on the
+// channel: the Video panel keeps its previous picture instead of showing
+// the lead-in.
+bool gui_playback_display_hold_channel(gui_app_t *app, int channel);
+// Paused raw window (Waveform player-mode position marks): samples
+// [start, start+count) read from the file in the playback display container,
+// plus the field starts the field locator (GUI_FIELD_LOCATE_*; 0 = none)
+// finds from field_lead samples before start. Non-blocking: the request
+// goes to a per-channel worker; poll returns the newest result not yet seen
+// (seq != seen_seq). FLAC files only.
+#define GUI_PLAYBACK_RAWWIN_MARKS 16
+typedef struct {
+    uint64_t start;
+    size_t count;
+    double rate;
+    uint64_t seq;
+    size_t mark_count;
+    gui_field_mark_t marks[GUI_PLAYBACK_RAWWIN_MARKS];
+    int found_mode, found_lines;   // What the locator locked to (0 = no lock)
+    // FM head switches in the decoded stretch (absolute samples; head 0 / 1).
+    uint64_t hs_pos[GUI_FIELD_LOCATE_MAX_HS];
+    int hs_head[GUI_FIELD_LOCATE_MAX_HS];
+    size_t hs_n;
+} gui_playback_raw_window_t;
+void gui_playback_request_raw_window(gui_app_t *app, int channel, uint64_t start, size_t count,
+                                     size_t field_lead, int sync_mode, int lines_per_frame);
+bool gui_playback_poll_raw_window(gui_app_t *app, int channel, uint64_t seen_seq,
+                                  int16_t *dst, size_t cap, gui_playback_raw_window_t *info);
+// Paused: replay the lead-in up to the current cue (same frame) so a panel
+// enabled while paused - its own decoder fed nothing yet - shows the frame
+// at the playhead (harrypm 2026-11-19).
+void gui_playback_refresh_channel(gui_app_t *app, int channel);
 
 // Get current position
 uint64_t gui_playback_get_position_samples(gui_app_t *app);
 uint64_t gui_playback_get_position_samples_channel(gui_app_t *app, int channel); // channel: 0=A, 1=B
+// The user's playhead: while the channel is paused, the cued sample (the
+// seek target) rather than the preview preroll that runs up to it (and up
+// to one batch past it); playing, the same as the position above.
+uint64_t gui_playback_get_cue_samples_channel(gui_app_t *app, int channel);
 double gui_playback_get_position_normalized(gui_app_t *app);
 double gui_playback_get_position_seconds(gui_app_t *app);
 
@@ -183,10 +226,8 @@ bool gui_playback_get_file_info_a(gui_app_t *app, playback_file_info_t *info);
 bool gui_playback_get_file_info_b(gui_app_t *app, playback_file_info_t *info);
 
 // Get file info for the playback file selected in settings (channel: 0=A, 1=B).
-// Returns the live playback file info while playback is running; otherwise
-// validates the settings-selected file (cached by path, so it is cheap to
-// call per frame) so the UI can show bit depth / sample rate / duration
-// readouts before playback starts. Returns true when the info is valid.
+// Returns live playback info, or the last loaded info if the stopped
+// selection matches. Safe to call every frame: this never opens a file.
 bool gui_playback_get_selected_file_info(gui_app_t *app, int channel, playback_file_info_t *info);
 
 // Validate a FLAC file before playback (check format compatibility)
@@ -199,9 +240,9 @@ bool gui_playback_validate_file(const char *filepath, playback_file_info_t *info
 // container (FLAC/Ogg-FLAC/raw/.lds) becomes the file for the channel whose
 // PANEL ZONE the drop landed on (point = the logical pointer position from
 // gui_ui_get_mouse_position; x/y instead of Vector2 keeps this header
-// raylib-free). Assigns the settings, selects the Playback device and
-// (re)starts playback through the normal start path. Returns true when any
-// file was accepted. Audio plays through the Audio Mon button (no
+// raylib-free). Copies the paths and queues classification on a worker.
+// Poll applies the drop and calls the normal capture start entry point when
+// RF is selected. Returns true when queued. Audio plays through Audio Mon (no
 // auto-enable, mirroring device-audio monitoring).
 bool gui_playback_handle_dropped_files(gui_app_t *app, const char *const *paths,
                                        size_t count, float point_x, float point_y);
@@ -221,6 +262,20 @@ bool gui_playback_get_link_separate(gui_app_t *app);
 // channel: 0=A, 1=B. In Synced mode these drive the shared transport.
 void gui_playback_toggle_pause_channel(gui_app_t *app, int channel);
 bool gui_playback_is_channel_paused(gui_app_t *app, int channel);
+typedef enum {
+    PLAYBACK_RF_END_NONE,
+    PLAYBACK_RF_END_PENDING,
+    PLAYBACK_RF_END_READY
+} playback_rf_end_t;
+// Natural EOF and visible/monitored LD loops. READY means the final RF input was forwarded.
+// token identifies this endpoint for ACK, and may be NULL when only polling state.
+playback_rf_end_t gui_playback_get_channel_rf_end(gui_app_t *app, int channel, uint64_t *token);
+// GUI monitor route, -1 when no LD file is audible.
+void gui_playback_set_ld_audio_channel(gui_app_t *app, int channel);
+// Bits 0 and 1 select channels with a visible LD decoder.
+void gui_playback_set_ld_video_channels(gui_app_t *app, unsigned channels);
+// Acknowledge after video and any selected audio have drained.
+void gui_playback_finish_ld_tail(gui_app_t *app, int channel, uint64_t token);
 void gui_playback_set_channel_loop(gui_app_t *app, int channel, bool loop);
 bool gui_playback_get_channel_loop(gui_app_t *app, int channel);
 
@@ -255,6 +310,26 @@ bool gui_playback_get_channel_loop(gui_app_t *app, int channel);
 void gui_playback_request_analysis_window(gui_app_t *app, int channel,
                                            uint64_t center_sample,
                                            double span_seconds);
+// The same, also locating the window's field starts (sync_mode
+// GUI_FIELD_LOCATE_CVBS / _FM, 0 = off; lines_per_frame 625 / 525): the
+// Spectro panel's frame / field spans. The marks publish with the window.
+void gui_playback_request_analysis_window_fields(gui_app_t *app, int channel,
+                                                 uint64_t center_sample, double span_seconds,
+                                                 int sync_mode, int lines_per_frame);
+// The field starts of the window the last successful poll returned (copied
+// into out, at most max). 0 when none were requested or found.
+// The mode (GUI_FIELD_LOCATE_CVBS / _FM) and system (625 / 525) the paused
+// window's field locator locked to; false while nothing locked.
+bool gui_playback_analysis_field_info(gui_app_t *app, int channel, int *mode, int *lines);
+// The TV system (625 / 525) a field locator measured on this channel this
+// session, from any panel's paused reads; 0 = none yet.
+int gui_playback_measured_lines(gui_app_t *app, int channel);
+// The FM head switches the paused window's locator found (absolute samples,
+// head 0 / 1 in hs_head); the count.
+size_t gui_playback_analysis_head_switches(gui_app_t *app, int channel, uint64_t *pos, int *head,
+                                           size_t max);
+size_t gui_playback_analysis_field_marks(gui_app_t *app, int channel,
+                                         gui_field_mark_t *out, size_t max);
 // Returns true when a result newer than *io_seq is available; updates *io_seq
 // and points the outputs at the published per-slice magnitude frames: a
 // slice_count x BINS float array (normalized 0-1 intensities, max-hold across

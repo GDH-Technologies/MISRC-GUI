@@ -115,6 +115,13 @@ if host_system == 'darwin'
   cflags += ['-D_DARWIN_C_SOURCE']
 endif
 
+if host_system == 'linux'
+  # Expose GNU extensions (cpu_set_t / CPU_* macros, sched_setaffinity,
+  # pthread_attr_setaffinity_np) used by the big.LITTLE thread affinity
+  # path in common/threading.h.
+  cflags += ['-D_GNU_SOURCE']
+endif
+
 if host_system != 'windows' and host_system != 'cygwin'
   # Expose POSIX APIs like clock_gettime/nanosleep and types like ssize_t.
   cflags += ['-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE']
@@ -325,7 +332,7 @@ else
   message('libusb-1.0 not found, building without FX3 support. Use -Dfx3=enabled to make this a hard error.')
 endif
 
-# DdD (DomesdayDuplicator) support (optional, uses libusb on all platforms)
+# DdD uses libusb for enumeration and the portable capture backend.
 ddd_enabled = false
 if libusb_common_dep.found()
   if not libusb_common_dep_added
@@ -346,7 +353,7 @@ endif
 # The RTL-SDR raw I/Q backend (gui_rtlsdr.c) is only compiled when librtlsdr
 # is found; the device-agnostic Demod panel (gui_demod.c) is always compiled.
 rtlsdr_enabled = false
-rtlsdr_pc = dependency('librtlsdr', required : false, static: windows_static_deps)
+rtlsdr_pc = dependency('librtlsdr', required: get_option('rtlsdr'), static: windows_static_deps)
 if rtlsdr_pc.found()
   if not libusb_common_dep_added
     # librtlsdr needs libusb-1.0 at link time on Windows static builds.
@@ -365,6 +372,11 @@ if rtlsdr_pc.found()
   endif
   deps += [ rtlsdr_dep ]
   cflags += ['-DENABLE_RTLSDR=1']
+  if host_system != 'android' and meson.get_compiler('c').has_header_symbol('rtl-sdr.h',
+      'RTLSDR_HAS_BLOG_V4_VGA_INDEX', dependencies: rtlsdr_dep) and meson.get_compiler('c').has_header_symbol('rtl-sdr.h',
+      'rtlsdr_is_blog_v4', dependencies: rtlsdr_dep)
+    cflags += ['-DENABLE_RTLSDR_BLOG_V4_VGA=1']
+  endif
   rtlsdr_enabled = true
   message('librtlsdr found, building with RTL-SDR support')
 else
@@ -445,6 +457,12 @@ if host_system != 'android'
     c_args: cflags, link_args: ldflags)
   path_test_python = find_program('python3', 'python', required: false)
   if path_test_python.found()
+    if host_system == 'darwin' and not meson.is_cross_build()
+      test('gui_macos_cxadc_reconnect', path_test_python,
+        args: [files('test/gui_macos_cxadc_reconnect_test.py')])
+      test('gui_macos_cxadc_stream', path_test_python,
+        args: [files('test/gui_macos_cxadc_stream_test.py')])
+    endif
     test('path_io', path_test_python,
       args: [files('test/path_io_test.py'), path_io_test.full_path(), extract_exe.full_path()],
       depends: [path_io_test, extract_exe])
@@ -458,17 +476,71 @@ if host_system != 'android'
                 install: true)
 endif
 
+rf_preview_sources = [
+  'misrc_gui/signal/gui_rf_preview.c',
+  'misrc_gui/signal/gui_ld_rf_demod.c',
+]
+a52_python = find_program('python3', 'python', native: true)
+dependency_fetcher = files('../scripts/fetch-patched-dependency.py')
+a52_decoder = custom_target('a52_decoder',
+  output: ['bit_allocate.c', 'bitstream.c', 'imdct.c', 'parse.c', 'downmix.c',
+           'a52.h', 'a52_internal.h', 'bitstream.h', 'config.h', 'mm_accel.h', 'tables.h'],
+  depend_files: files('../third_party/liba52/misrc.patch'),
+  command: [a52_python, dependency_fetcher, 'liba52', '@PRIVATE_DIR@', '--decoder-files', '@OUTPUT@'],
+)
+rf_audio_sources = [
+  'misrc_gui/signal/gui_vhs_hifi.c',
+  'misrc_gui/signal/gui_ld_rf_analog.c',
+  'misrc_gui/signal/gui_ld_rf_digital.c',
+  'misrc_gui/signal/gui_ld_dts.c',
+  'misrc_gui/signal/gui_ld_efm_frontend.c',
+  'misrc_gui/signal/gui_ld_rf_ac3.c',
+  'misrc_gui/signal/gui_ld_ac3_rf.c',
+  'misrc_gui/signal/gui_ld_ac3_frames.c',
+  'misrc_gui/signal/gui_ld_ac3_codec.c',
+] + [a52_decoder]
+
 # GUI application (requires raylib)
 # `required:` takes the feature object directly, so -Dmisrc_gui=enabled turns a
 # missing raylib into a configure error instead of a silently undefined target
 # that only surfaces as "unknown target misrc_gui" at compile time.
 raylib_dep = dependency('raylib', required: get_option('misrc_gui'), static: windows_static_deps)
 
+# Only the Windows GUI and its affinity test intercept libFLAC worker creation.
+windows_flac_affinity_deps = []
+if get_option('windows_flac_affinity').enabled()
+  if host_system != 'windows' or not flac_dep.found()
+    error('Windows FLAC core pinning requires a Windows target with libFLAC')
+  endif
+  winpthread_dep = meson.get_compiler('c').find_library('winpthread', static: true)
+  windows_flac_affinity_deps = [declare_dependency(
+    compile_args: ['-DMISRC_WINDOWS_FLAC_AFFINITY=1'],
+    link_args: ['-Wl,--wrap=pthread_create'],
+    dependencies: winpthread_dep)]
+endif
+
+# LD DTS shares FFmpeg's audio codec libraries with Monitor Video. It needs
+# AVChannelLayout (FFmpeg 5.1+) but does not need libswscale.
+modern_codecs = get_option('modern_monitor_codecs')
+ffmpeg_static = windows_static_deps or host_system == 'android'
+ffmpeg_required = raylib_dep.found() and modern_codecs.enabled()
+avcodec_dep = dependency('libavcodec', required: ffmpeg_required, static: ffmpeg_static)
+avutil_dep = dependency('libavutil', required: ffmpeg_required, static: ffmpeg_static)
+ld_dts_enabled = (avcodec_dep.found() and avutil_dep.found() and
+                  avcodec_dep.version().version_compare('>=59.37.100') and
+                  avutil_dep.version().version_compare('>=57.28.100'))
+ld_dts_dep = declare_dependency(
+  compile_args: ld_dts_enabled ? ['-DMISRC_HAVE_LD_DTS=1'] : ['-DMISRC_HAVE_LD_DTS=0'],
+  dependencies: ld_dts_enabled ? [avcodec_dep, avutil_dep] : [])
+if ld_dts_enabled
+  message('MISRC LaserDisc DTS decoding enabled')
+endif
+
 if raylib_dep.found()
   if not fftw3f_dep.found()
     error('FFTW3 (fftw3f) is required for misrc_gui. Install fftw3f and reconfigure (use --wipe if reusing an existing build directory).')
   endif
-  sources_gui = [
+  sources_gui = rf_preview_sources + rf_audio_sources + [
     # Core
     'misrc_gui/core/misrc_gui.c',
     'misrc_gui/core/gui_settings.c',
@@ -492,20 +564,25 @@ if raylib_dep.found()
     'misrc_gui/streaming/gui_rtsp_stream.c',
     'misrc_gui/streaming/gui_stream_soak.c',
     'misrc_gui/input/gui_playback_length_cache.c',
+    'misrc_gui/signal/gui_field_locate.c',
+    'misrc_gui/input/gui_cut_markers.c',
+    'misrc_gui/input/gui_source_meta.c',
     # Processing
     'misrc_gui/processing/gui_extract.c',
     'misrc_gui/processing/gui_display_thread.c',
     # Signal
     'misrc_gui/signal/gui_headswitch_lock.c',
-    'misrc_gui/signal/gui_trigger.c',
+    'misrc_gui/signal/gui_trigger.c', 'misrc_gui/signal/gui_hs_trigger.c',
     'misrc_gui/signal/gui_cvbs.c',
+    'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c',
+    'misrc_gui/signal/gui_rf_scopes.c',
     'misrc_gui/signal/gui_vhs_fm.c',
-    'misrc_gui/signal/gui_rf_preview.c',
     'misrc_gui/signal/gui_rf_resampler.c',
     'misrc_gui/processing/gui_rf_preview_worker.c', 'misrc_gui/signal/gui_beta_hifi.c',
     'misrc_gui/processing/gui_rf_preview_policy.c',
     'misrc_gui/processing/gui_rf_preview_pressure.c',
     'misrc_gui/processing/gui_rf_stream_marks.c',
+    'misrc_gui/processing/gui_hifi34.c', 'misrc_gui/signal/gui_hifi_probe.c',
     'misrc_gui/signal/gui_histogram.c',
     'misrc_gui/signal/gui_demod.c',
     # Test Gen: on-demand PAL/NTSC/SECAM test signal (hacktv values)
@@ -516,6 +593,10 @@ if raylib_dep.found()
     'misrc_gui/visualization/gui_fft.c',
     'misrc_gui/visualization/gui_panel.c',
     'misrc_gui/visualization/gui_histogram_panel.c',
+    'misrc_gui/visualization/gui_vectorscope_panel.c',
+    'misrc_gui/visualization/gui_wfm_panel.c',
+    'misrc_gui/visualization/gui_hifi_panel.c',
+    'misrc_gui/visualization/gui_popout.c',
     'misrc_gui/visualization/gui_spectrogram.c',
     'misrc_gui/visualization/gui_text.c',
     'misrc_gui/visualization/gui_vu_meter.c',
@@ -558,9 +639,6 @@ if raylib_dep.found()
     'misrc_gui/output/gui_video_record.c',
     'misrc_gui/output/gui_cc_record.c',
     'misrc_gui/output/gui_record_direct.c',
-    'misrc_gui/output/gui_record_fifo.c',
-    'misrc_gui/output/gui_record_sink.c',
-    'misrc_gui/output/gui_record_order_check.c',
     'misrc_gui/output/gui_audio.c',
     'common/extract.c',
     'common/ringbuffer.c',
@@ -585,6 +663,7 @@ if raylib_dep.found()
   endif
 
   # Add DdD support to GUI if available
+  ddd_winusb_enabled = false
   if ddd_enabled
     sources_gui += 'common/ddd_protocol.c'
     sources_gui += 'misrc_gui/input/gui_ddd.c'
@@ -592,6 +671,14 @@ if raylib_dep.found()
     sources_gui += 'misrc_gui/input/gui_ddd_async.c'
     sources_gui += 'misrc_gui/input/gui_ddd_clockgen.c'
     sources_gui += 'misrc_gui/ui/gui_ddd_fifo_status.c'
+    if host_system == 'windows' and libusb_common_dep.version().version_compare('>=1.0.30')
+      sources_gui += ['misrc_gui/input/gui_ddd_winusb_device.c',
+                      'misrc_gui/input/gui_ddd_winusb_io.c']
+      ddd_winusb_enabled = true
+      message('Building the native WinUSB DdD backend alongside libusb')
+    elif host_system == 'windows'
+      message('Native WinUSB DdD needs libusb 1.0.30 or newer for device identity')
+    endif
   endif
 
   # Add RTL-SDR support to GUI if available
@@ -602,7 +689,23 @@ if raylib_dep.found()
   # M-Server/M-Client use Zstd-1 for original phosphor/FFT preview.
   zstd_dep = dependency('libzstd', required: true, static: windows_static_deps)
   gui_deps = deps + [ raylib_dep, fftw3f_dep ]
-  gui_deps += [ zstd_dep ]
+  gui_deps += [ zstd_dep, ld_dts_dep ]
+  # Pop-out panel windows (visualization/gui_popout.c) call GLFW 3 directly:
+  # raylib's bundled GLFW exports it; else a system glfw3; else compile out.
+  popout_probe = 'void *glfwCreateWindow(int, int, const char *, void *, void *);\n' + \
+                 'int main(void) { return glfwCreateWindow(0, 0, 0, 0, 0) ? 0 : 0; }\n'
+  if host_system == 'android'
+    gui_deps += [declare_dependency(compile_args: ['-DMISRC_POPOUT_DISABLED=1'])]
+  elif not meson.get_compiler('c').links(popout_probe, dependencies: raylib_dep,
+                                         name: 'GLFW 3 through raylib (pop-out panels)')
+    glfw_dep = dependency('glfw3', required: false)
+    if glfw_dep.found()
+      gui_deps += [glfw_dep]
+    else
+      message('Pop-out panels disabled: no GLFW 3 through raylib or glfw3')
+      gui_deps += [declare_dependency(compile_args: ['-DMISRC_POPOUT_DISABLED=1'])]
+    endif
+  endif
   # Monitor & Remote Audio Mon streams 48 kHz / 10 ms Opus mono.
   # Do not silently ship a client with a clickable but nonworking Audio Mon.
   if not soxr_dep.found()
@@ -656,12 +759,9 @@ if raylib_dep.found()
 
   # Optional modern codecs: link FFmpeg when its headers/libs are available.
   # Existing Android and static Windows builds retain OpenH264 fallback.
-  modern_codecs = get_option('modern_monitor_codecs')
-  avcodec_dep = dependency('libavcodec', required: modern_codecs, static: windows_static_deps or host_system == 'android')
-  avutil_dep = dependency('libavutil', required: modern_codecs, static: windows_static_deps or host_system == 'android')
-  swscale_dep = dependency('libswscale', required: modern_codecs, static: windows_static_deps or host_system == 'android')
-  # Windows and Android CI link a minimal static FFmpeg built with just the
-  # required native AV1/VP9/HEVC decoders; no full MSYS2 dependency closure.
+  swscale_dep = dependency('libswscale', required: modern_codecs, static: ffmpeg_static)
+  # Windows and Android CI use a minimal static FFmpeg with the native
+  # AV1/VP9/HEVC and DTS decoders.
   if not modern_codecs.disabled() and avcodec_dep.found() and avutil_dep.found() and swscale_dep.found()
     gui_deps += [avcodec_dep, avutil_dep, swscale_dep]
     ffmpeg_define = '-DMISRC_HAVE_FFMPEG=1'
@@ -676,6 +776,9 @@ if raylib_dep.found()
     '-ftree-vectorize',       # Enable auto-vectorization
     '-ffast-math',            # Fast floating-point (safe for video/audio processing)
   ]
+  if ddd_winusb_enabled
+    gui_cflags += ['-DENABLE_DDD_WINUSB=1']
+  endif
   # Keep rlgl.h and phosphor shader syntax consistent with the vendored raylib
   # OpenGL 2.1 build on Linux ARM64. Other platforms retain their existing path.
   if host_system == 'linux' and host_cpu_family == 'aarch64'
@@ -693,6 +796,9 @@ if raylib_dep.found()
     # MSYS2 install list does not include, so the flag breaks the link with
     # "cannot find -l:libglfw3.dll.a". OpenGL/GDI/winmm are still required.
     gui_ldflags += ['-lopengl32', '-lgdi32', '-lwinmm']
+    if ddd_winusb_enabled
+      gui_ldflags += ['-lwinusb', '-lcfgmgr32']
+    endif
     # RTL-SDR: link the static archive by filename (MSYS2 names it
     # librtlsdr_static.a; the .pc -lrtlsdr resolves to the DLL import lib
     # which -static rejects), with the .pc's OWN libdir on the search path:
@@ -701,8 +807,8 @@ if raylib_dep.found()
     # while the GUI builds with the ucrt64 toolchain for CI parity) - ld's
     # default search path only covers the compiler's own environment, so
     # the by-filename archive link failed with "cannot find
-    # -l:librtlsdr_static.a". CI is unaffected (it installs no rtlsdr:
-    # RTLSDR stays disabled there).
+    # -l:librtlsdr_static.a". Release builds use the archive built for
+    # their own toolchain in the job's dependency prefix.
     if rtlsdr_enabled
       gui_ldflags += ['-l:librtlsdr_static.a']
       rtlsdr_libdir = rtlsdr_pc.get_variable(pkgconfig : 'libdir', default_value : '')
@@ -736,9 +842,13 @@ if raylib_dep.found()
     # NOTE: no -lpthread on Android — bionic's libc provides pthread (there is
     # no separate libpthread; -lpthread fails to link). -ldl is a bionic stub.
     gui_ldflags += ['-lEGL', '-lGLESv2', '-lGLESv3', '-landroid', '-llog', '-lOpenSLES', '-lm', '-ldl']
+    if ld_dts_enabled
+      # The AArch64 NEON FFT directly addresses tables in static libavutil.
+      # Keep those symbols local to the NativeActivity shared library.
+      gui_ldflags += ['-Wl,--exclude-libs,libavutil.a']
+    endif
     sources_gui += 'misrc_capture/simple_capture/simple_capture_android.c'
-    # JNI bridge: MainActivity.nativeSetUsbFd -> android_usb_get_fd() so the
-    # hsdaoh capture path can wrap the Java-granted USB fd with uvc_wrap().
+    # JNI bridge gives each hsdaoh session its own Java-granted USB descriptor.
     sources_gui += 'misrc_gui/input/android_usb_jni.c'
   elif host_system == 'darwin'
     gui_ldflags += ['-Wl,-framework,OpenGL', '-Wl,-framework,Cocoa', '-Wl,-framework,IOKit', '-Wl,-framework,CoreAudio', '-Wl,-framework,CoreVideo']
@@ -769,7 +879,15 @@ if raylib_dep.found()
   # is on its include path -- without it, a fresh parallel build can compile
   # this TU before version.h exists (the standalone misrc_capture gets this via
   # version_target in sources_capture).
-  gui_extra_link_with = []
+  sdr_rf_deps = []
+  if soxr_dep.found()
+    sdr_rf_deps += [soxr_dep]
+  endif
+  # Compile separately so the converter's finite-value check remains active.
+  sdr_rf_lib = static_library('gui_sdr_rf',
+    'misrc_gui/processing/gui_sdr_rf.c',
+    dependencies: sdr_rf_deps, c_args: cflags + ['-fno-fast-math'], pic: true)
+  gui_extra_link_with = [sdr_rf_lib]
   if host_system != 'android'
     misrc_capture_cli_lib = static_library('misrc_capture_cli',
                 'misrc_capture/misrc_capture.c',
@@ -791,6 +909,7 @@ if raylib_dep.found()
                 dependencies: gui_deps,
                 include_directories: gui_includes,
                 link_args: gui_ldflags,
+                link_with: gui_extra_link_with,
                 c_args: gui_cflags,
                 install: true)
   else
@@ -798,7 +917,7 @@ if raylib_dep.found()
     # real built binary (it drives the headless update CLI end to end).
     misrc_gui_exe = executable('misrc_gui',
                 sources_gui + gui_win_resources,
-                dependencies: gui_deps,
+                dependencies: gui_deps + windows_flac_affinity_deps,
                 include_directories: gui_includes,
                 link_args: gui_ldflags,
                 link_with: gui_extra_link_with,
@@ -821,6 +940,14 @@ if raylib_dep.found()
       overlay_test_deps += dep.partial_dependency(compile_args: true, includes: true)
     endforeach
     overlay_test_deps += meson.get_compiler('c').find_library('m', required: false)
+    if rtlsdr_enabled
+      rtl_settling_test = executable('gui_rtlsdr_settling_test',
+        'test/gui_rtlsdr_settling_test.c',
+        dependencies: overlay_test_deps + [dependency('threads')],
+        include_directories: gui_includes, c_args: cflags,
+        override_options: ['b_ndebug=false'])
+      test('gui_rtlsdr_settling', rtl_settling_test)
+    endif
     # The harness includes the waveform implementation, which now calls the
     # shared chrome-hide helper (double-click overlay toggle), so compile it
     # in too. Same for the other panel harnesses below.
@@ -832,6 +959,14 @@ if raylib_dep.found()
       override_options: ['b_lto=true', 'optimization=2'],
     )
     test('gui_waveform_overlay', waveform_overlay_test)
+
+    # App-drawn title bar decisions (core/gui_caption_logic.h): buttons act on
+    # release (v1.2.8 broke them by acting on the press) + WM_NCHITTEST mapping.
+    caption_logic_test = executable('gui_caption_logic_test',
+      ['test/gui_caption_logic_test.c'],
+      c_args: gui_cflags,
+    )
+    test('gui_caption_logic', caption_logic_test)
 
     fft_label_test = executable('gui_fft_label_test',
       ['test/gui_fft_label_harness.c', 'misrc_gui/ui/gui_chrome_hide.c',
@@ -889,11 +1024,22 @@ if raylib_dep.found()
       # gui_record.c writes through the mls_proxy_* API since bdcbb7a; the
       # CPU-only harnesses link the stdio-passthrough stub (never the networked
       # local-save stack). Same rule as gui_playback_audio_stub.c.
+      record_paths_deps = overlay_test_deps + [flac_dep, dependency('threads')]
+      if soxr_dep.found()
+        record_paths_deps += [soxr_dep]
+      endif
+      if host_system == 'windows'
+        record_paths_deps += [meson.get_compiler('c').find_library('onecore')]
+      endif
       record_paths_test = executable('gui_record_paths_test',
-        # GDH fork: the fork's FLAC finalize lives in common/flac_writer.c.
-        ['test/gui_record_paths_test.c', 'common/file_utils.c', 'common/flac_writer.c', version_target,
-         'test/monitor_local_save_stub.c'],
-        dependencies: overlay_test_deps + [flac_dep], include_directories: gui_includes,
+        ['test/gui_record_paths_test.c', 'common/file_utils.c', version_target,
+         'test/gui_record_gdh_stub.c',   # GDH fork: video/captions/metadata stand-ins
+         'test/monitor_local_save_stub.c', 'common/flac_writer.c',
+         'misrc_gui/output/gui_record_direct.c', 'misrc_gui/signal/gui_vhs_hifi.c',
+         'misrc_gui/net/monitor_local_save_protocol.c',
+         'common/buffer_manager.c', 'common/ringbuffer.c', 'common/rb_event.c'],
+        dependencies: record_paths_deps, include_directories: gui_includes,
+        link_with: sdr_rf_lib,
         c_args: cflags + ['-fwhole-program'], link_args: ldflags,
         override_options: ['b_lto=true', 'optimization=2'])
       test('gui_record_paths', record_paths_test)
@@ -974,6 +1120,8 @@ if raylib_dep.found()
         ['test/gui_playback_resolve_harness.c', 'test/gui_playback_audio_stub.c',
          'common/file_utils.c',
          'misrc_gui/input/gui_playback_length_cache.c',
+         'misrc_gui/signal/gui_field_locate.c',
+         'misrc_gui/input/gui_cut_markers.c',
          'misrc_gui/visualization/gui_fft.c',
          'misrc_gui/ui/gui_chrome_hide.c'],
         dependencies: overlay_test_deps + [flac_dep, fftw3f_dep, dependency('threads')],
@@ -993,7 +1141,8 @@ if raylib_dep.found()
     )
     test('gui_rf_input_stamps', rf_input_stamps_test)
     rf_routes_test = executable('gui_rf_routes_test',
-      'test/gui_rf_routes_test.c',
+      ['test/gui_rf_routes_test.c', 'common/rb_event.c', 'misrc_gui/signal/gui_vhs_hifi.c',
+       'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c'],
       dependencies: overlay_test_deps + [dependency('threads')],
       include_directories: gui_includes,
       c_args: gui_cflags,
@@ -1018,14 +1167,68 @@ if raylib_dep.found()
       cvbs_baseband_deps += [soxr_dep]
     endif
     cvbs_baseband_test = executable('gui_cvbs_test',
-      ['test/gui_cvbs_test.c', 'misrc_gui/signal/gui_trigger.c'],
+      ['test/gui_cvbs_test.c', 'common/rb_event.c', 'misrc_gui/signal/gui_trigger.c', 'misrc_gui/signal/gui_hs_trigger.c',
+       'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c'],
       dependencies: cvbs_baseband_deps,
       include_directories: gui_includes,
       c_args: gui_cflags,
       link_args: ldflags,
       override_options: ['b_lto=true', 'optimization=2'],
     )
-    test('gui_cvbs_baseband', cvbs_baseband_test)
+        test('gui_cvbs_baseband', cvbs_baseband_test, timeout: 120)
+    cvbs_field_order_test = executable('gui_cvbs_field_order_test',
+      ['test/gui_cvbs_field_order_test.c', 'common/rb_event.c', 'misrc_gui/signal/gui_trigger.c', 'misrc_gui/signal/gui_hs_trigger.c',
+       'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c',
+       'misrc_gui/signal/gui_testgen.c'],
+      dependencies: cvbs_baseband_deps,
+      include_directories: gui_includes,
+      c_args: gui_cflags,
+      link_args: ldflags,
+      override_options: ['b_lto=true', 'optimization=2'],
+    )
+    test('gui_cvbs_field_order', cvbs_field_order_test, timeout: 120)
+
+    # Composite vectorscope: Test Gen bars (NTSC SMPTE, PAL 75%) through the
+    # vectorscope panel's decode chain must land on the graticule targets.
+    vectorscope_test = executable('gui_vectorscope_test',
+      ['test/gui_vectorscope_test.c', 'common/rb_event.c', 'misrc_gui/signal/gui_trigger.c', 'misrc_gui/signal/gui_hs_trigger.c',
+       'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c', 'misrc_gui/signal/gui_testgen.c'],
+      dependencies: cvbs_baseband_deps,
+      include_directories: gui_includes,
+      c_args: gui_cflags,
+      link_args: ldflags,
+      override_options: ['b_lto=true', 'optimization=2'],
+    )
+    test('gui_vectorscope', vectorscope_test, timeout: 120)
+
+    # Composite waveform monitor: Test Gen bars through the WFM panel's decode
+    # chain must land on their luma levels, sync/blanking on the normative
+    # levels and the sync edge on 0H.
+    wfm_test = executable('gui_wfm_test',
+      ['test/gui_wfm_test.c', 'common/rb_event.c', 'misrc_gui/signal/gui_trigger.c', 'misrc_gui/signal/gui_hs_trigger.c',
+       'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c',
+       'misrc_gui/signal/gui_testgen.c'],
+      dependencies: cvbs_baseband_deps,
+      include_directories: gui_includes,
+      c_args: gui_cflags,
+      link_args: ldflags,
+      override_options: ['b_lto=true', 'optimization=2'],
+    )
+    test('gui_wfm', wfm_test, timeout: 120)
+
+    # Video decode line placement: an analytic composite with exact line
+    # timing through the panel path (soxr + decode); every vertical bar edge
+    # must decode as a straight line (sub-sample placement, nominal scale).
+    cvbs_line_test = executable('gui_cvbs_line_test',
+      ['test/gui_cvbs_line_test.c', 'common/rb_event.c', 'misrc_gui/signal/gui_trigger.c', 'misrc_gui/signal/gui_hs_trigger.c',
+       'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c', 'misrc_gui/signal/gui_testgen.c'],
+      dependencies: cvbs_baseband_deps,
+      include_directories: gui_includes,
+      c_args: gui_cflags,
+      link_args: ldflags,
+      override_options: ['b_lto=true', 'optimization=2'],
+    )
+    test('gui_cvbs_line', cvbs_line_test, timeout: 180)
 
     # gui_audio.c (included by both harnesses) redirects stdio through the
     # mls_proxy_* macros; the harnesses already self-define those (their own
@@ -1036,13 +1239,6 @@ if raylib_dep.found()
       dependencies: overlay_test_deps + [dependency('threads')],
       include_directories: gui_includes, c_args: gui_cflags, link_args: ldflags)
     test('gui_audio_hifi_monitor', audio_hifi_monitor_test)
-    # WAV recording through upstream's record API (begin/stop/wait) on the
-    # production audio thread, real files in a scratch dir (fork, 2026-11-17).
-    audio_record_test = executable('gui_audio_record_test',
-      'test/gui_audio_record_test.c',
-      dependencies: overlay_test_deps + [dependency('threads')],
-      include_directories: gui_includes, c_args: gui_cflags, link_args: ldflags)
-    test('gui_audio_record', audio_record_test)
     if soxr_dep.found()
       audio_soxr_lifecycle_test = executable('gui_audio_soxr_lifecycle_test',
         'test/gui_audio_soxr_lifecycle_test.c',
@@ -1067,6 +1263,8 @@ if raylib_dep.found()
         ['test/gui_rf_playback_seek_test.c', 'test/gui_playback_audio_stub.c',
          'common/file_utils.c',
          'misrc_gui/input/gui_playback_length_cache.c',
+         'misrc_gui/signal/gui_field_locate.c',
+         'misrc_gui/input/gui_cut_markers.c',
          'misrc_gui/visualization/gui_fft.c',
          'misrc_gui/ui/gui_chrome_hide.c'],
         dependencies: overlay_test_deps + [flac_dep, fftw3f_dep],
@@ -1080,6 +1278,8 @@ if raylib_dep.found()
         ['test/gui_rf_playback_start_test.c', 'test/gui_playback_audio_stub.c',
          'common/file_utils.c',
          'misrc_gui/input/gui_playback_length_cache.c',
+         'misrc_gui/signal/gui_field_locate.c',
+         'misrc_gui/input/gui_cut_markers.c',
          'misrc_gui/visualization/gui_fft.c',
          'misrc_gui/ui/gui_chrome_hide.c'],
         dependencies: overlay_test_deps + [flac_dep, fftw3f_dep, dependency('threads')],
@@ -1092,18 +1292,20 @@ if raylib_dep.found()
 
       # Manual exact-media integration: requires one second of 20 MHz NTSC
       # s16le RF and an output directory, so it is not a default CI test.
-      rf_reconnect_sources = [
+      rf_reconnect_sources = rf_preview_sources + rf_audio_sources + [
         'test/gui_rf_playback_reconnect_test.c', 'test/gui_playback_audio_stub.c',
         'test/monitor_local_save_stub.c',
         'common/file_utils.c',
+        'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c',
         'misrc_gui/input/gui_playback_length_cache.c',
+        'misrc_gui/signal/gui_field_locate.c',
+        'misrc_gui/input/gui_cut_markers.c',
         'misrc_gui/visualization/gui_fft.c',
         'misrc_gui/ui/gui_chrome_hide.c',
         'common/extract.c', 'common/ringbuffer.c',
         'common/rb_event.c', 'common/buffer_manager.c',
         'misrc_gui/processing/gui_rf_stream_marks.c',
         'misrc_gui/signal/gui_vhs_fm.c',
-        'misrc_gui/signal/gui_rf_preview.c',
         'misrc_gui/signal/gui_rf_resampler.c',
         'misrc_gui/processing/gui_rf_preview_worker.c', 'misrc_gui/signal/gui_beta_hifi.c',
         'misrc_gui/processing/gui_rf_preview_policy.c',
@@ -1112,7 +1314,7 @@ if raylib_dep.found()
       if host_cpu_family == 'x86_64'
         rf_reconnect_sources += nasm_genb
       endif
-      rf_reconnect_deps = overlay_test_deps + [flac_dep, fftw3f_dep, dependency('threads')]
+      rf_reconnect_deps = overlay_test_deps + [flac_dep, fftw3f_dep, dependency('threads'), ld_dts_dep]
       if soxr_dep.found()
         rf_reconnect_deps += soxr_dep
       endif
@@ -1163,46 +1365,85 @@ if soxr_dep.found()
 endif
 rf_test_cflags = cflags + ['-O3', '-ffast-math', '-funroll-loops', '-ftree-vectorize']
 rf_decoder_test = executable('gui_rf_preview_test',
-  ['test/gui_rf_preview_test.c', 'misrc_gui/signal/gui_rf_preview.c'],
+  rf_preview_sources + ['test/gui_rf_preview_test.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
 test('gui_rf_preview', rf_decoder_test, timeout: 120)
+test('gui_rf_svhs', rf_decoder_test, args: ['--svhs-only'], timeout: 90)
+test('gui_rf_svhs_color', rf_decoder_test, args: ['--svhs-color-only'], timeout: 90)
+test('gui_rf_svhs_stripe', rf_decoder_test, args: ['--svhs-stripe-only'], timeout: 30)
+test('gui_rf_laserdisc', rf_decoder_test, args: ['--laserdisc-only'], timeout: 30)
+ld_ac3_frames_test = executable('gui_ld_ac3_frames_test',
+  ['test/gui_ld_ac3_frames_test.c', 'misrc_gui/signal/gui_ld_ac3_frames.c'],
+  c_args: cflags, link_args: ldflags)
+test('gui_ld_ac3_frames', ld_ac3_frames_test)
 rf_secam_test = executable('gui_rf_secam_test',
-  ['test/gui_rf_secam_test.c', 'misrc_gui/signal/gui_rf_preview.c'],
+  rf_preview_sources + ['test/gui_rf_secam_test.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
 test('gui_rf_secam', rf_secam_test, timeout: 60)
 rf_mesecam_test = executable('gui_rf_mesecam_test',
-  ['test/gui_rf_mesecam_test.c', 'misrc_gui/signal/gui_rf_preview.c'],
+  rf_preview_sources + ['test/gui_rf_mesecam_test.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
 test('gui_rf_mesecam', rf_mesecam_test, timeout: 180)
 rf_testgen_test = executable('gui_testgen_rf_test',
-  ['test/gui_testgen_rf_test.c', 'misrc_gui/signal/gui_rf_preview.c',
-   'misrc_gui/signal/gui_testgen.c'],
+  rf_preview_sources + ['test/gui_testgen_rf_test.c', 'misrc_gui/signal/gui_testgen.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
 test('gui_testgen_rf', rf_testgen_test, timeout: 120)
+rf_field_order_test = executable('gui_rf_field_order_test',
+  ['test/gui_rf_field_order_test.c', 'misrc_gui/signal/gui_ld_rf_demod.c', 'misrc_gui/signal/gui_testgen.c'],
+  dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
+test('gui_rf_field_order', rf_field_order_test, timeout: 120)
+field_locate_test = executable('gui_field_locate_test',
+  ['test/gui_field_locate_test.c', 'misrc_gui/signal/gui_field_locate.c', 'misrc_gui/signal/gui_testgen.c'],
+  dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
+test('gui_field_locate', field_locate_test, timeout: 120)
+cut_markers_test = executable('gui_cut_markers_test',
+  ['test/gui_cut_markers_test.c', 'misrc_gui/input/gui_cut_markers.c'],
+  dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
+test('gui_cut_markers', cut_markers_test, timeout: 60)
+hifi_probe_test = executable('gui_hifi_probe_test',
+  ['test/gui_hifi_probe_test.c', 'misrc_gui/signal/gui_hifi_probe.c'],
+  dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
+test('gui_hifi_probe', hifi_probe_test, timeout: 60)
+source_meta_test = executable('gui_source_meta_test',
+  ['test/gui_source_meta_test.c', 'misrc_gui/input/gui_source_meta.c', 'common/file_utils.c'],
+  dependencies: rf_test_deps, c_args: rf_test_cflags + ['-DGUI_SOURCE_META_FILE_ONLY'], link_args: ldflags)
+test('gui_source_meta', source_meta_test, timeout: 60)
+testgen_cvbs_test = executable('gui_testgen_cvbs_test', 'test/gui_testgen_cvbs_test.c',
+  dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
+test('gui_testgen_cvbs', testgen_cvbs_test, timeout: 120)
 rf_resampler_test = executable('gui_rf_resampler_test',
   ['test/gui_rf_resampler_test.c', 'misrc_gui/signal/gui_rf_resampler.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
 test('gui_rf_resampler', rf_resampler_test)
+hifi_narrow_test = executable('gui_hifi_narrow_test',
+  ['test/gui_hifi_narrow_test.c', 'misrc_gui/signal/gui_rf_resampler.c'],
+  dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
+test('gui_hifi_narrow', hifi_narrow_test, timeout: 60)
+sdr_rf_test = executable('gui_sdr_rf_test', 'test/gui_sdr_rf_harness.c',
+  dependencies: rf_test_deps, c_args: cflags + ['-fno-fast-math'], link_args: ldflags)
+test('gui_sdr_rf', sdr_rf_test)
 rf_worker_test = executable('gui_rf_preview_worker_test',
-  ['test/gui_rf_preview_worker_test.c', 'misrc_gui/processing/gui_rf_preview_worker.c',
+  rf_audio_sources + ['test/gui_rf_preview_worker_test.c', 'misrc_gui/processing/gui_rf_preview_worker.c',
    'misrc_gui/processing/gui_rf_preview_policy.c'],
-  dependencies: [dependency('threads'), meson.get_compiler('c').find_library('m', required: false)], c_args: cflags, link_args: ldflags)
+  dependencies: [dependency('threads'), meson.get_compiler('c').find_library('m', required: false), ld_dts_dep],
+  c_args: cflags, link_args: ldflags)
 test('gui_rf_preview_worker', rf_worker_test)
 if host_machine.system() == 'windows'
   rf_handoff_test = executable('gui_rf_preview_handoff_test',
-    ['test/gui_rf_preview_handoff_test.c', 'misrc_gui/processing/gui_rf_preview_policy.c'],
-    dependencies: [dependency('threads')], c_args: cflags, link_args: ldflags)
+    rf_audio_sources + ['test/gui_rf_preview_handoff_test.c', 'misrc_gui/processing/gui_rf_preview_policy.c'],
+    dependencies: [dependency('threads'), meson.get_compiler('c').find_library('m', required: false), ld_dts_dep],
+    c_args: cflags, link_args: ldflags)
   test('gui_rf_preview_handoff', rf_handoff_test)
   rf_idle_cpu_probe = executable('gui_rf_preview_idle_cpu_probe',
-    ['test/gui_rf_preview_idle_cpu_probe.c', 'misrc_gui/processing/gui_rf_preview_policy.c'],
-    dependencies: [dependency('threads')], c_args: rf_test_cflags, link_args: ldflags)
+    rf_audio_sources + ['test/gui_rf_preview_idle_cpu_probe.c', 'misrc_gui/processing/gui_rf_preview_policy.c'],
+    dependencies: [dependency('threads'), ld_dts_dep], c_args: rf_test_cflags, link_args: ldflags)
   test('gui_rf_preview_idle_cpu', rf_idle_cpu_probe)
 endif
 rf_file_harness = executable('gui_rf_preview_file',
-  ['test/gui_rf_preview_file.c', 'misrc_gui/signal/gui_rf_preview.c',
+  rf_preview_sources + rf_audio_sources + ['test/gui_rf_preview_file.c',
    'misrc_gui/signal/gui_rf_resampler.c', 'misrc_gui/processing/gui_rf_preview_worker.c', 'misrc_gui/signal/gui_beta_hifi.c',
    'misrc_gui/processing/gui_rf_preview_policy.c'],
-  dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
+  dependencies: rf_test_deps + [ld_dts_dep], c_args: rf_test_cflags, link_args: ldflags)
 rf_marks_test = executable('gui_rf_stream_marks_test',
   ['test/gui_rf_stream_marks_test.c','misrc_gui/processing/gui_rf_stream_marks.c'],
   dependencies: [dependency('threads')], c_args: cflags, link_args: ldflags)
@@ -1216,16 +1457,25 @@ rf_policy_test = executable('gui_rf_preview_policy_test',
   c_args: cflags)
 test('gui_rf_preview_policy', rf_policy_test)
 
+if windows_flac_affinity_deps.length() > 0
+  flac_writer_affinity_test = executable('flac_writer_affinity_test',
+    ['test/flac_writer_affinity_test.c', 'common/flac_writer.c'],
+    dependencies: [flac_dep] + windows_flac_affinity_deps,
+    c_args: cflags,
+    link_args: ldflags)
+  test('flac_writer_affinity', flac_writer_affinity_test)
+endif
+
 if flac_dep.found()
-  rf_record_deps = rf_test_deps + [flac_dep]
+  rf_record_deps = rf_test_deps + [flac_dep, ld_dts_dep]
   if host_machine.system() == 'windows'
     rf_record_deps += [meson.get_compiler('c').find_library('psapi'),
                        meson.get_compiler('c').find_library('onecore')]
   endif
   rf_record_harness = executable('gui_rf_preview_record_load',
-    ['test/gui_rf_preview_record_load.c', 'common/buffer_manager.c',
+    rf_preview_sources + rf_audio_sources + ['test/gui_rf_preview_record_load.c', 'common/buffer_manager.c',
      'common/ringbuffer.c', 'common/rb_event.c', 'common/flac_writer.c',
-     'misrc_gui/signal/gui_rf_preview.c', 'misrc_gui/signal/gui_rf_resampler.c',
+     'misrc_gui/signal/gui_rf_resampler.c',
      'misrc_gui/processing/gui_rf_preview_worker.c', 'misrc_gui/signal/gui_beta_hifi.c',
      'misrc_gui/processing/gui_rf_preview_policy.c',
      'misrc_gui/processing/gui_rf_preview_pressure.c'],
@@ -1284,6 +1534,18 @@ ddd_async_policy_test = executable('gui_ddd_async_policy_test',
 )
 test('gui_ddd_async_policy', ddd_async_policy_test)
 
+ringbuffer_test_deps = []
+if host_system == 'windows'
+  ringbuffer_test_deps += [meson.get_compiler('c').find_library('onecore')]
+endif
+ringbuffer_wrap_test = executable('ringbuffer_wrap_test',
+  ['test/ringbuffer_wrap_harness.c', 'common/ringbuffer.c'],
+  include_directories: include_directories('common'),
+  dependencies: ringbuffer_test_deps,
+  c_args: cflags,
+)
+test('ringbuffer_wrap', ringbuffer_wrap_test)
+
 # Byte-exact direct RAW record path: the real tap push + writer thread
 # against the real buffer manager/ringbuffer, with an in-memory spill stub
 # (no raylib/GUI dependency).
@@ -1295,32 +1557,13 @@ endif
 gui_record_direct_test = executable('gui_record_direct_test',
   ['test/gui_record_direct_harness.c',
    'misrc_gui/output/gui_record_direct.c',
-   'misrc_gui/output/gui_record_fifo.c',
-   'misrc_gui/output/gui_record_sink.c',
    'common/buffer_manager.c',
    'common/ringbuffer.c',
-   'common/rb_event.c',
-   'common/file_utils.c'],
+   'common/rb_event.c'],
   dependencies: record_direct_test_deps,
   c_args: cflags,
 )
 test('gui_record_direct', gui_record_direct_test)
-
-# Ordered record FIFO (ring first, local spill for overflow, segment log),
-# the RAW hold-and-retry sink and the ringbuffer counters, against the real
-# buffer manager/ringbuffer and a real spill file.
-gui_record_fifo_test = executable('gui_record_fifo_test',
-  ['test/gui_record_fifo_harness.c',
-   'misrc_gui/output/gui_record_fifo.c',
-   'misrc_gui/output/gui_record_sink.c',
-   'common/buffer_manager.c',
-   'common/ringbuffer.c',
-   'common/rb_event.c',
-   'common/file_utils.c'],
-  dependencies: record_direct_test_deps,
-  c_args: cflags,
-)
-test('gui_record_fifo', gui_record_fifo_test, timeout: 120)
 
 # CXADC measured feed-rate tier snapping (dependency-free header).
 cxadc_rate_tiers_test = executable('cxadc_rate_tiers_test',

@@ -5,13 +5,8 @@
 # fftw3f/flac/libusb-1.0/soxr/libuvc come from the system package manager
 # (apt libuvc-dev/libfftw3-dev/libflac-dev/libsoxr-dev/libusb-1.0-0-dev on
 # Debian/Ubuntu, `brew install fftw flac libusb libuvc libsoxr` on macOS) -- the
-# same versions CI installs. Everything else the GUI hard-requires is built
-# VENDORED from committed, pinned sources in third_party/ into
-# .deps/install (2026-11-08: opus and openh264 joined hsdaoh + raylib after
-# the Monitor codecs became hard GUI deps). No build-time downloads: the
-# trees live in the repository and change only through reviewed,
-# human-approved commits (HARD rule:
-# misrc_tools/misrc_gui/dev/self_contained_deps_rules.md).
+# same versions CI installs. hsdaoh, Opus and OpenH264 are built from
+# committed sources. raylib and RTL-SDR use pinned upstream sources.
 # Idempotent: skips work whose stamp matches the current inputs, so repeated runs
 # or new terminal sessions reuse .deps/install until an input changes.
 #
@@ -67,7 +62,13 @@ require_tools() {
   for t in "$@"; do command -v "$t" >/dev/null 2>&1 || { echo "[build-deps-unix] Missing: $t" >&2; missing=1; }; done
   [[ $missing -eq 0 ]] || fail "Install missing tools and retry."
 }
-require_tools cmake pkg-config cc git
+require_tools cmake ninja pkg-config cc git python3
+
+if command -v sha256sum >/dev/null 2>&1; then
+  hash_files=(sha256sum)
+else
+  hash_files=(shasum -a 256)
+fi
 
 # Prefer vendored .pc files (especially FLAC 1.5.0 on Ubuntu 22.04) when
 # validating libraries. Check BEFORE invoking CMake or reusing the stamp.
@@ -91,17 +92,20 @@ compute_stamp() {
       git -C "$HSDAOH_SOURCE_DIR" rev-parse HEAD 2>/dev/null || true
     fi
     find "$HSDAOH_SOURCE_DIR" -type f \( -name '*.c' -o -name '*.h' -o -name 'CMakeLists.txt' -o -name '*.in' \) \
-      -exec sha256sum {} + 2>/dev/null | sort
+      -exec "${hash_files[@]}" {} + 2>/dev/null | sort
+    "${hash_files[@]}" "$SCRIPT_DIR/build-rtlsdr.sh" "$SCRIPT_DIR/fetch-patched-dependency.py" \
+      "$REPO_ROOT/third_party/rtl-sdr/patches/0001-misrc.patch"
     for m in fftw3f flac libusb-1.0 soxr libuvc libzstd openh264 opus; do
       printf '%s=%s\n' "$m" "$(pkg-config --modversion "$m" 2>/dev/null || echo missing)"
     done
     echo "opus_tag=$OPUS_TAG"
     echo "openh264_tag=$OPENH264_TAG"
-  } | sha256sum | awk '{print $1}'
+  } | "${hash_files[@]}" | awk '{print $1}'
 }
 
 if [[ -f "$stamp_file" ]] && \
-   { [[ -f "$DEPS_PREFIX/lib/pkgconfig/hsdaoh.pc" ]] || [[ -f "$DEPS_PREFIX/lib64/pkgconfig/hsdaoh.pc" ]]; }; then
+   { [[ -f "$DEPS_PREFIX/lib/pkgconfig/hsdaoh.pc" ]] || [[ -f "$DEPS_PREFIX/lib64/pkgconfig/hsdaoh.pc" ]]; } && \
+   [[ -f "$DEPS_PREFIX/lib/pkgconfig/librtlsdr.pc" ]]; then
   prev="$(cat "$stamp_file" 2>/dev/null || echo none)"
   cur="$(compute_stamp)"
   if [[ "$prev" == "$cur" ]]; then
@@ -126,6 +130,7 @@ git config --global --add safe.directory "$REPO_ROOT/.deps/raylib" 2>/dev/null |
 # Pinning the libdir keeps all three in agreement on every distro.
 HS_CMAKE_ARGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DINSTALL_UDEV_RULES=OFF)
 RAY_CMAKE_ARGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=OFF -DBUILD_GAMES=OFF -DOPENGL_VERSION="$RAYLIB_OPENGL_VERSION" -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" ${RAY_PLATFORM_ARGS[@]+"${RAY_PLATFORM_ARGS[@]}"})
+build_rtlsdr=(bash "$SCRIPT_DIR/build-rtlsdr.sh")
 if [[ "$HOST_SYSTEM" == "darwin" ]]; then
   BREW_PREFIX="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
   FLAC_PREFIX="$(brew --prefix flac 2>/dev/null || echo "$BREW_PREFIX/opt/flac")"
@@ -134,6 +139,7 @@ if [[ "$HOST_SYSTEM" == "darwin" ]]; then
   HS_CMAKE_ARGS+=(-DCMAKE_C_FLAGS="-I${FLAC_PREFIX}/include -I${BREW_PREFIX}/include -arch ${HOST_ARCH}"
                   -DCMAKE_OSX_ARCHITECTURES="$HOST_ARCH")
   RAY_CMAKE_ARGS+=(-DCMAKE_OSX_ARCHITECTURES="$HOST_ARCH")
+  build_rtlsdr+=(-DCMAKE_OSX_ARCHITECTURES="$HOST_ARCH")
 fi
 
 # --- hsdaoh (static, vendored) ----------------------------------------------
@@ -193,12 +199,35 @@ meson setup "$REPO_ROOT/.deps/openh264/build" "$REPO_ROOT/.deps/openh264" \
 meson compile -C "$REPO_ROOT/.deps/openh264/build" -j "$BUILD_JOBS"
 meson install -C "$REPO_ROOT/.deps/openh264/build"
 
+DEPS_PREFIX="$DEPS_PREFIX" "${build_rtlsdr[@]}"
+
 # --- sanity -----------------------------------------------------------------
 export PKG_CONFIG_PATH="$DEPS_PREFIX/lib/pkgconfig:$DEPS_PREFIX/lib64/pkgconfig:${PKG_CONFIG_PATH:-}"
 bash "$SCRIPT_DIR/check-build-deps.sh" --gui
 log "hsdaoh: $(pkg-config --modversion hsdaoh)"
 log "raylib: $(pkg-config --modversion raylib) (built vendored with internal GLFW)"
 log "fftw3f: $(pkg-config --modversion fftw3f)"
+
+# --- udev rules for MS2130/MS2131 (libusb access without root) ------------
+# The AppImage's AppRun installs these on first GUI launch; for source builds
+# install them here when elevation is available, otherwise print the command.
+# Never fatal.
+HS_UDEV_SRC="$REPO_ROOT/third_party/hsdaoh/71-hsdaoh.rules"
+HS_UDEV_DST="/etc/udev/rules.d/71-hsdaoh.rules"
+if [ -f "$HS_UDEV_SRC" ] && { [ ! -f "$HS_UDEV_DST" ] || ! cmp -s "$HS_UDEV_SRC" "$HS_UDEV_DST"; }; then
+  if [ "$(id -u)" -eq 0 ] && install -m 0644 "$HS_UDEV_SRC" "$HS_UDEV_DST" 2>/dev/null; then
+    udevadm control --reload-rules 2>/dev/null || true
+    udevadm trigger 2>/dev/null || true
+    log "udev rules installed to $HS_UDEV_DST"
+  elif sudo -n install -m 0644 "$HS_UDEV_SRC" "$HS_UDEV_DST" 2>/dev/null; then
+    sudo -n udevadm control --reload-rules 2>/dev/null || true
+    sudo -n udevadm trigger 2>/dev/null || true
+    log "udev rules installed to $HS_UDEV_DST (sudo)"
+  else
+    log "NOTE: MS2130/MS2131 capture devices need udev rules; run once:"
+    log "  sudo install -m 0644 $HS_UDEV_SRC $HS_UDEV_DST && sudo udevadm control --reload-rules && sudo udevadm trigger"
+  fi
+fi
 
 compute_stamp > "$stamp_file"
 log "OK: deps installed to $DEPS_PREFIX"

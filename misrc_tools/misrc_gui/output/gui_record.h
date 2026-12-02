@@ -14,8 +14,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "gui_record_fifo.h"
-
 // Forward declarations
 typedef struct gui_app gui_app_t;
 
@@ -28,6 +26,8 @@ typedef enum {
 // Initialize recording subsystem
 void gui_record_init(void);
 
+/* Wait for recording finalization without resetting capture or writer state. */
+void gui_record_wait_for_finalize(void);
 // Cleanup recording subsystem
 void gui_record_cleanup(void);
 
@@ -44,39 +44,34 @@ int gui_record_start(gui_app_t *app);
 // Call this each frame when gui_record_is_pending() returns true
 void gui_record_check_popup(gui_app_t *app);
 
-// Check if waiting for popup confirmation
-bool gui_record_is_pending(void);
-
-// The overwrite prompt's message while gui_record_is_pending(), else "".
-// The net server publishes it so a client can show the same prompt.
+// GDH net server: the open overwrite prompt's text ("" when none), and a
+// client's answer to it (resolved like a click on the next check_popup).
 const char *gui_record_pending_message(void);
-
-// Answer the pending overwrite prompt as if its button had been clicked
-// (a net client's answer, applied on the server's main thread). The next
-// gui_record_check_popup() then starts or cancels. No-op when nothing is
-// pending.
 void gui_record_resolve_pending(gui_app_t *app, bool confirm);
+
+// GDH fork (output/gui_record_gdh.c): headless modes and selftests.
+// --headless-record: the Simulated device straight to files, no window.
+int gui_record_auto_record_main(const char *out_dir, int seconds, bool with_video,
+                                bool use_flac, bool with_cc);
+int gui_record_video_settings_test_main(void);   // --video-settings-test
+int gui_record_cc_settings_test_main(void);      // --cc-settings-test
+int gui_record_name_test_main(void);             // --video-name-test
+int gui_record_finalize_gate_selftest_main(void);                          // --record-gate-selftest
+int gui_record_capture_meta_selftest_main(const char *keep_dir, int linked_seconds); // --capture-meta-selftest
 
 /* Main-thread capture handoff invalidates a pending overwrite confirmation. */
 void gui_record_cancel_capture_confirmation(gui_app_t *app);
 
-/* Upstream's record API (c1dae40), on the fork's FIFO path. */
-/* Wait for recording finalization without resetting capture or writer state. */
-void gui_record_wait_for_finalize(void);
-/* The last completed stop lost data or failed to close/commit an output. */
-bool gui_record_last_stop_failed(void);
-// Latch input loss during the active recording so finalization fails.
-void gui_record_mark_source_loss(void);
-/* Clear the previous session's recording counters and output mode. */
-void gui_record_reset_stats(gui_app_t *app);
-/* Capture PCM failure affects recordings that requested a WAV output. */
-void gui_record_mark_audio_source_loss(void);
+// Check if waiting for popup confirmation
+bool gui_record_is_pending(void);
 
 // Stop recording
 void gui_record_stop(gui_app_t *app);
 
 // Returns true while record-stop finalization is running in background.
 bool gui_record_is_finalizing(void);
+/* The last completed stop lost data or failed to close/commit an output. */
+bool gui_record_last_stop_failed(void);
 
 // Check if recording is active
 bool gui_record_is_active(void);
@@ -86,34 +81,42 @@ bool gui_record_is_active(void);
 // finalizing icon when capture ends while the write issue persists.
 bool gui_record_has_write_error(void);
 
+// Latch input loss during the active recording so finalization fails.
+void gui_record_mark_source_loss(void);
+
+/* Original I/Q pairs, before packed capture and any A/B mapping. */
+bool gui_record_rtlsdr_active(void);
+/* Report Mono Hi-Fi RF for the session represented by the recording counters.
+ * If there is no Mono session, leave use_flac unchanged. */
+bool gui_record_get_rtlsdr_hifi_output(bool *use_flac);
+/* Clear the previous session's recording counters and output mode. */
+void gui_record_reset_stats(gui_app_t *app);
+void gui_record_rtlsdr_gap(gui_app_t *app);
+void gui_record_rtlsdr_push(gui_app_t *app, const uint8_t *iq, size_t pairs, uint64_t tuning);
+/* Capture PCM failure affects recordings that requested a WAV output. */
+void gui_record_mark_audio_source_loss(void);
+
 // Append a timestamped capture/record event to the active session log (if any)
 void gui_record_log_capture_event(gui_app_t *app, const char *level, const char *message,
                                   gui_error_class_t error_class, uint32_t error_count);
 
-// Record producers (the extraction thread). Each recorded block goes into
-// the channel's ordered record FIFO (gui_record_fifo.h: the record ring
-// first, a local spill file for overflow; every accepted byte reaches the
-// writer once, in order). Bracket the pushes of one extraction iteration
-// with enter/leave -- always leave, on every path -- so gui_record_stop can
-// wait until no push is running before it closes the FIFOs:
-//
-//   bool on = gui_record_producer_enter();
-//   if (on) { gui_record_push(0, a, len, frame); gui_record_push(1, b, len, frame); }
-//   gui_record_producer_leave();
-//
-// push() never waits and never touches the output filesystem. It returns
-// IDLE when the channel has no FIFO (not recording, or a direct channel fed
-// by the CXADC tap), DROPPED when the block was lost (already logged with
-// its RF sample position and counted; the caller decides stop_on_dropout).
-bool gui_record_producer_enter(void);
-void gui_record_producer_leave(void);
-gui_record_push_result_t gui_record_push(int channel, const void *bytes, size_t len,
-                                         uint32_t frame_index);
+// Publish converted int16 samples, keeping newer samples behind older spill.
+bool gui_record_push_converted(gui_app_t *app, int channel, const int16_t *samples,
+                               size_t bytes, uint32_t frame_index,
+                               char *error_msg, size_t error_msg_size);
 
-// Capture-buffer (BUF_CAPTURE_RF) blocks lost while recording: the
-// extraction thread reports new drops with the RF position it had reached,
-// so the gap is logged and counted against the recording.
-void gui_record_note_capture_drops(gui_app_t *app, uint64_t new_drops, uint32_t frame_index);
+// Spillover support for record-path backpressure. Byte-generic: `data` may
+// be the extraction thread's int16 sample blocks or the direct RAW path's
+// native device bytes.
+bool gui_record_spill_enqueue(gui_app_t *app, int channel, const void *data, size_t bytes,
+                              uint32_t frame_index, char *error_msg, size_t error_msg_size);
+
+// Read `bytes` from a channel's spill backlog into dst (byte-generic).
+// Returns false when less than `bytes` remains (or no spill file is open).
+bool gui_record_spill_read_block(int channel, void *dst, size_t bytes);
+
+// Current spill backlog in bytes for a channel (0 when none).
+uint64_t gui_record_spill_backlog_bytes(int channel);
 
 // Direct native RAW passthrough (CXADC, FLAC off, per-channel resampling
 // off): push the exact bytes just read from CXADC card `card` (0 = channel
@@ -145,43 +148,6 @@ bool gui_record_check_disk_space_guard(gui_app_t *app, uint32_t frame_index,
 // Query currently available free bytes for app->settings.output_path.
 // Returns false when output_path is unset or the filesystem query fails.
 bool gui_record_get_output_free_space_bytes(const gui_app_t *app, uint64_t *free_bytes_out);
-
-/* Headless check that the two auto-name functions have not drifted. */
-int gui_record_name_test_main(void);
-
-int gui_record_video_settings_test_main(void);
-int gui_record_cc_settings_test_main(void);
-
-int gui_record_auto_record_main(const char *out_dir, int seconds, bool with_video,
-                                bool use_flac, bool with_cc);
-
-/* --capture-meta-selftest [keep_dir] [linked_seconds]: headless. A linked
- * FLAC A+B recording and an unlinked RAW one from the simulated device, then
- * the sidecar, the capture log's metadata block and the RF FLAC tags are
- * checked against what was linked. Uses a scratch settings file (never the
- * live one). Outputs go to TMPDIR/TEMP and are removed, unless keep_dir is
- * given (then they stay in keep_dir/{linked,unlinked}). Exit code 0 = pass. */
-int gui_record_capture_meta_selftest_main(const char *keep_dir, int linked_seconds);
-
-/* --record-gate-selftest: headless, no device and no files. With a finalize
- * marked in flight gui_record_start must refuse ("Finalizing previous
- * recording..."); with none it must get past that gate. Exit code 0 = pass. */
-int gui_record_finalize_gate_selftest_main(void);
-
-/* --record-order-selftest [keep_dir]: headless. The Simulated device emits
- * the record-order counter stream (gui_record_order_check.h), the RF writers
- * are stalled for 3 s so the record rings (1 GB budget) overflow, and a FLAC
- * and a converted RAW A+B recording are read back: every sample must be
- * present once, in capture order, and the capture log must show the
- * overflow. Outputs go to TMPDIR/TEMP and are removed unless keep_dir is
- * given. Exit code 0 = pass, 1 = fail, 2 = could not run. */
-int gui_record_order_selftest_main(const char *keep_dir);
-
-/* Debug: stall the RF writer threads from start_ms after the record start
- * for duration_ms (repeating every period_ms when > 0); start_ms < 0 turns it
- * off. MISRC_GUI_DEBUG_RECORD_WRITER_STALL="start:duration[:period]" sets it
- * at the next record start. */
-void gui_record_debug_set_writer_stall(int start_ms, int duration_ms, int period_ms);
 
 // Live on-disk size of each channel's output file via stat(). For the UI
 // readout so it shows the exact file size (1:1 with `ls`/file-manager), not

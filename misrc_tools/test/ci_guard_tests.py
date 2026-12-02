@@ -94,6 +94,17 @@ def strip_c_comments(source: str) -> str:
     return "".join(out)
 
 
+
+def read_record_c(base: Path) -> str:
+    """upstream's gui_record.c plus the fork part it #includes (gui_record_gdh.c).
+    base is the repo root or the misrc_gui directory."""
+    out = base / "misrc_tools/misrc_gui/output" if (base / "misrc_tools").exists() else base / "output"
+    text = read_text(out / "gui_record.c")
+    gdh = out / "gui_record_gdh.c"
+    if gdh.exists():
+        text += "\n" + read_text(gdh)
+    return text
+
 def read_gui_window_class_name(gui_c_path: Path) -> str:
     """The one source of truth for WM_CLASS. misrc_gui.c creates its window under
     this exact name, so every .desktop we generate must set StartupWMClass to it."""
@@ -1963,40 +1974,48 @@ def check_cc_record_probes_never_assumes(repo_root: Path) -> int:
     if "gui_cc_record_probe()" not in ui:
         return fail("gui_usbref_settings.c never calls gui_cc_record_probe(); "
                     "the toggle cannot grey out")
-    rec = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.c"))
+    rec = strip_c_comments(read_record_c(repo_root))
     if "gui_cc_record_probe()" not in rec:
         return fail("gui_record.c never probes before starting captions")
     return 0
 
 
 def check_cc_preflight_refuses_before_files(repo_root: Path) -> int:
-    """Both optional output streams are preflighted before the session is
-    allocated, so a refusal leaves nothing to unwind -- no file open, no writer
-    thread, no session log, no child. Moving either check after the session
-    exists would mean adding teardown to every failure path below it, and the
-    cost of getting that wrong is a half-started recording."""
-    code = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.c"))
-    start = code.find("gui_record_start_confirmed")
-    if start < 0:
+    """Both optional output streams are preflighted before any output file is
+    opened, so a refusal leaves nothing to unwind -- no file, no writer thread,
+    no session log, no child. Since the v1.2.8 sync the preflight lives in
+    gui_record_gdh.c (gui_record_gdh_preflight) and upstream's
+    gui_record_start_confirmed calls it before `s_recording_app = app`, ahead
+    of every file open."""
+    out = repo_root / "misrc_tools/misrc_gui/output"
+    rec = strip_c_comments(read_text(out / "gui_record.c"))
+    gdh = strip_c_comments(read_text(out / "gui_record_gdh.c"))
+    # The definition, not the forward declaration (the first match).
+    m = re.search(r"static int gui_record_start_confirmed\(gui_app_t \*app,[^;{]*\{", rec)
+    if not m:
         return fail("gui_record_start_confirmed not found")
-    body = code[start:]
-    alloc = body.find("calloc(1, sizeof(*ses))")
-    if alloc < 0:
-        return fail("the session allocation was not found in gui_record_start_confirmed")
+    body = rec[m.start():]
+    pre = body.find("gui_record_gdh_preflight(")
+    if pre < 0:
+        return fail("gui_record_start_confirmed never calls gui_record_gdh_preflight")
+    first_open = min([x for x in (body.find("file_open_utf8("), body.find("s_recording_app = app;"))
+                      if x >= 0] or [len(body)])
+    if pre > first_open:
+        return fail("gui_record_gdh_preflight runs AFTER an output file opens (or after "
+                    "s_recording_app is set), so a refusal would have to unwind a live file")
+    fn = gdh.find("static bool gui_record_gdh_preflight(")
+    if fn < 0:
+        return fail("gui_record_gdh_preflight not found in gui_record_gdh.c")
+    pbody = gdh[fn:gdh.find("\n}\n", fn)]
     for field, what in (
         ("settings.usbref_cc_enabled", "closed captions"),
         ("settings.video_record_enabled", "reference video"),
     ):
-        at = body.find(field)
-        if at < 0:
-            return fail(f"gui_record_start_confirmed never preflights {what}")
-        if at > alloc:
-            return fail(
-                f"the {what} preflight runs AFTER the session is allocated, so a refusal "
-                "would have to unwind an open file and a live writer thread"
-            )
+        if field not in pbody:
+            return fail(f"gui_record_gdh_preflight never preflights {what}")
+    if "return false;" not in pbody:
+        return fail("gui_record_gdh_preflight can no longer refuse a start")
     return 0
-
 
 def check_cc_sidecar_in_overwrite_set(repo_root: Path) -> int:
     """Every output the recorder will write must be in the overwrite prompt's
@@ -2004,7 +2023,7 @@ def check_cc_sidecar_in_overwrite_set(repo_root: Path) -> int:
     silently clobbered -- which happened to the reference video once already,
     and the prompt still said 'the following files will be overwritten' while
     listing only the RF channels."""
-    code = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.c"))
+    code = strip_c_comments(read_record_c(repo_root))
     start = code.find("int gui_record_start(gui_app_t *app)")
     if start < 0:
         return fail("gui_record_start not found")
@@ -2022,21 +2041,36 @@ def check_cc_sidecar_in_overwrite_set(repo_root: Path) -> int:
     end = code.find("\n}", at)
     if at < 0 or end < 0:
         return fail("gui_record_check_output_paths not found in gui_record.c")
-    check = code[at:end]
-    flat = " ".join(check.split())
+    check = " ".join(code[at:end].split())
+    # Since the v1.2.8 sync the fork's two outputs ride in upstream's arrays as
+    # extra slots: gui_record_gdh_extra_outputs fills them and the stat() loop
+    # walks GUI_RECORD_CHECKED_OUTPUT_COUNT, not upstream's RF + audio count.
+    if "gui_record_gdh_extra_outputs(" not in check:
+        return fail("gui_record_check_output_paths no longer adds the fork's Video and Captions "
+                    "outputs (gui_record_gdh_extra_outputs is not called)")
+    if "i < GUI_RECORD_CHECKED_OUTPUT_COUNT" not in check or "all_names[i]" not in check:
+        return fail("gui_record_check_output_paths stat()s only upstream's outputs; its loop must "
+                    "walk GUI_RECORD_CHECKED_OUTPUT_COUNT over all_names/all_enabled")
+    if "GUI_RECORD_CHECKED_OUTPUT_COUNT = GUI_RECORD_OUTPUT_COUNT + GUI_RECORD_GDH_EXTRA_OUTPUTS" not in " ".join(code.split()):
+        return fail("GUI_RECORD_CHECKED_OUTPUT_COUNT no longer counts the fork's extra outputs")
+    gx = code.find("static void gui_record_gdh_extra_outputs(")
+    if gx < 0:
+        return fail("gui_record_gdh_extra_outputs not found in gui_record_gdh.c")
+    extra = " ".join(code[gx:code.find("\n}", gx)].split())
     for name, enable, label, what in (
         ("app->settings.usbref_cc_filename", "app->settings.usbref_cc_enabled", '"Captions"', "caption sidecar"),
         ("app->settings.video_filename", "app->settings.video_record_enabled", '"Video"', "reference video"),
     ):
-        if name not in flat or enable not in flat:
+        if name not in extra or enable not in extra:
             return fail(f"gui_record_check_output_paths does not stat() the {what} (its name or enable is missing)")
-        if label not in flat:
+        if label not in extra:
             return fail(f"the overwrite prompt does not name the {what} it would replace")
-    if "s_finalizing->path_cc" not in body:
-        return fail(
-            "a finalizing session's caption path is not checked, so a new recording "
-            "could reuse a file the previous one is still writing"
-        )
+    # A new recording must not reuse a file the previous one is still writing:
+    # upstream refuses any start while a finalize runs, and the caption child is
+    # finished inside that finalize (gui_record_gdh_finish_children).
+    if "s_finalize_thread_running" not in body[:body.find("gui_record_check_output_paths(app, &existing_count")]:
+        return fail("gui_record_start no longer refuses a start while the previous recording "
+                    "finalizes, so a new recording could reuse its caption file")
     return 0
 
 
@@ -2048,14 +2082,22 @@ def check_record_start_refuses_while_finalizing(repo_root: Path) -> int:
     and took the unfinished capture with it. Every start path ends in
     gui_record_start, so the refusal must sit there, before any output path is
     built, and the button must not read as an action while it holds."""
-    code = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.c"))
+    code = strip_c_comments(read_record_c(repo_root))
     try:
         body = extract_function_body(code, "int gui_record_start(gui_app_t *app)")
     except RuntimeError as exc:
         return fail(f"gui_record.c: {exc}")
+    # The fork's own gate was `if (gui_record_is_finalizing())`; upstream (v1.2.8)
+    # reaps a finished finalize first and then tests the two flags that
+    # gui_record_is_finalizing() itself reads. Either shape is the refusal.
     gate = body.find("if (gui_record_is_finalizing())")
     if gate < 0:
-        return fail("gui_record_start does not refuse while gui_record_is_finalizing()")
+        gate = body.find("if (atomic_load(&s_record_stop_finalizing) || atomic_load(&s_finalize_thread_running))")
+        if gate >= 0 and "return RECORD_ERROR;" not in body[gate:gate + 200]:
+            gate = -1
+    if gate < 0:
+        return fail("gui_record_start does not refuse while gui_record_is_finalizing() "
+                    "(or while s_record_stop_finalizing / s_finalize_thread_running hold)")
     for later in ("gui_record_apply_auto_names(app)", "settings.output_filename_a", "gui_record_start_confirmed(app)"):
         at = body.find(later)
         if 0 <= at < gate:
@@ -2095,7 +2137,7 @@ def check_cc_settings_have_defaults_and_rows(repo_root: Path) -> int:
     # branch drift to another extension unnoticed -- so check EVERY occurrence,
     # and that both branches are present in both files. The muxer writes
     # Scenarist SCC; a name with any other extension is a lie about the content.
-    rec = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.c")
+    rec = read_record_c(repo_root)
     for rel, text, fn in (
         ("gui_settings_table.c", table, "gui_settings_refresh_auto_names"),
         ("gui_record.c", rec, "gui_record_apply_auto_names"),
@@ -2584,16 +2626,12 @@ SETTINGS_KEYS_V1_1_8 = (
 # the reason. A retired key may never come back as a table row (that would
 # re-persist what was retired).
 #
-# The nine ingest_* keys: capture metadata moved out of gui_settings_t into
-# core/gui_capture_meta.h -- per-run, linked from a --session asset or typed
-# for one unlinked run, and never saved. An older build loading a newer file
-# simply sees them absent (empty strings, their default); a newer build
-# loading an older file skips them as unknown keys.
-SETTINGS_KEYS_RETIRED = frozenset((
-    "ingest_project", "ingest_tape_id", "ingest_tape_format", "ingest_tape_size",
-    "ingest_tape_speed", "ingest_tape_condition", "ingest_operator", "ingest_location",
-    "ingest_notes",
-))
+# Empty since the v1.2.8 sync (Reece, 2026-12-01). The nine ingest_* keys were
+# retired here from v1.1.9-era to v1.2.7-gdh, when capture metadata moved out
+# of gui_settings_t into core/gui_capture_meta.h; upstream's Ingest metadata
+# window returned beside the fork's per-run capture metadata, so they are
+# saved again, appended as capture-side GS_S rows.
+SETTINGS_KEYS_RETIRED: frozenset = frozenset()
 
 # Fields that describe the machine running this GUI rather than the capture,
 # so a net client keeps its own and never sends them to a server.
@@ -2604,7 +2642,7 @@ SETTINGS_CLIENT_LOCAL_KEYS = frozenset((
     "demod_mode", "demod_bandwidth_hz", "demod_squelch", "demod_volume", "demod_output_pair",
     "net_mode", "net_server_port", "net_server_port_str", "net_client_host", "net_client_port",
     "net_client_port_str", "playback_file_a", "playback_file_b",
-    "waveform_scale_mode", "net_client_record_local", "ui_zoom_percent",
+    "waveform_scale_mode", "ui_zoom_percent",
     # upstream v1.2.6: this machine's preview CPU budget, CVBS System pick and
     # drag-and-dropped playback monitor file.
     "rf_preview_budget_percent", "video_system", "playback_audio_file",
@@ -2614,7 +2652,14 @@ SETTINGS_CLIENT_LOCAL_KEYS = frozenset((
     # upstream v1.2.7: this machine's Test Gen tape format and M-Client Local
     # Save target (upstream never syncs the Local Save pair to a server).
     "gen_tape_format", "monitor_local_save_path", "monitor_local_save_enabled",
+    # upstream v1.2.8: this machine's title bar, DdD USB transport, Hi-Fi 3/4
+    # decode, pop-out windows, demod region, per-pane view and video decoder.
+    "titlebar_app", "ddd_use_winusb", "ddd_libusb_raw_io", "hifi34_source", "hifi34_format",
+    "hifi34_enabled", "popout_windows", "demod_region", "panel_view_a", "panel_view_b",
+    "video_decoder_a", "video_decoder_b",
 ))
+# net_client_record_local left the set at the v1.2.8 sync: the setting is gone
+# (a legacy net client always records locally, as upstream does).
 
 # Struct fields deliberately not persisted (the duration limits are forced to
 # 0 on every load; the feature left the UI).
@@ -2672,8 +2717,7 @@ def check_settings_table_covers_struct(repo_root: Path) -> int:
     if revived:
         return fail(
             f"retired settings keys are table rows again: {', '.join(revived)}. They were retired on "
-            "purpose (see SETTINGS_KEYS_RETIRED); capture metadata lives in core/gui_capture_meta.h "
-            "and is never saved."
+            "purpose (see SETTINGS_KEYS_RETIRED)."
         )
     written = {k for k, _, rest in rows if "GS_LOAD_ONLY" not in rest}
     dropped = sorted(set(SETTINGS_KEYS_V1_1_8) - SETTINGS_KEYS_RETIRED - written)
@@ -3061,10 +3105,17 @@ def _check_clay_text_in_file(path: Path) -> int:
     code = strip_c_comments(read_text(path))
 
     # Declarations inside a function body, i.e. automatic storage. File-scope
-    # declarations are unindented and live for the life of the process.
+    # declarations are unindented and live for the life of the process. Keyed
+    # by the enclosing function (a new unindented definition line starts the
+    # next one), so a name only matches a buffer declared in the same function.
     stack_arrays: dict = {}
     stack_structs: dict = {}
+    scope_of_line: list = [0]
+    scope = 0
     for lineno, raw in enumerate(code.splitlines(), 1):
+        if raw[:1] and not raw[:1].isspace() and raw[:1] not in "}#" and "(" in raw:
+            scope += 1
+        scope_of_line.append(scope)
         if not raw[:1].isspace():
             continue
         stmt = raw.strip()
@@ -3072,12 +3123,12 @@ def _check_clay_text_in_file(path: Path) -> int:
             continue
         m = re.match(r"(?:const\s+)?char\s+([A-Za-z_]\w*)\s*\[", stmt)
         if m:
-            stack_arrays.setdefault(m.group(1), lineno)
+            stack_arrays.setdefault((scope, m.group(1)), lineno)
             continue
         # A struct copied onto the stack, e.g. `foo_status_t st = foo_get_status();`
         m = re.match(r"([A-Za-z_]\w*_t)\s+([A-Za-z_]\w*)\s*=", stmt)
         if m:
-            stack_structs.setdefault(m.group(2), lineno)
+            stack_structs.setdefault((scope, m.group(2)), lineno)
 
     offenders = []
     for m in re.finditer(r"make_string\(\s*([^();]*?)\s*\)", code):
@@ -3087,10 +3138,11 @@ def _check_clay_text_in_file(path: Path) -> int:
             continue
         name = base.group(1)
         where = code[: m.start()].count("\n") + 1
-        if name in stack_arrays:
-            offenders.append((where, arg, stack_arrays[name], "stack buffer"))
-        elif name in stack_structs and arg != name:
-            offenders.append((where, arg, stack_structs[name], "field of a stack struct"))
+        key = (scope_of_line[where], name)
+        if key in stack_arrays:
+            offenders.append((where, arg, stack_arrays[key], "stack buffer"))
+        elif key in stack_structs and arg != name:
+            offenders.append((where, arg, stack_structs[key], "field of a stack struct"))
 
     if offenders:
         lines = [
@@ -3472,83 +3524,6 @@ def check_net_settings_protocol(repo_root: Path) -> int:
     return 0
 
 
-def check_cxadc_skips_card_b_when_rf_b_off(repo_root: Path) -> int:
-    """RF B off at capture start leaves CXADC card 1 closed: no sysfs tenbit
-    write, no open (which enables the card's IRQs and DMA), no read in the RF
-    thread. card_count still means "cards present" so a two-card Clockgen rig
-    keeps its forced 40/20 rate; only read_b decides whether card 1 is used.
-    The capability flag follows, so extraction, the display thread and net
-    clients all treat B as absent.
-
-    RF B can be toggled while connected: the main thread opens or closes card
-    1 once per frame (window loop and --net-serve) and hands it to the RF
-    thread with a two-flag handshake. The RF thread raises b_active before it
-    reads b_enabled; the main thread drops b_enabled before it reads
-    b_active. Any other order lets a card close under a blocking read().
-    Extraction re-selects its unpack function when B joins or leaves."""
-    base = repo_root / "misrc_tools/misrc_gui"
-    try:
-        cx = strip_c_comments(read_text(base / "input/gui_cxadc.c"))
-        cap = strip_c_comments(read_text(base / "input/gui_capture.c"))
-        disp = strip_c_comments(read_text(base / "processing/gui_display_thread.c"))
-        net = strip_c_comments(read_text(base / "net/gui_net.c"))
-        ext = strip_c_comments(read_text(base / "processing/gui_extract.c"))
-        main_loop = strip_c_comments(read_text(base / "core/misrc_gui.c"))
-    except OSError as exc:
-        return fail(f"card-B skip guard: cannot read a source file: {exc}")
-    try:
-        start = extract_function_body(cx, "int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)")
-        thread = extract_function_body(cx, "static int cxadc_capture_thread(void *ctx_ptr)")
-        sync = extract_function_body(cx, "int gui_cxadc_sync_card_b(gui_app_t *app, bool want)")
-    except RuntimeError as exc:
-        return fail(f"gui_cxadc.c: {exc}")
-    if not re.search(r"read_b\s*=\s*\(card_count\s*>\s*1\)\s*&&\s*app->settings\.capture_b", start):
-        return fail("gui_cxadc.c: gui_cxadc_start() no longer derives read_b from card_count > 1 && settings.capture_b")
-    if "cxadc_apply_tenbit_modes(app, open_count" not in start or "cxadc_open_cards(&s_cxadc, open_count)" not in start:
-        return fail("gui_cxadc.c: gui_cxadc_start() programs or opens cards by card_count instead of open_count; "
-                    "RF B off would open card 1 again")
-    raise_active = thread.find("atomic_store(&ctx->b_active, true)")
-    load_enabled = thread.find("atomic_load(&ctx->b_enabled)")
-    # Card 1 is reached either by name (the fork's two-card body) or through a
-    # per-card loop bounded by read_b (upstream's post-v1.2.7 RF thread reads
-    # card_fds[card] for card < (read_b ? 2 : 1)). Either shape must come after
-    # the handshake and be gated on read_b.
-    card1_loop = r"card\s*<\s*\(?\s*read_b\s*\?\s*2\s*:\s*1"
-    card1_hits = [m.start() for m in (re.search(r"card_fds\[1\]", thread), re.search(card1_loop, thread)) if m]
-    card1_read = min(card1_hits) if card1_hits else -1
-    if raise_active < 0 or load_enabled < 0 or not (raise_active < load_enabled < card1_read):
-        return fail("gui_cxadc.c: cxadc_capture_thread() must raise b_active, then read b_enabled, "
-                    "before it reads card 1 (card_fds[1], or a card < (read_b ? 2 : 1) loop)")
-    read_b_gates = len(re.findall(r"\bif\s*\(\s*read_b\b", thread)) + len(re.findall(card1_loop, thread))
-    if read_b_gates < 2:
-        return fail("gui_cxadc.c: cxadc_capture_thread() must gate the card 1 read and the B decode on read_b "
-                    "(if (read_b ...) or a card < (read_b ? 2 : 1) loop)")
-    drop_enabled = sync.find("atomic_store(&s_cxadc.b_enabled, false)")
-    load_active = sync.find("atomic_load(&s_cxadc.b_active)")
-    if drop_enabled < 0 or load_active < 0 or drop_enabled > load_active:
-        return fail("gui_cxadc.c: gui_cxadc_sync_card_b() must drop b_enabled before it checks b_active")
-    if not re.search(r"!enabled\s*&&\s*!atomic_load\(&s_cxadc\.b_active\)\s*&&\s*cxadc_card_b_is_open", sync):
-        return fail("gui_cxadc.c: gui_cxadc_sync_card_b() may close card 1 only when b_enabled and b_active are both down")
-    for where, text in (("core/misrc_gui.c", main_loop), ("net/gui_net.c", net)):
-        if "gui_capture_service_channel_b(" not in text:
-            return fail(f"{where}: the main loop no longer services RF B (gui_capture_service_channel_b)")
-    if not re.search(r"want_ab\s*!=\s*s_extract_fn_ab", ext):
-        return fail("gui_extract.c: extraction no longer re-selects its unpack function when channel B joins or leaves")
-    if not re.search(r"capture_has_channel_b\s*=\s*\(cxadc_cards\s*>\s*1\)\s*&&\s*app->settings\.capture_b", cap):
-        return fail("gui_capture.c: the CXADC start no longer clears capture_has_channel_b when RF B is off")
-    if "app->capture_has_channel_b" not in disp:
-        return fail("gui_display_thread.c: the display thread no longer skips channel B panels when the capture has no B")
-    if not re.search(r"s_b_present\s*=\s*s_extract_fn_ab\s*&&", ext):
-        return fail("gui_extract.c: s_b_present can turn true while the extract function is A-only "
-                    "(s_buf_b would carry uninitialized data)")
-    ingest = net[net.find("app->capture_backend_upstream = false;"):]
-    if not re.match(r"app->capture_backend_upstream = false;\s*app->capture_has_channel_b = true;", ingest):
-        return fail("gui_net.c: client ingest must start extraction with channel B present (the A+B unpack)")
-    if '\\"has_channel_b\\"' not in net or 'json_bool(stats, "has_channel_b", true)' not in net:
-        return fail("gui_net.c: /stats no longer carries has_channel_b, or the client no longer reads it (default true)")
-    return 0
-
-
 def check_pane_menu_contract(repo_root: Path) -> int:
     """Each of the four channel panes has its own data source and a right-click
     menu (view, source, row layout). The menu floats over waveform panes, whose
@@ -3750,94 +3725,6 @@ def check_about_dialog_never_scrolls_sideways(repo_root: Path) -> int:
     if re.search(r"\.horizontal\s*=\s*true", window_config):
         return fail("gui_ui.c: VersionInfoWindow clips horizontally again; Clay then never wraps its "
                     "hints and the window scrolls sideways over the label column")
-    return 0
-
-
-def check_record_parity(repo_root: Path) -> int:
-    """The Record button, its click and the R/Space keys read the effective
-    recording and capture state (the server's on a net client that records on
-    the server), and nothing outside gui_record.c ever assigns is_recording.
-    A client that records the server's feed on this machine
-    (net_client_record_local) queues the start/stop and runs it after
-    gui_net_client_view_end(), where app->settings is its own: during the UI
-    pass it is the server's copy and would name the files from the server's
-    output folder."""
-    ui = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/ui/gui_ui.c"))
-    render_pos = ui.find('CLAY(CLAY_ID("RecordButton")')
-    if render_pos < 0:
-        return fail("gui_ui.c: the RecordButton render was not found")
-    # 3200: the v1.2.7 sync added the M-Client finalize/pending lines here.
-    render_window = ui[max(0, render_pos - 3200):render_pos]
-    if "gui_app_effective_recording(app)" not in render_window or "gui_app_control_capturing(app)" not in render_window:
-        return fail("gui_ui.c: the RecordButton render does not use gui_app_effective_recording / gui_app_control_capturing")
-    if "app->is_recording" in render_window:
-        return fail("gui_ui.c: the RecordButton render still reads app->is_recording")
-    click_pos = ui.find('Clay_PointerOver(CLAY_ID("RecordButton"))')
-    if click_pos < 0:
-        return fail("gui_ui.c: the RecordButton click was not found")
-    # 2400: upstream v1.2.7's M-Client branch (it forwards through the same
-    # gui_net_client_request_record) runs ahead of the effective-state branch.
-    click_window = ui[click_pos:click_pos + 2400]
-    if "gui_app_effective_recording(app)" not in click_window or "gui_app_control_capturing(app)" not in click_window:
-        return fail("gui_ui.c: the RecordButton click does not branch on the effective state")
-    if "app->is_recording" in click_window:
-        return fail("gui_ui.c: the RecordButton click still reads app->is_recording")
-    # No longer static: the USB Reference Video dialog asks the same question.
-    lock = ui[ui.find("bool gui_ui_settings_locked("):]
-    lock = lock[:lock.find("\n}\n")]
-    if "gui_net_client_peer_recording(app)" not in lock:
-        return fail("gui_ui.c: gui_ui_settings_locked() does not consider the server's recording state")
-
-    main_c = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/core/misrc_gui.c"))
-    key_r = main_c.find("IsKeyPressed(KEY_R)")
-    key_space = main_c.find("IsKeyPressed(KEY_SPACE)")
-    if key_r < 0 or key_space < 0:
-        return fail("misrc_gui.c: the R / Space hotkeys were not found")
-    if "gui_app_effective_recording(&app)" not in main_c[key_r:key_r + 500] or \
-       "gui_app_control_capturing(&app)" not in main_c[key_r - 20:key_r + 500]:
-        return fail("misrc_gui.c: the R hotkey does not use the effective recording and capture state")
-    # 2000, not 300: upstream v1.2.6 put its playback start-cancel and
-    # play/pause branches ahead of the disconnect branch in the same handler
-    # (the call sits ~1190 characters in).
-    if "gui_app_control_capturing(&app)" not in main_c[key_space:key_space + 2000]:
-        return fail("misrc_gui.c: the Space hotkey does not use the effective capture state")
-
-    capture_c = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/input/gui_capture.c"))
-    try:
-        start_body = extract_function_body(capture_c, "int gui_app_start_recording(gui_app_t *app)")
-        stop_body = extract_function_body(capture_c, "void gui_app_stop_recording(gui_app_t *app)")
-        service_body = extract_function_body(capture_c, "void gui_app_service_local_record_request(gui_app_t *app)")
-    except RuntimeError as exc:
-        return fail(f"gui_capture.c: {exc} (a net client's two record targets)")
-    if "gui_net_client_request_record(app, true)" not in start_body or \
-       "gui_net_client_request_record(app, false)" not in stop_body:
-        return fail("gui_capture.c: a client that records on the server must still forward record on/off to it")
-    if "net_local_record_request" not in start_body or "net_local_record_request" not in stop_body:
-        return fail("gui_capture.c: a client that records locally must QUEUE the start/stop "
-                    "(net_local_record_request): during the UI pass app->settings is the server's copy")
-    if "gui_record_start(app)" not in service_body or "gui_record_stop(app)" not in service_body:
-        return fail("gui_capture.c: gui_app_service_local_record_request() must run the queued "
-                    "gui_record_start / gui_record_stop")
-    view_end_pos = main_c.find("gui_net_client_view_end(&app);")
-    service_pos = main_c.find("gui_app_service_local_record_request(&app);")
-    if view_end_pos < 0 or service_pos < view_end_pos:
-        return fail("misrc_gui.c: gui_app_service_local_record_request() must run after "
-                    "gui_net_client_view_end(), where app->settings is the client's own")
-    if main_c.count("gui_app_service_local_record_request(&app);") < 2:
-        return fail("misrc_gui.c: the exit path must service the queued local stop too, "
-                    "or a client's local recording is never finalized")
-    if "app->is_recording ||" not in lock:
-        return fail("gui_ui.c: gui_ui_settings_locked() does not consider a client's local recording")
-
-    gui_root = repo_root / "misrc_tools/misrc_gui"
-    for path in sorted(gui_root.rglob("*.c")):
-        if path.name == "gui_record.c":
-            continue
-        src = strip_c_comments(read_text(path))
-        m = re.search(r"(->|\.)is_recording\s*=[^=]", src)
-        if m:
-            line = src[:m.start()].count("\n") + 1
-            return fail(f"{path.relative_to(repo_root)}:{line} assigns is_recording; only gui_record.c may")
     return 0
 
 
@@ -4978,8 +4865,18 @@ def check_drop_obeys_recording_locks(repo_root: Path) -> int:
     if start < 0 or end < 0:
         return fail("gui_playback.c: gui_playback_handle_dropped_files not found")
     body = pb_c[start:end]
+    # Upstream v1.2.8 loads a drop asynchronously: the handler queues a load
+    # job and gui_playback_apply_drop (run when the load finishes) does the
+    # stop + select. Check whichever function holds them.
+    if "gui_app_stop_capture(app)" not in body:
+        start = pb_c.find("static bool gui_playback_apply_drop(")
+        end = pb_c.find("\n}", start)
+        if start < 0 or end < 0:
+            return fail("gui_playback.c: the drop handler no longer stops the capture, and "
+                        "gui_playback_apply_drop (where v1.2.8 moved it) was not found")
+        body = pb_c[start:end]
     stop = body.find("gui_app_stop_capture(app)")
-    select = body.find("app->selected_device = pb")
+    select = body.find("app->selected_device = ")
     if stop < 0 or select < 0:
         return fail("gui_playback.c: the drop handler no longer stops the capture or selects Playback")
     if select < stop:
@@ -5131,7 +5028,7 @@ def check_secam_mode_contract(repo_root: Path) -> int:
         ("noise_mad", "the concealment noise term"),
         ("one-line hold", "the causal hold"),
         ("\"PAL\", \"NTSC\", \"SECAM\"", "the System selector options"),
-        ("gui_cvbs_set_format(decoder, sys_values[i])", "the System dropdown click wiring"),
+        ("gui_cvbs_set_format(decoder, i)", "the System dropdown click wiring"),
         ("gui_cvbs_get_secam_diag(decoder", "the OSD Stats SECAM diag readout"),
     ]
     for snippet, label in wiring:
@@ -5177,12 +5074,10 @@ def check_raw_direct_passthrough_contract(repo_root: Path) -> int:
     FLAC off, no resampling): tap placement before the A/B pairing
     truncation, shared eligibility predicate, naming by content
     (.u8/.u16 direct, .s8/.s16 converted), single producer per record
-    FIFO, and the start/stop gate handshakes. Ordering itself is the record
-    FIFO's contract (check_record_fifo_contract)."""
-    record_c = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.c")
+    ring, and the start/stop tap handshakes."""
+    record_c = read_record_c(repo_root)
     record_h = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.h")
     direct_c = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record_direct.c")
-    fifo_c = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record_fifo.c")
     cxadc_c = read_text(repo_root / "misrc_tools/misrc_gui/input/gui_cxadc.c")
     cxadc_h = read_text(repo_root / "misrc_tools/misrc_gui/input/gui_cxadc.h")
     extract_c = read_text(repo_root / "misrc_tools/misrc_gui/processing/gui_extract.c")
@@ -5192,11 +5087,9 @@ def check_raw_direct_passthrough_contract(repo_root: Path) -> int:
     harness_c = read_text(repo_root / "misrc_tools/test/gui_record_direct_harness.c")
 
     required_snippets = [
-        (fifo_c, "atomic_fetch_add(&g->inflight, 1);", "gate marks in-flight"),
-        (fifo_c, "atomic_load(&g->enabled)", "gate checks the enabled flag"),
-        (direct_c, "gui_record_gate_enter(ctx->gate)", "producer enters the recording's gate"),
-        (direct_c, "gui_record_fifo_push(ctx->fifo", "producer pushes through the record FIFO"),
-        (direct_c, "gui_record_fifo_next(ctx->fifo", "writer reads the record FIFO (variable lengths)"),
+        (direct_c, "atomic_fetch_add(&ctx->tap_inflight, 1);", "producer marks in-flight"),
+        (direct_c, "atomic_load(&ctx->tap_enabled)", "producer checks the enabled flag"),
+        (direct_c, "bufmgr_fill_level(ctx->bufmgr, (buffer_id_t)ctx->buf_id)", "writer reads variable lengths"),
         (direct_c, "GUI_RECORD_DIRECT_MAX_BLOCK_BYTES", "writer read granularity cap"),
         (cxadc_c, "gui_record_direct_tap_push_latched(0, true, card_buf_a", "card A latched native tap"),
         (cxadc_c, "gui_record_direct_tap_push_latched(1, true, card_buf_b", "card B latched native tap"),
@@ -5209,8 +5102,8 @@ def check_raw_direct_passthrough_contract(repo_root: Path) -> int:
         (direct_c, "gui_record_direct_push_latched(", "latched push in the record-direct module"),
         (cxadc_h, "gui_cxadc_direct_record_available", "CXADC direct availability query"),
         (record_h, "gui_record_direct_tap_push", "tap entry point declaration"),
-        (record_h, "gui_record_producer_enter", "extraction producer gate"),
-        (record_h, "gui_record_push(", "extraction producer push"),
+        (record_h, "gui_record_spill_read_block", "public spill read"),
+        (record_h, "gui_record_spill_backlog_bytes", "public spill backlog query"),
         (record_c, '"Recording (RAW direct)..."', "direct status text"),
         (record_c, "RAW direct native passthrough", "capture_format log line"),
         (record_c, "gui_record_direct_channel_eligible", "shared eligibility predicate"),
@@ -5225,43 +5118,43 @@ def check_raw_direct_passthrough_contract(repo_root: Path) -> int:
         if snippet not in text:
             return fail(f"Direct RAW passthrough contract missing {label}: {snippet}")
 
-    # Tap placement: the lockstep tap gate must sit AFTER the A/B reads and
-    # pairing truncation (the pushed bytes are the exact card reads, never
-    # the paired/truncated samples) and BEFORE the display-ring write, with
-    # the per-iteration ordering: enter both channels' taps, latch the
-    # decision once, push both chunks with the same decision, then leave.
+    # Tap placement: latch once after the reads and push the newly completed
+    # native samples before pairing can hold or consume them. Enter both
+    # channels' taps before either push and leave only after both pushes.
     # A record start/stop handshake landing between the per-channel pushes
     # then cannot split the channels by one chunk.
-    gate_enter_a = cxadc_c.find("gui_record_tap_iteration_enter(0)")
-    gate_latch = cxadc_c.find("bool tap_this_iter = a_on && b_on;")
-    tap_a = cxadc_c.find("gui_record_direct_tap_push_latched(0, true, card_buf_a")
-    tap_b = cxadc_c.find("gui_record_direct_tap_push_latched(1, true, card_buf_b")
-    gate_leave_a = cxadc_c.find("gui_record_tap_iteration_leave(0)")
-    truncation = cxadc_c.find("output_samples_b < output_samples")
-    display_write = cxadc_c.find("bufmgr_write_begin(&app->buffers, BUF_CAPTURE_RF")
-    if min(gate_enter_a, gate_latch, tap_a, tap_b, gate_leave_a, truncation, display_write) < 0:
+    worker = func_body_from(cxadc_c, "static int cxadc_capture_thread(void *ctx_ptr)")
+    ordered = [worker.find(snippet) for snippet in (
+        "direct_bytes[card] = queued[card] - queued[card] % sample_bytes[card]",
+        "gui_record_tap_iteration_enter(0)",
+        "gui_record_tap_iteration_enter(1)",
+        "bool tap_this_iter = a_on && b_on;",
+        "gui_record_direct_tap_push_latched(0, true, card_buf_a",
+        "gui_record_direct_tap_push_latched(1, true, card_buf_b",
+        "gui_record_tap_iteration_leave(0)",
+        "gui_record_tap_iteration_leave(1)",
+        "size_t output_samples = queued[0] / sample_bytes[0]",
+        "bufmgr_write_begin(&app->buffers, BUF_CAPTURE_RF",
+    )]
+    if min(ordered) < 0:
         return fail("Direct RAW tap gate placement anchors not found in gui_cxadc.c")
-    if not (truncation < gate_enter_a < gate_latch < tap_a < tap_b < gate_leave_a):
-        return fail("Direct RAW tap gate must sit after the A/B pairing, latching the decision once before both latched pushes")
-    if not (gate_leave_a < display_write):
-        return fail("Direct RAW tap gate must complete before the display-ring write")
+    if ordered != sorted(ordered):
+        return fail("Direct RAW tap must latch once after the reads and publish both native chunks before RF pairing")
 
-    # Gate handshake: mark in-flight, THEN read enabled (the stopper clears
-    # enabled, then waits for in-flight 0, so no push can slip past a stop).
-    enter_body = func_body_from(fifo_c, "bool gui_record_gate_enter(gui_record_gate_t *g)")
-    if not (0 <= enter_body.find("atomic_fetch_add(&g->inflight, 1);") < enter_body.find("atomic_load(&g->enabled)")):
-        return fail("gui_record_gate_enter must mark in-flight before reading enabled")
+    # Producer handshake: mark in-flight, THEN read enabled.
+    push_body = func_body_from(direct_c, "gui_record_direct_push_result_t gui_record_direct_push")
+    if push_body.find("atomic_fetch_add(&ctx->tap_inflight, 1);") > push_body.find("atomic_load(&ctx->tap_enabled)"):
+        return fail("Direct RAW push must mark in-flight before reading tap_enabled")
 
-    # The direct push goes through the gate and the FIFO, and the writer
-    # reads only the FIFO (no private ring/spill reads that could reorder).
-    push_body = func_body_from(direct_c, "gui_record_direct_push_result_t gui_record_direct_push(gui_record_direct_ctx_t *ctx,")
-    if push_body.find("gui_record_gate_enter(ctx->gate)") < 0 or push_body.find("gui_record_gate_leave(ctx->gate)") < 0:
-        return fail("Direct RAW push must enter and leave the recording's gate")
+    # Producer ordering rule: while the spill backlog is non-zero, pushes go
+    # to the spill (never into the ring ahead of older spill data).
+    if "backlog > 0" not in push_body:
+        return fail("Direct RAW push must key its spill-vs-ring decision on the spill backlog")
+
+    # Writer drain order: ringbuffer before spill (oldest data first).
     writer_body = func_body_from(direct_c, "int gui_record_direct_writer_thread(void *ctx_ptr)")
-    if "gui_record_fifo_next(" not in writer_body or "gui_record_fifo_consume(" not in writer_body:
-        return fail("Direct RAW writer must read the record FIFO")
-    if "bufmgr_read_begin" in writer_body:
-        return fail("Direct RAW writer must not read the record ring around the FIFO")
+    if writer_body.find("bufmgr_read_begin") > writer_body.find("ctx->cb.spill_read"):
+        return fail("Direct RAW writer must drain the ringbuffer before the spill backlog")
 
     # Naming by content: direct -> .u8/.u16, converted -> .s8/.s16.
     ext_body = func_body_from(record_c, "static const char *raw_ext_for_bits")
@@ -5275,6 +5168,7 @@ def check_raw_direct_passthrough_contract(repo_root: Path) -> int:
     for snippet in ['"u8"', '"u16"']:
         if snippet in settings_ext_body:
             return fail(f"gui_settings_table.c load-time preview must not claim native naming: {snippet}")
+
 
     # Predicate gates on: CXADC device, FLAC off, per-channel resample off,
     # running capture, live card sample-width match.
@@ -5294,27 +5188,31 @@ def check_raw_direct_passthrough_contract(repo_root: Path) -> int:
         if snippet not in set_rec_body:
             return fail(f"gui_extract_set_recording must carry the direct mask: {snippet}")
 
-    # Stop handshake: every producer off and idle, then the FIFOs closed,
-    # BEFORE is_recording clears (the writers then drain to the end).
+    # UI closes producer admission without joining. The finalizer waits for
+    # accepted pushes and the RF tail before publishing writer drain.
     stop_body = func_body_from(record_c, "void gui_record_stop(gui_app_t *app)")
-    gate_disable_pos = stop_body.find("gui_record_gate_disable(&s_gate)")
-    gate_idle_pos = stop_body.find("gui_record_gate_wait_idle(&s_gate)")
-    close_pos = stop_body.find("gui_record_fifo_close(")
-    is_recording_pos = stop_body.find("app->is_recording = false;", max(close_pos, 0))
-    if min(gate_disable_pos, gate_idle_pos, close_pos, is_recording_pos) < 0:
-        return fail("Record stop handshake anchors not found in gui_record_stop")
-    if not (gate_disable_pos < gate_idle_pos < close_pos < is_recording_pos):
-        return fail("gui_record_stop must disable+idle the producer gate, then close the FIFOs, before clearing is_recording")
+    finalizer = func_body_from(record_c, "static void gui_record_finalize_stop_sync")
+    tap_disable_pos = stop_body.find("gui_record_direct_tap_disable")
+    extract_stop_pos = stop_body.find("gui_extract_request_record_stop")
+    is_recording_pos = stop_body.find("app->is_recording = false;")
+    tap_idle_pos = finalizer.find("gui_record_direct_tap_wait_idle")
+    extract_idle_pos = finalizer.find("gui_extract_wait_recording_idle")
+    drain_pos = finalizer.find("atomic_store(&s_record_writer_draining, true)")
+    if min(tap_disable_pos, extract_stop_pos, is_recording_pos,
+           tap_idle_pos, extract_idle_pos, drain_pos) < 0:
+        return fail("Direct RAW stop handshake anchors not found")
+    if not (tap_disable_pos < is_recording_pos and extract_stop_pos < is_recording_pos and
+            tap_idle_pos < drain_pos and extract_idle_pos < drain_pos):
+        return fail("Record stop must disarm producers and wait in the finalizer before writer drain")
 
-    # Start order (RAW branch): writers, then extraction recording (skip
-    # mask), then the producer gate last.
+    # Start order: writers, then taps, then extraction recording (skip mask).
     start_writer = record_c.find("gui_record_direct_writer_thread")
+    start_tap = record_c.find("gui_record_direct_tap_enable(&s_direct_ctx_a)")
     start_extract = record_c.find("gui_extract_set_recording(true, false, bits_a, bits_b, direct_a, direct_b)")
-    start_gate = record_c.find("gui_record_gate_enable(&s_gate)", max(start_extract, 0))
-    if min(start_writer, start_extract, start_gate) < 0:
-        return fail("Record start-order anchors not found in gui_record.c")
-    if not (start_writer < start_extract < start_gate):
-        return fail("Record start must start writers, then extraction recording, then open the producer gate")
+    if min(start_writer, start_tap, start_extract) < 0:
+        return fail("Direct RAW start-order anchors not found in gui_record.c")
+    if not (start_writer < start_tap < start_extract):
+        return fail("Record start must start writers, then enable taps, then extraction recording")
     return 0
 
 
@@ -5323,7 +5221,7 @@ def check_gui_auto_test_flags(repo_root: Path) -> int:
     (--select-device / --auto-capture / --auto-record) and the
     overwrite_files popup bypass that unattended runs depend on."""
     gui_c = read_text(repo_root / "misrc_tools/misrc_gui/core/misrc_gui.c")
-    record_c = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.c")
+    record_c = read_record_c(repo_root)
 
     required_snippets = [
         (gui_c, 'strcmp(a, "--select-device")', "--select-device parsed as a GUI flag"),
@@ -5428,12 +5326,9 @@ def check_raw_direct_writer_runtime(repo_root: Path) -> int:
     sources = [
         repo_root / "misrc_tools/test/gui_record_direct_harness.c",
         repo_root / "misrc_tools/misrc_gui/output/gui_record_direct.c",
-        repo_root / "misrc_tools/misrc_gui/output/gui_record_fifo.c",
-        repo_root / "misrc_tools/misrc_gui/output/gui_record_sink.c",
         repo_root / "misrc_tools/common/buffer_manager.c",
         repo_root / "misrc_tools/common/ringbuffer.c",
         repo_root / "misrc_tools/common/rb_event.c",
-        repo_root / "misrc_tools/common/file_utils.c",
     ]
     for path in sources:
         if not path.exists():
@@ -5472,85 +5367,6 @@ def check_raw_direct_writer_runtime(repo_root: Path) -> int:
                 f"stdout:\n{exc.stdout}\n"
                 f"stderr:\n{exc.stderr}"
             )
-    return 0
-
-
-def check_record_fifo_runtime(repo_root: Path) -> int:
-    """GDH fork: the ordered record FIFO (record ring first, local spill for
-    overflow, segment log) delivers every accepted byte once, in order --
-    under random pressure, across 200 random-moment stops, with failing spill
-    writes and a 4-slot segment log -- and its harness proves it can see the
-    old per-block spill's reordering. Built a second time with
-    -fsanitize=thread where the compiler supports it, since x86's strong
-    ordering cannot expose a missing acquire/release."""
-    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
-        print("SKIP: record FIFO runtime guard (Linux/macOS only)")
-        return 0
-    cc = shutil.which("cc")
-    if cc is None:
-        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
-            return fail("C compiler 'cc' is required for the record FIFO runtime guard")
-        print("SKIP: record FIFO runtime guard (cc not available)")
-        return 0
-
-    sources = [
-        repo_root / "misrc_tools/test/gui_record_fifo_harness.c",
-        repo_root / "misrc_tools/misrc_gui/output/gui_record_fifo.c",
-        repo_root / "misrc_tools/misrc_gui/output/gui_record_sink.c",
-        repo_root / "misrc_tools/common/buffer_manager.c",
-        repo_root / "misrc_tools/common/ringbuffer.c",
-        repo_root / "misrc_tools/common/rb_event.c",
-        repo_root / "misrc_tools/common/file_utils.c",
-    ]
-    for path in sources:
-        if not path.exists():
-            return fail(f"Record FIFO runtime source is missing: {path}")
-
-    def build(compiler: str, extra: list, exe: Path) -> subprocess.CompletedProcess:
-        cmd = [compiler, "-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE"]
-        if sys.platform == "darwin":
-            cmd.append("-D_DARWIN_C_SOURCE")
-        cmd += extra + [str(p) for p in sources]
-        if sys.platform.startswith("linux"):
-            cmd += ["-lpthread"]
-        cmd += ["-o", str(exe)]
-        return subprocess.run(cmd, capture_output=True, text=True)
-
-    with tempfile.TemporaryDirectory(prefix="misrc_record_fifo_guard_") as temp_root:
-        exe = Path(temp_root) / "gui_record_fifo_guard"
-        res = build(cc, ["-O2"], exe)
-        if res.returncode != 0:
-            return fail("Failed to compile the record FIFO harness\n"
-                        f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
-        try:
-            run_checked([str(exe)])
-        except subprocess.CalledProcessError as exc:
-            return fail("Record FIFO harness failed\n"
-                        f"stdout:\n{exc.stdout}\nstderr:\n{exc.stderr}")
-
-        # ThreadSanitizer pass: skipped (not failed) when the toolchain has no
-        # TSan runtime -- gcc without libtsan is common; clang usually has it.
-        tsan_exe = Path(temp_root) / "gui_record_fifo_guard_tsan"
-        for compiler in [c for c in (shutil.which("clang"), cc) if c]:
-            res = build(compiler, ["-O1", "-g", "-fsanitize=thread"], tsan_exe)
-            if res.returncode == 0:
-                break
-        else:
-            print("SKIP: record FIFO ThreadSanitizer pass (no TSan runtime)")
-            return 0
-        env = dict(os.environ)
-        env["TSAN_OPTIONS"] = "halt_on_error=1 exitcode=66"
-        res = subprocess.run([str(tsan_exe)], capture_output=True, text=True, env=env)
-        if res.returncode == 66 or "WARNING: ThreadSanitizer" in res.stderr:
-            return fail("Record FIFO harness: ThreadSanitizer reported a data race\n"
-                        f"stderr:\n{res.stderr[-4000:]}")
-        if res.returncode != 0:
-            if "ThreadSanitizer" in res.stderr and ("unexpected memory mapping" in res.stderr
-                                                    or "FATAL" in res.stderr):
-                print("SKIP: record FIFO ThreadSanitizer pass (TSan cannot run on this kernel)")
-                return 0
-            return fail("Record FIFO harness failed under ThreadSanitizer\n"
-                        f"stdout:\n{res.stdout}\nstderr:\n{res.stderr[-4000:]}")
     return 0
 
 
@@ -5727,163 +5543,6 @@ def check_bufmgr_write_tap_runtime(repo_root: Path) -> int:
         if ran.returncode != 0:
             return fail(
                 "Buffer manager write tap harness failed:\n"
-                f"{ran.stdout.strip()}\n{ran.stderr.strip()}"
-            )
-    return 0
-
-
-def check_ring_fill_level_contract(repo_root: Path) -> int:
-    """How full a ring is goes through rb_fill_level() (upstream's API since
-    c1dae40, on the fork's grow-only counters: head loaded before tail, clamped
-    to the capacity). The status-bar and net-ingest readouts used to load head
-    and tail themselves, in whichever order, and could print over 100%."""
-    common = repo_root / "misrc_tools/common"
-    try:
-        hdr = read_text(common / "ringbuffer.h")
-        ring = strip_c_comments(read_text(common / "ringbuffer.c"))
-        mgr = strip_c_comments(read_text(common / "buffer_manager.c"))
-        ui = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/ui/gui_ui.c"))
-    except OSError as exc:
-        return fail(f"ring fill guard: cannot read a source file: {exc}")
-    if "size_t rb_fill_level(const ringbuffer_t *rb);" not in hdr:
-        return fail("ringbuffer.h: rb_fill_level(const ringbuffer_t *rb) is missing (upstream's declaration)")
-    try:
-        body = extract_function_body(ring, "size_t rb_fill_level(const ringbuffer_t *rb)")
-        fill = extract_function_body(mgr, "size_t bufmgr_fill_level(buffer_manager_t *mgr, buffer_id_t id)")
-    except RuntimeError as exc:
-        return fail(f"ring fill guard: {exc}")
-    h, t = body.find("&rb->head"), body.find("&rb->tail")
-    if h < 0 or t < 0 or h > t:
-        return fail("ringbuffer.c: rb_fill_level must load head before tail (tail never trails head)")
-    if "buffer_size" not in body:
-        return fail("ringbuffer.c: rb_fill_level must clamp to the capacity")
-    if "rb_fill_level(" not in fill:
-        return fail("buffer_manager.c: bufmgr_fill_level must return rb_fill_level()")
-    if re.search(r"atomic_load\(&app->buffers\.buffers\[[A-Z_]+\]\.(head|tail)\)", ui):
-        return fail("gui_ui.c: a readout loads a ring's head/tail itself; use bufmgr_fill_percent/bufmgr_fill_level")
-    return 0
-
-
-def check_upstream_record_api_preadopted(repo_root: Path) -> int:
-    """Upstream's c1dae40 (post-v1.2.7) record API, pre-adopted on the fork's
-    FIFO path on 2026-11-17 so the next sync keeps our side and links. The
-    declarations are upstream's verbatim; the trap this guards is the WAV one:
-    upstream's gui_audio.c opens WAV files ONLY through
-    gui_audio_begin_recording, so a record path that stops calling it records
-    no WAV, silently. Also pins the close checks (a failed flac_writer_finish
-    or fclose is a failed output whose metadata is not rewritten), exclusive
-    create of unconfirmed outputs, and the verdict reaching the status."""
-    out = repo_root / "misrc_tools/misrc_gui/output"
-    try:
-        rec_h = read_text(out / "gui_record.h")
-        aud_h = read_text(out / "gui_audio.h")
-        rec = strip_c_comments(read_text(out / "gui_record.c"))
-        aud = strip_c_comments(read_text(out / "gui_audio.c"))
-    except OSError as exc:
-        return fail(f"record API guard: cannot read a source file: {exc}")
-    for header, name, decl in (
-        (rec_h, "gui_record.h", "void gui_record_wait_for_finalize(void);"),
-        (rec_h, "gui_record.h", "void gui_record_cancel_capture_confirmation(gui_app_t *app);"),
-        (rec_h, "gui_record.h", "bool gui_record_last_stop_failed(void);"),
-        (rec_h, "gui_record.h", "void gui_record_mark_source_loss(void);"),
-        (rec_h, "gui_record.h", "void gui_record_mark_audio_source_loss(void);"),
-        (rec_h, "gui_record.h", "void gui_record_reset_stats(gui_app_t *app);"),
-        (aud_h, "gui_audio.h", "#define GUI_AUDIO_RECORD_OUTPUT_COUNT 7"),
-        (aud_h, "gui_audio.h", "void gui_audio_request_record_stop(const gui_app_t *app);"),
-        (aud_h, "gui_audio.h", "bool gui_audio_wait_recording_idle(void);"),
-    ):
-        if decl not in header:
-            return fail(f"{name}: upstream's declaration is missing or changed: {decl}")
-    if not re.search(r"void gui_audio_begin_recording\(const gui_app_t \*app,\s*"
-                     r"const char paths\[GUI_AUDIO_RECORD_OUTPUT_COUNT\]\[GUI_AUDIO_RECORD_PATH_MAX\],\s*"
-                     r"unsigned overwrite_mask\);", aud_h):
-        return fail("gui_audio.h: upstream's gui_audio_begin_recording(app, paths, overwrite_mask) is missing or changed")
-    try:
-        stop = extract_function_body(rec, "void gui_record_stop(gui_app_t *app)")
-        fin = extract_function_body(rec, "static void gui_record_finalize_stop_sync(gui_record_session_t *ses)")
-        start = extract_function_body(rec, "static int gui_record_start_confirmed(gui_app_t *app, unsigned overwrite_mask)")
-    except RuntimeError as exc:
-        return fail(f"gui_record.c: {exc}")
-    if "gui_audio_request_record_stop(app)" not in stop or "gui_audio_stop(" in stop:
-        return fail("gui_record_stop must end the WAVs with gui_audio_request_record_stop (and not stop/restart the audio thread)")
-    if "gui_audio_wait_recording_idle()" not in fin:
-        return fail("the finalizer must wait for the WAV closes: gui_audio_wait_recording_idle()")
-    if start.count("gui_record_begin_audio(app, overwrite_mask)") < 2 or \
-            "gui_audio_begin_recording(app, paths, overwrite_mask >> GUI_RECORD_OVERWRITE_WAV_SHIFT)" not in rec:
-        return fail("record start (FLAC and RAW) must publish the WAV outputs through gui_audio_begin_recording "
-                    "with the overwrite mask -- without it upstream's audio thread records no WAV")
-    if start.count('overwrite_mask & 1u ? "wb" : "wbx"') < 2 or start.count('overwrite_mask & 2u ? "wb" : "wbx"') < 2:
-        return fail("RF outputs not covered by the overwrite confirmation must be created exclusively (\"wbx\")")
-    if "existing_now & ~overwrite_mask" not in start:
-        return fail("gui_record_start_confirmed must refuse an output that appeared after the overwrite check")
-    for needle, why in (
-        ("flac_writer_finish(ses->flac_a) != FLAC_WRITER_OK", "a failed FLAC finish is a failed output"),
-        ("fclose(ses->file_a) != 0", "a failed close is a failed output"),
-        ("!ses->close_failed[0]", "no metadata rewrite into a file whose close failed"),
-        ("atomic_store(&s_record_stop_failed, incomplete)", "the verdict feeds gui_record_last_stop_failed"),
-        ('"Recording verdict: incomplete (%s)"', "the verdict reaches the capture log"),
-        ("end.complete = !incomplete", "the verdict reaches the sidecar"),
-    ):
-        if needle not in fin:
-            return fail(f"gui_record_finalize_stop_sync lost `{needle}`: {why}")
-    if '"Recording incomplete"' not in rec:
-        return fail('gui_record.c: the stop status lost upstream\'s "Recording incomplete"')
-    if "static atomic_int s_audio_record_state" not in aud or "\"wbx\"" not in aud:
-        return fail("gui_audio.c: the WAV record state, or exclusive create of unconfirmed WAVs, is gone")
-    return 0
-
-
-def check_ringbuffer_mirror_runtime(repo_root: Path) -> int:
-    """Every capture, record and net-ingest path sits on common/ringbuffer.c's
-    mirrored mapping, and --smoke-test returns before it is ever created, so a
-    host where rb_init() fails looks healthy in CI and captures nothing in use.
-    macOS 26 rejects O_NOFOLLOW on shm_open() with EINVAL, which shm_anon.h's
-    POSIX path passed unconditionally: every ring failed there with rc 2.
-    Compiles the real ringbuffer.c against a harness that creates rings and
-    proves the two halves alias."""
-    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
-        print("SKIP: ringbuffer mirror runtime guard (Linux/macOS only)")
-        return 0
-    cc = shutil.which("cc")
-    if cc is None:
-        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
-            return fail("C compiler 'cc' is required for the ringbuffer mirror runtime guard")
-        print("SKIP: ringbuffer mirror runtime guard (cc not available)")
-        return 0
-
-    harness_path = repo_root / "misrc_tools/test/ringbuffer_mirror_harness.c"
-    ringbuffer_path = repo_root / "misrc_tools/common/ringbuffer.c"
-    include_dir = repo_root / "misrc_tools/common"
-
-    for required in (harness_path, ringbuffer_path):
-        if not required.exists():
-            return fail(f"Ringbuffer mirror guard source is missing: {required}")
-
-    with tempfile.TemporaryDirectory(prefix="misrc_rb_mirror_guard_") as temp_root:
-        exe_path = Path(temp_root) / "ringbuffer_mirror_guard"
-        compile_cmd = [
-            cc,
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-D_POSIX_C_SOURCE=200809L",
-            "-D_DEFAULT_SOURCE",
-            "-D_GNU_SOURCE",
-            f"-I{include_dir}",
-            str(harness_path),
-            str(ringbuffer_path),
-            "-o",
-            str(exe_path),
-        ]
-        if sys.platform == "darwin":
-            compile_cmd.insert(3, "-D_DARWIN_C_SOURCE")
-        built = subprocess.run(compile_cmd, capture_output=True, text=True)
-        if built.returncode != 0:
-            return fail(f"Ringbuffer mirror harness failed to compile:\n{built.stderr.strip()}")
-        ran = subprocess.run([str(exe_path)], capture_output=True, text=True)
-        if ran.returncode != 0:
-            return fail(
-                "Ringbuffer mirror harness failed:\n"
                 f"{ran.stdout.strip()}\n{ran.stderr.strip()}"
             )
     return 0
@@ -6415,12 +6074,14 @@ def check_session_launch_file_contract(repo_root: Path) -> int:
     headless CLI capture), its overlay must never reach the settings file
     (gui_settings_save runs the persist filter on a copy), and its "asset"
     links the capture through the capture-metadata store, which lives
-    outside gui_settings_t (no ingest_* field may come back)."""
+    outside gui_settings_t. (Upstream's ingest_* settings returned at the
+    v1.2.8 sync as a separate, saved feature; the session asset never writes
+    them.)"""
     base = repo_root / "misrc_tools/misrc_gui"
     try:
         gui_c = strip_c_comments(read_text(base / "core/misrc_gui.c"))
         settings_c = strip_c_comments(read_text(base / "core/gui_settings.c"))
-        record_c = strip_c_comments(read_text(base / "output/gui_record.c"))
+        record_c = strip_c_comments(read_record_c(base))
         meson = read_text(repo_root / "misrc_tools/meson.build")
     except OSError as exc:
         return fail(f"session launch file guard: cannot read a source file: {exc}")
@@ -6466,9 +6127,12 @@ def check_session_launch_file_contract(repo_root: Path) -> int:
             "gui_session_apply_file(session_path, &app.settings"):
         return fail("misrc_gui.c: gui_capture_meta_init() must run before the --session file is applied")
     settings_h = strip_c_comments(read_text(base / "core/gui_settings.h"))
-    if "ingest_" in settings_h:
-        return fail("gui_settings.h: an ingest_* field is back in gui_settings_t. Capture metadata lives "
-                    "in core/gui_capture_meta.h and is never saved (SETTINGS_KEYS_RETIRED)")
+    if re.search(r"\bcapture_meta|\bmeta_(asset|client|title|label)", settings_h):
+        return fail("gui_settings.h: a capture-metadata field is in gui_settings_t. Capture metadata "
+                    "lives in core/gui_capture_meta.h and is never saved")
+    if "ingest_" in apply_body:
+        return fail("gui_session.c: gui_session_apply() writes upstream's ingest_* settings; a "
+                    "--session asset links through gui_capture_meta only and is never saved")
     return 0
 
 
@@ -6610,12 +6274,17 @@ def check_capture_metadata_contract(repo_root: Path) -> int:
     {base}_{dateTag}_capture_meta.json sidecar next to it, and the RF FLAC
     tags written at encoder init. This pins the parts a reader depends on --
     the descriptor order, the literals, the tag names, the shared stem -- and
-    the two refusals that keep a linked capture honest: a net client that
-    records on the server will not start, and the panel locks while recording."""
+    the panel lock that keeps a linked capture honest: no edit while linked,
+    while recording, or on a seat whose files are written elsewhere (an
+    M-Client records on the server). Since the v1.2.8 sync upstream's saved
+    Ingest metadata (its window and its "Ingest metadata ..." log block) sits
+    beside this per-run block; both must be present, neither replaces the
+    other. The legacy net client records locally since that sync, so its old
+    "refuse to forward a linked Record to the server" check is retired."""
     base = repo_root / "misrc_tools/misrc_gui"
     try:
         meta_c = strip_c_comments(read_text(base / "core/gui_capture_meta.c"))
-        record_c = strip_c_comments(read_text(base / "output/gui_record.c"))
+        record_c = strip_c_comments(read_record_c(base))
         sidecar_h = read_text(base / "output/gui_capture_sidecar.h")
         sidecar_c = strip_c_comments(read_text(base / "output/gui_capture_sidecar.c"))
         capture_c =strip_c_comments(read_text(base / "input/gui_capture.c"))
@@ -6641,16 +6310,30 @@ def check_capture_metadata_contract(repo_root: Path) -> int:
         ('"MISRC_ASSET_ID"', "the RF FLAC asset tag"),
         ('"MISRC_RF_CHANNEL"', "the RF FLAC channel tag"),
         ('"MISRC_CAPTURE_META"', "the RF FLAC tag naming the sidecar"),
-        ("gui_record_build_capture_stem(", "the one stem the log and the sidecar share"),
+        ("gui_record_gdh_build_stem(", "the sidecar's stem, derived like the log's"),
         ("initial_tags", "FLAC tags written at encoder init"),
     ):
         if needle not in record_c:
             return fail(f"gui_record.c: {needle} is gone ({why})")
-    # (The selftest names "Ingest metadata" to assert its absence; a format
-    # string that writes the line is what must not come back.)
-    if re.search(r'"Ingest metadata [^"]*%s', record_c):
-        return fail("gui_record.c: the retired \"Ingest metadata\" lines are back; the block is "
-                    "\"Capture metadata <key>: <value>\" from the descriptor table")
+    # The sidecar's stem must be the capture log's: upstream names the log
+    # {base}_{dateTag}_misrc_capture.log in gui_record_open_session_log, so the
+    # fork's stem builder derives base and dateTag from the same sources in the
+    # same order (--capture-meta-selftest proves the shared stem at runtime).
+    stem_at = record_c.find("static void gui_record_gdh_build_stem(")
+    stem_body = record_c[stem_at:record_c.find("\n}", stem_at)] if stem_at >= 0 else ""
+    order = [stem_body.find(n) for n in (
+        "sanitize_tag(", "gui_record_extract_timestamp_token(", "app->capture_timestamp",
+        "gui_record_build_system_timestamp(", '"session"')]
+    if min(order) < 0 or order != sorted(order):
+        return fail("gui_record_gdh.c: gui_record_gdh_build_stem no longer derives base and dateTag "
+                    "the way gui_record_open_session_log names the capture log (sanitize_tag, "
+                    "path timestamp token, capture_timestamp, system timestamp, \"session\"); the "
+                    "sidecar would stop sharing the log's stem")
+    # Both metadata blocks: upstream's saved Ingest metadata and the fork's
+    # per-run Capture metadata.
+    if not re.search(r'"Ingest metadata [a-z_]+: %s"', record_c):
+        return fail("gui_record.c: upstream's \"Ingest metadata <key>: <value>\" log block is gone; "
+                    "since the v1.2.8 sync it stays beside the fork's Capture metadata block")
     for needle in ('"_capture_meta.json"', '"misrc-gui.capture-meta/1"'):
         if needle not in sidecar_h:
             return fail(f"gui_capture_sidecar.h: {needle} is gone (the sidecar's name/schema)")
@@ -6668,20 +6351,17 @@ def check_capture_metadata_contract(repo_root: Path) -> int:
                     "tags would only be written at finalize, and a crash would lose the link. Keep "
                     "the fork's hunk on upstream syncs.")
 
-    start = capture_c.find("int gui_app_start_recording(gui_app_t *app)")
-    body = capture_c[start:capture_c.find("\n}", start)] if start >= 0 else ""
-    fwd = body.find("gui_net_client_request_record(app, true)")
-    linked = body.find("linked")
-    if fwd < 0 or linked < 0 or linked > fwd or "gui_popup_info(" not in body:
-        return fail("gui_capture.c: gui_app_start_recording() must refuse (with a popup) to forward "
-                    "Record to the server while the seat is linked -- the server's files would not "
-                    "carry the link")
-
     start = panel_c.find("bool gui_capture_meta_panel_can_edit(")
     can_edit = panel_c[start:panel_c.find("\n}", start)] if start >= 0 else ""
     if "gui_app_effective_recording(" not in can_edit or "linked" not in can_edit:
         return fail("gui_capture_meta_panel.c: can_edit must lock while linked and while "
                     "gui_app_effective_recording() (the snapshot taken at start is what the files carry)")
+    start = panel_c.find("static bool meta_seat_records_elsewhere(")
+    elsewhere = panel_c[start:panel_c.find("\n}", start)] if start >= 0 else ""
+    if ("meta_seat_records_elsewhere(" not in can_edit
+            or "GUI_NET_MODE_MONITOR_CLIENT" not in elsewhere):
+        return fail("gui_capture_meta_panel.c: can_edit must lock on a seat that records elsewhere "
+                    "(meta_seat_records_elsewhere: an M-Client, whose files the server writes)")
 
     start = ui_c.find("static void gui_ui_commit_text_edit(")
     commit = ui_c[start:ui_c.find("\n}", start)] if start >= 0 else ""
@@ -6691,9 +6371,12 @@ def check_capture_metadata_contract(repo_root: Path) -> int:
     if meta_at < 0 or ret_at < 0 or save_at < 0 or not (meta_at < ret_at < save_at):
         return fail("gui_ui.c: a capture-metadata edit must return before gui_settings_save() in "
                     "gui_ui_commit_text_edit -- the values are per-run and never saved")
-    if "settings.ingest_" in ui_c or "UI_TEXT_FIELD_INGEST" in ui_c or "render_metadata_window" in ui_c:
-        return fail("gui_ui.c: the retired ingest metadata window is back; the panel lives in "
-                    "ui/gui_capture_meta_panel.c")
+    for needle, what in (('CLAY_ID("IngestButton")', "upstream's Ingest metadata toolbar button"),
+                         ('CLAY_ID("MetadataIconButton")', "the fork's capture-metadata panel button"),
+                         ("render_metadata_window(app)", "upstream's Ingest metadata window")):
+        if needle not in ui_c:
+            return fail(f"gui_ui.c: {what} is gone ({needle}); since the v1.2.8 sync both metadata "
+                        "surfaces exist side by side")
 
     for src in ("'misrc_gui/core/gui_capture_meta.c'", "'misrc_gui/output/gui_capture_sidecar.c'",
                 "'misrc_gui/ui/gui_capture_meta_panel.c'"):
@@ -6864,122 +6547,6 @@ def check_no_self_install(repo_root: Path) -> int:
     return 0
 
 
-def check_monitor_local_save_refused(repo_root: Path) -> int:
-    """GDH fork: the unified server refuses an M-Client Local Save record.
-
-    Upstream v1.2.7's Local Save redirects the record writers' stdio over a
-    socket by redefining fwrite/fclose inside gui_record.c. The fork's writers
-    live in the ordered record FIFO (gui_record_fifo.c, gui_record_sink.c),
-    which that redirect never reaches, so a Local Save would write the files
-    to the server's own disk while the client waited for them. Until the
-    proxy is ported into the sink, /monitor/record?local=1 (command 2) must
-    be answered with a refusal, and gui_monitor_local_save_begin() must not
-    run for it."""
-    net = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/net/gui_net.c"))
-    take = net.find("gui_monitor_server_take_record(app,")
-    if take < 0:
-        return fail("gui_net.c: gui_monitor_server_take_record() call not found; the Local Save guard needs updating")
-    block = net[take:take + 6000]
-    refuse = re.search(r"else\s+if\s*\(\s*monitor_record\s*==\s*2\s*\)\s*\{(.*?)\}", block, re.S)
-    if not refuse:
-        return fail("gui_net.c: the server no longer refuses an M-Client Local Save record "
-                    "(monitor_record == 2); the fork's record FIFO cannot honour it")
-    if not re.search(r"result\s*=\s*1\s*;", refuse.group(1)):
-        return fail("gui_net.c: the Local Save branch does not answer the client with a failure (result=1)")
-    begin = block.find("gui_monitor_local_save_begin(")
-    if begin >= 0 and begin < refuse.start():
-        return fail("gui_net.c: gui_monitor_local_save_begin() runs before the Local Save refusal")
-    return 0
-
-
-def check_record_fifo_contract(repo_root: Path) -> int:
-    """GDH fork: the record path's ordering and capture-side contracts.
-
-    Every byte the record path accepts reaches the output once, in capture
-    order: one ordered FIFO per channel (record ring first, local spill for
-    overflow, segment log), no per-block spill fallback, no writer re-spill,
-    and the reader's load order closed -> pub_seq -> seg_tail. And the
-    capture side (extraction, the FIFO push) never waits on the destination
-    filesystem: no free-space query, file open or log write there -- the
-    destination may be an NFS share (the Martin Luther 1953 capture lost
-    2,909 capture blocks to a spill file on NFS)."""
-    record_c = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record.c"))
-    extract_c = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/processing/gui_extract.c"))
-    fifo_c_raw = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record_fifo.c")
-    fifo_c = strip_c_comments(fifo_c_raw)
-    ring_c = strip_c_comments(read_text(repo_root / "misrc_tools/common/ringbuffer.c"))
-    meson = read_text(repo_root / "misrc_tools/meson.build")
-
-    for name, text in (("gui_record.c", record_c), ("gui_extract.c", extract_c)):
-        for retired in ("gui_record_spill_", "forced_mode", "s_record_write_policy", "gui_record_get_next_block"):
-            if retired in text:
-                return fail(f"{name} still uses the retired per-block spill path: {retired}")
-
-    # Writers: a dead FLAC encoder is a stop, never a silent "recovery" or a
-    # re-spill (a second producer that reorders).
-    flac_body = func_body_from(record_c, "static int flac_writer_thread(void *ctx)")
-    if "write recovered" in flac_body or "gui_record_push(" in flac_body:
-        return fail("flac_writer_thread must not claim recovery or push back into the record path")
-    failed_body = func_body_from(record_c, "static void gui_record_writer_output_failed(writer_ctx_t *wctx, const char *what)")
-    for snippet in ("GUI_DROPOUT_RECORD_OUTPUT", "dropout_stop_requested"):
-        if snippet not in failed_body:
-            return fail(f"A failed record output must stop the capture: missing {snippet}")
-    for name in ("static int flac_writer_thread(void *ctx)", "static int raw_writer_thread(void *ctx)"):
-        body = func_body_from(record_c, name)
-        if "gui_record_fifo_next(" not in body or "bufmgr_read_begin" in body:
-            return fail(f"{name.split('(')[0].split()[-1]} must read only its record FIFO")
-
-    # Extraction: enter < push < leave, and leave before any exit path.
-    ext_body = func_body_from(extract_c, "static int extraction_thread(void *ctx)")
-    enter = ext_body.find("gui_record_producer_enter()")
-    push = ext_body.find("gui_record_push(", max(enter, 0))
-    leave = ext_body.find("gui_record_producer_leave()", max(push, 0))
-    if min(enter, push, leave) < 0 or not (enter < push < leave):
-        return fail("extraction_thread must push between gui_record_producer_enter() and _leave()")
-    if "goto exit_thread" in ext_body[enter:leave]:
-        return fail("extraction_thread must leave the producer gate before any goto exit_thread "
-                    "(gui_record_stop waits for the gate to go idle)")
-
-    # Capture side never touches the destination filesystem.
-    push_body = func_body_from(fifo_c, "gui_record_push_result_t gui_record_fifo_push(")
-    for name, body in (("extraction_thread", ext_body), ("gui_record_fifo_push", push_body)):
-        for banned in ("statvfs", "file_disk_free_space", "fopen", "file_open_utf8", "fflush(",
-                       "gui_record_log_write_line", "file_path_info_utf8"):
-            if banned in body:
-                return fail(f"{name} must not wait on the output filesystem: uses {banned}")
-    guard_body = func_body_from(record_c, "bool gui_record_check_disk_space_guard(")
-    if "output_path, &" in guard_body:
-        return fail("The disk guard (extraction thread) must read the monitor's destination sample, "
-                    "not query the output path itself")
-    line_body = func_body_from(record_c, "static void gui_record_log_write_line_ses(")
-    if not (0 <= line_body.find("logq_on") < line_body.find("fprintf")):
-        return fail("Session log lines must go through the monitor's queue while it runs")
-
-    # Reader load order: closed, then pub_seq, then seg_tail.
-    next_body = func_body_from(fifo_c, "int gui_record_fifo_next(")
-    c = next_body.find("&f->closed")
-    p = next_body.find("&f->pub_seq")
-    t = next_body.find("&f->seg_tail")
-    if min(c, p, t) < 0 or not (c < p < t):
-        return fail("gui_record_fifo_next must load closed, then pub_seq, then seg_tail")
-
-    # The FIFO stays raylib-free and lock-free on the capture side.
-    for banned in ("gui_app.h", "raylib.h", "atomic_flag"):
-        if banned in fifo_c_raw:
-            return fail(f"gui_record_fifo.c must stay GUI-free and lock-free: found {banned}")
-
-    # Ringbuffer counters only grow (a rebase let a wrap drop a commit).
-    rf_body = func_body_from(ring_c, "int rb_read_finished(ringbuffer_t *rb, size_t size)")
-    if not rf_body or "-=" in rf_body or "buffer_size" in rf_body:
-        return fail("rb_read_finished must only advance head, never rebase the ring counters")
-
-    for snippet in ("test('gui_record_fifo'", "'misrc_gui/output/gui_record_fifo.c'",
-                    "'misrc_gui/output/gui_record_sink.c'"):
-        if snippet not in meson:
-            return fail(f"meson.build is missing {snippet}")
-    return 0
-
-
 def check_usbref_device_match_post_build(gui_path: Path) -> int:
     """Run the built GUI's --preview-match-selftest: the remembered USB
     reference dongle is found by its USB port, not by /dev/videoN, which
@@ -7029,29 +6596,6 @@ def check_video_encode_post_build(gui_path: Path) -> int:
     if ran.returncode != 0 or "video encode selftest: PASS" not in ran.stdout:
         return fail(f"misrc_gui --video-encode-selftest failed (rc={ran.returncode}):\n"
                     f"{ran.stdout.strip()[-3000:]}\n{ran.stderr.strip()[-1000:]}")
-    return 0
-
-
-def check_record_order_post_build(gui_path: Path) -> int:
-    """Run the built GUI's --record-order-selftest: the Simulated device
-    emits a self-checking counter stream, the writers stall 3 s so the
-    record rings overflow, and the FLAC and RAW recordings must hold every
-    sample once, in order, on both channels. The scratch output (about
-    1 GB) goes beside the build, not into a RAM-backed /tmp."""
-    with tempfile.TemporaryDirectory(prefix="misrc_record_order_guard_", dir=str(gui_path.parent)) as temp_root:
-        out = Path(temp_root) / "out"
-        try:
-            ran = subprocess.run([str(gui_path), "--record-order-selftest", str(out)],
-                                 capture_output=True, text=True, timeout=600)
-        except subprocess.TimeoutExpired:
-            return fail("misrc_gui --record-order-selftest timed out")
-        if ran.returncode == 2:
-            print("SKIP: record order selftest (post-build): the Simulated device did not run "
-                  f"headless here: {ran.stdout.strip().splitlines()[-1:]}")
-            return 0
-        if ran.returncode != 0:
-            return fail(f"misrc_gui --record-order-selftest failed (rc={ran.returncode}):\n"
-                        f"{ran.stdout.strip()[-3000:]}")
     return 0
 
 
@@ -7120,27 +6664,20 @@ def check_capture_metadata_post_build(gui_path: Path) -> int:
 
 
 def check_audio_record_alignment_contract(repo_root: Path) -> int:
-    """Static contract for the F1 record-alignment transitions in the
-    audio thread: transitions detected at the top of the loop (bounded by
-    the 2 ms read timeout, so within ~2-4 ms of the record button), a
-    discard-to-now of buffered pre-record audio at record START at the
-    576 B producer granularity, and a flush-to-now of buffered tail audio
-    at record STOP (the old semantics wrote up to one full ~350 ms block
-    of pre-record audio at record START)."""
+    """Start discards through its producer cursor; Stop flushes through its own."""
     audio_c = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_audio.c")
     buffer_manager_c = read_text(repo_root / "misrc_tools/common/buffer_manager.c")
 
     required_snippets = [
-        (audio_c, "#define AUDIO_SYNC_CHUNK_BYTES 576", "producer-granularity sync chunk (48 frames x 12 B)"),
-        (audio_c, "static uint64_t audio_discard_ring_to_now(", "discard-to-now helper"),
-        (audio_c, "static uint64_t audio_flush_ring_to_files(", "flush-to-now helper"),
+        (audio_c, "static uint64_t audio_discard_ring_to_start(", "discard to the producer cursor captured at Start"),
+        (audio_c, "static uint64_t audio_flush_ring_to_files(", "flush to the producer cursor captured at Stop"),
+        (audio_c, "s_audio_record_start_tail = atomic_load_explicit(", "latched Start cursor"),
+        (audio_c, "s_audio_record_stop_tail = atomic_load_explicit(", "latched Stop cursor"),
         (audio_c, "static void audio_write_recorded_block(", "shared block-write helper"),
-        (audio_c, "BUF_CAPTURE_AUDIO,\n                                    AUDIO_SYNC_CHUNK_BYTES, 0)", "sync helpers use no-wait full chunks"),
+        (audio_c, "bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO, take, 0)", "no-wait reads at the recorded boundaries"),
         (audio_c, "[AUDIO] Record start aligned", "start-alignment log line"),
         (audio_c, "[AUDIO] Record stop aligned", "stop-alignment log line"),
-        (audio_c, "static atomic_int s_audio_record_state", "upstream's record state (begin/stop/wait API)"),
-        (audio_c, "audio_open_record_files(a);", "WAVs opened by the thread at the START transition"),
-        (audio_c, "audio_close_record_files(a);", "WAVs closed (headers checked) at the STOP transition"),
+        (audio_c, "file_open_utf8(s_audio_record_paths[i]", "recording opens latched WAV output paths"),
         (audio_c, "bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO, len, 2);", "2 ms read timeout keeps the transition observation at ~2-4 ms"),
         (buffer_manager_c, "if (timeout_ms == 0) return NULL;", "timeout-0 read returns only full available chunks"),
     ]
@@ -7150,7 +6687,7 @@ def check_audio_record_alignment_contract(repo_root: Path) -> int:
 
     # The transition handler must sit at the TOP of the audio loop, before
     # the main full-block read, so transitions are observed within the
-    # 10 ms read-timeout spin instead of only at the next full ~350 ms block.
+    # short read-timeout spin instead of only at the next full block.
     thread_body = func_body_from(audio_c, "static int audio_thread_main(void *ctx)")
     loop_pos = thread_body.find("while (1) {")
     transition_pos = thread_body.find("int record_state = atomic_load(&s_audio_record_state);")
@@ -7160,11 +6697,9 @@ def check_audio_record_alignment_contract(repo_root: Path) -> int:
     if not (loop_pos < transition_pos < read_pos):
         return fail("Audio record transition handler must sit at the top of the audio loop, before the main full-block read")
 
-    # START discards, STOP flushes: both through the producer-granularity
-    # chunk (12,288 B = one clockgen capture-thread write) and both before
-    # the main full-block read path runs.
-    start_discard_pos = thread_body.find("audio_discard_ring_to_now(a);", transition_pos)
-    stop_flush_pos = thread_body.find("audio_flush_ring_to_files(a);", transition_pos)
+    # Start and Stop process their captured cursors before the full-block read.
+    start_discard_pos = thread_body.find("audio_discard_ring_to_start(a);", transition_pos)
+    stop_flush_pos = thread_body.find("audio_flush_ring_to_files(a)", transition_pos)
     if start_discard_pos < 0 or stop_flush_pos < 0:
         return fail("Audio record transitions must call the discard/flush helpers")
     if not (start_discard_pos < read_pos and stop_flush_pos < read_pos):
@@ -7226,15 +6761,58 @@ def check_cxadc_sync_start_contract(repo_root: Path) -> int:
     start_body = func_body_from(
         cxadc_c, "int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)")
     probe_pos = start_body.find("cxadc_probe_and_cache_card_rate(app, i, s_cxadc.tenbit_mode[i],")
-    sync_call_pos = start_body.find("cxadc_sync_card_starts(&s_cxadc, open_count);")
-    gate_pos = start_body.find("if (open_count > 1) {")
+    sync_call_pos = start_body.find("cxadc_sync_card_starts(&s_cxadc, card_count);")
+    gate_pos = start_body.find("if (card_count > 1) {")
     rf_thread_pos = start_body.find("thrd_create_with_priority(&s_cxadc.rf_thread,")
     if min(probe_pos, sync_call_pos, gate_pos, rf_thread_pos) < 0:
         return fail("CXADC sync-start ordering anchors not found in gui_cxadc_start")
     if not (probe_pos < sync_call_pos < rf_thread_pos):
         return fail("cxadc_sync_card_starts must run after the capture-start probes and before the RF thread starts")
     if not (gate_pos < sync_call_pos):
-        return fail("cxadc_sync_card_starts must be gated on open_count > 1 (the cards this capture opened)")
+        return fail("cxadc_sync_card_starts must be gated on card_count > 1")
+    return 0
+
+
+def check_docs_layout_contract(repo_root: Path) -> int:
+    """HARD rule (misrc_tools/misrc_gui/dev/docs_folder_rules.md):
+    user-facing sub-docs live in docs/.
+
+    The repository root may keep only the primary entry documents
+    (README/CONTRIBUTING/INSTALLATION/TECHNICAL/UPDATE/LICENSE*). Any other
+    loose .md file in the root belongs in docs/, which must exist together
+    with its README.md index. Dev notes/prompt logs are governed by their own
+    rule and live under misrc_tools/misrc_gui/dev/ (prompt_logs/ holds
+    in-session logs as a tracked folder, not loose root files).
+    """
+    allowed = {
+        "README.md",
+        "CONTRIBUTING.md",
+        "INSTALLATION.md",
+        "TECHNICAL.md",
+        "UPDATE.md",
+    }
+    loose = []
+    for entry in sorted(repo_root.iterdir()):
+        if not entry.is_file() or entry.suffix.lower() != ".md":
+            continue
+        if entry.name in allowed or entry.name.startswith("LICENSE"):
+            continue
+        loose.append(entry.name)
+    if loose:
+        return fail(
+            "Documentation lives in docs/ (HARD rule, "
+            "misrc_tools/misrc_gui/dev/docs_folder_rules.md): move loose root "
+            "sub-doc(s) into docs/ and index them in docs/README.md: "
+            + ", ".join(loose)
+        )
+    docs_dir = repo_root / "docs"
+    if not docs_dir.is_dir():
+        return fail(
+            "docs/ folder is missing: user-facing sub-documents must live in "
+            "docs/ (HARD rule, misrc_tools/misrc_gui/dev/docs_folder_rules.md)"
+        )
+    if not (docs_dir / "README.md").is_file():
+        return fail("docs/README.md index is missing (docs folder HARD rule)")
     return 0
 
 
@@ -7324,7 +6902,6 @@ def main() -> int:
         ("caption settings have defaults and table rows", lambda: check_cc_settings_have_defaults_and_rows(repo_root)),
         ("every settings field is in the table", lambda: check_settings_table_covers_struct(repo_root)),
         ("net settings protocol contract", lambda: check_net_settings_protocol(repo_root)),
-        ("record button follows the effective recording state", lambda: check_record_parity(repo_root)),
         ("AppRun static contract", lambda: check_apprun_static_contract(repo_root)),
         ("Windows packaging assertions", lambda: check_windows_packaging_assertions(workflow_path)),
         ("Android packaging assertions", lambda: check_android_packaging_assertions(workflow_path)),
@@ -7348,31 +6925,26 @@ def main() -> int:
         ("CXADC rate probe contract", lambda: check_cxadc_rate_probe_contract(repo_root)),
         ("audio record alignment contract", lambda: check_audio_record_alignment_contract(repo_root)),
         ("CXADC synchronized start contract", lambda: check_cxadc_sync_start_contract(repo_root)),
-        ("CXADC card B stays closed when RF B is off", lambda: check_cxadc_skips_card_b_when_rf_b_off(repo_root)),
         ("pane menu and per-pane source", lambda: check_pane_menu_contract(repo_root)),
         ("channel gear clears the panel labels", lambda: check_channel_gear_clearance(repo_root)),
         ("preview crop never reaches a recording", lambda: check_preview_crop_never_reaches_a_recording(repo_root)),
         ("USB reference video UI stays out of gui_ui.c", lambda: check_usbref_ui_stays_out_of_gui_ui(repo_root)),
         ("desktop-sized cursor", lambda: check_desktop_sized_cursor(repo_root)),
-        ("About dialog never scrolls sideways", lambda: check_about_dialog_never_scrolls_sideways(repo_root)),
         ("UI zoom is relative to the desktop", lambda: check_ui_zoom_is_desktop_relative(repo_root)),
+        ("About dialog never scrolls sideways", lambda: check_about_dialog_never_scrolls_sideways(repo_root)),
         ("session launch file contract", lambda: check_session_launch_file_contract(repo_root)),
         ("capture metadata contract", lambda: check_capture_metadata_contract(repo_root)),
         ("file drop obeys the recording locks", lambda: check_drop_obeys_recording_locks(repo_root)),
-        ("record FIFO contract", lambda: check_record_fifo_contract(repo_root)),
-        ("M-Client Local Save is refused", lambda: check_monitor_local_save_refused(repo_root)),
         ("no self-install over a GDH build", lambda: check_no_self_install(repo_root)),
         ("CLI FLAC keeps the true total_samples", lambda: check_cli_flac_true_total_samples(repo_root)),
         ("USB reference audio contract", lambda: check_usbref_audio_contract(repo_root)),
         ("USB reference encode options", lambda: check_usbref_encode_options(repo_root)),
         ("text field caret font matches its draw font", lambda: check_text_field_caret_font(repo_root)),
-        ("ring fill level goes through rb_fill_level", lambda: check_ring_fill_level_contract(repo_root)),
-        ("upstream record API pre-adopted", lambda: check_upstream_record_api_preadopted(repo_root)),
+        ("docs folder layout contract", lambda: check_docs_layout_contract(repo_root)),
     ]
     if not args.static_only:
         checks.insert(7, ("AppRun runtime behavior", lambda: check_apprun_runtime_behavior(repo_root, icon_path)))
         checks.insert(8, ("record ringbuffer fallback runtime", lambda: check_record_ringbuffer_fallback_runtime(repo_root)))
-        checks.insert(9, ("ringbuffer mirror runtime", lambda: check_ringbuffer_mirror_runtime(repo_root)))
         checks.insert(10, ("net fanout runtime", lambda: check_net_fanout_runtime(repo_root)))
         checks.insert(11, ("buffer manager write tap runtime", lambda: check_bufmgr_write_tap_runtime(repo_root)))
         checks.insert(12, ("settings round-trip runtime", lambda: check_settings_roundtrip_runtime(repo_root)))
@@ -7388,7 +6960,6 @@ def main() -> int:
         checks.insert(16, ("FLAC worker priority runtime", lambda: check_flac_worker_priority_runtime(repo_root)))
         checks.insert(17, ("SDTV preview geometry runtime", lambda: check_preview_sdtv_geometry_runtime(repo_root)))
         checks.insert(10, ("direct RAW writer runtime", lambda: check_raw_direct_writer_runtime(repo_root)))
-        checks.insert(11, ("record FIFO runtime", lambda: check_record_fifo_runtime(repo_root)))
         checks.insert(12, ("built GUI links vendored hsdaoh", lambda: check_built_gui_links_vendored_hsdaoh(repo_root, args.gui_path)))
     # --post-build: always run the binary-introspection guards against the real
     # built misrc_gui (passed via --gui-path by CI build jobs). This is the mode
@@ -7407,7 +6978,6 @@ def main() -> int:
         checks.append(("per-pane source routing harness (post-build)", lambda: check_panel_source_harness_post_build(args.gui_path)))
         checks.append(("session launch file selftest (post-build)", lambda: check_session_launch_file_post_build(args.gui_path)))
         checks.append(("capture metadata selftest (post-build)", lambda: check_capture_metadata_post_build(args.gui_path)))
-        checks.append(("record order selftest (post-build)", lambda: check_record_order_post_build(args.gui_path)))
         checks.append(("USB reference dongle matched by port (post-build)", lambda: check_usbref_device_match_post_build(args.gui_path)))
         checks.append(("video timeline selftest (post-build)", lambda: check_video_timeline_post_build(args.gui_path)))
         checks.append(("video encode selftest (post-build)", lambda: check_video_encode_post_build(args.gui_path)))

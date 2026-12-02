@@ -52,7 +52,7 @@ static inline double rf_display_level(double y01) {
 #define RF_HYBRID_SPAN_IRE_NTSC  (197.680)
 
 typedef enum { GUI_RF_PAL = 0, GUI_RF_NTSC = 1 } gui_rf_format_t;
-/* Tape modulation profiles are independent of PAL/NTSC field geometry. */
+/* RF modulation profiles are independent of PAL/NTSC field geometry. */
 typedef enum {
     GUI_RF_PROFILE_PAL_VHS = 0,
     GUI_RF_PROFILE_NTSC_VHS,
@@ -63,9 +63,46 @@ typedef enum {
     GUI_RF_PROFILE_SECAM_VHS,
     GUI_RF_PROFILE_MESECAM_VHS,
     GUI_RF_PROFILE_NTSC_ED_BETA,
+    GUI_RF_PROFILE_PAL_SVHS,
+    GUI_RF_PROFILE_NTSC_SVHS,
+    GUI_RF_PROFILE_PAL_LASERDISC,
+    GUI_RF_PROFILE_NTSC_LASERDISC,
+    GUI_RF_PROFILE_NTSC_VHS_HIFI,
+    GUI_RF_PROFILE_PAL_VHS_HIFI,
     GUI_RF_PROFILE_COUNT
 } gui_rf_profile_t;
+
+static inline bool gui_rf_profile_is_audio_only(gui_rf_profile_t profile) {
+    return profile == GUI_RF_PROFILE_NTSC_VHS_HIFI || profile == GUI_RF_PROFILE_PAL_VHS_HIFI;
+}
 typedef struct gui_rf_decoder gui_rf_decoder_t;
+
+/* Scope feed (harrypm 2026-11-26: the Vectorscope and WFM work on the RF
+ * Preview's decoded output on the same channel). While a sink is set, the
+ * field renderer hands it every rendered row of PAL / NTSC (VHS, S-VHS,
+ * Beta, ED Beta, LaserDisc) fields: the time-base-corrected luma in IRE and
+ * the burst-locked chroma U / V (BT.601, units of the 100 IRE span - the
+ * decoder's burst-normalised colour, PAL V-switch removed). Callbacks run
+ * on the decoder (RF worker) thread and must not block. SECAM has no feed. */
+typedef struct {
+    const float *ire, *u, *v;     /* count samples each */
+    int count;
+    double t0_us, dt_us;          /* sample i at t0 + i*dt us after 0H */
+    double line_us, active_start_us, active_end_us;
+    int line;                     /* field line number */
+    int format;                   /* gui_rf_format_t */
+    bool picture;                 /* an active-picture line */
+    bool color;                   /* u / v valid (burst locked) */
+} gui_rf_scope_line_t;
+typedef struct {
+    void *ctx;
+    void (*begin_field)(void *ctx);
+    void (*line)(void *ctx, const gui_rf_scope_line_t *line);
+    /* parity: the ending field's frame-row parity; field1_parity: ITU field 1's. */
+    void (*end_field)(void *ctx, int parity, int field1_parity);
+} gui_rf_scope_sink_t;
+/* Any thread; the sink must outlive its use (gui_rf_scopes.c: static). */
+void gui_rf_decoder_set_scope_sink(gui_rf_decoder_t *decoder, const gui_rf_scope_sink_t *sink);
 
 typedef struct {
     bool h_locked;
@@ -74,6 +111,7 @@ typedef struct {
     uint64_t hsync_count;
     uint64_t vsync_count;
     uint64_t fields_decoded;
+    int last_field_parity;   // parity of the newest rendered field (0 = even frame rows)
     double line_period_us;
     uint64_t frames_decoded;
     /* Reset-scoped diagnostic events. A V candidate is three consecutive
@@ -102,9 +140,13 @@ typedef void (*gui_rf_frame_callback_t)(void *context, const uint8_t *rgba,
 
 /* Invalid profiles are rejected; reset_profile leaves existing state intact. */
 gui_rf_decoder_t *gui_rf_decoder_create_profile(gui_rf_profile_t profile);
+/* ITU field 1's parity (frame rows y*2+parity) - the Spectro's f1 - and the
+ * Split / Field texture row of a frame row with top_parity's rows on top. */
+int gui_rf_field1_parity(gui_rf_profile_t profile);
+int gui_rf_split_row(int row, int frame_rows, int top_parity, int *top_rows);
 void gui_rf_decoder_reset_profile(gui_rf_decoder_t *decoder, gui_rf_profile_t profile);
-// RF input rate required by the decoder. All profiles use 20 MSPS; ED uses
-// a separate wide-passband converter before its reduced-rate preview filters.
+// RF input rate required by the decoder. All profiles use 20 MSPS; ED Beta
+// and S-VHS use a wide-passband converter before reduced-rate preview filters.
 uint32_t gui_rf_profile_video_rate_hz(gui_rf_profile_t profile);
 gui_rf_format_t gui_rf_profile_format(gui_rf_profile_t profile);
 const char *gui_rf_profile_name(gui_rf_profile_t profile);
@@ -129,5 +171,27 @@ void gui_rf_decoder_process(gui_rf_decoder_t *decoder, const float *samples,
                             gui_rf_frame_callback_t callback, void *context);
 void gui_rf_decoder_get_status(const gui_rf_decoder_t *decoder,
                                gui_rf_decode_status_t *status);
+
+/* Optional second thread that pipelines the decoder: the runner computes the
+ * 20 MSPS front end (RF band, Y/C mixers and lowpass filters) of the next
+ * chunk while the caller's thread runs the 5 MSPS back end of the current
+ * one. start() must run job(arg) on another thread and return; wait()
+ * returns once that job has finished. Both are called only from inside
+ * gui_rf_decoder_process, on the caller's thread, strictly paired. Frame
+ * callbacks and all sync/field state stay on the caller's thread and each
+ * block still completes before process returns (no added latency). The
+ * staged front end runs with or without a runner on SSE2 builds (inline
+ * when absent), so x86 output never depends on thread availability; scalar
+ * (ARM) builds stage only while a runner is attached. Versus the older fused
+ * loop only last-bit float rounding moves (-ffast-math codegen, SSE2 4-lane
+ * IQ filters). Packed-SIMD Beta/SECAM and ED Beta keep their fused loop.
+ * NULL detaches; the caller owns the runner's lifetime. */
+typedef struct {
+    void (*start)(void *context, void (*job)(void *arg), void *arg);
+    void (*wait)(void *context);
+    void *context;
+} gui_rf_lane_runner_t;
+void gui_rf_decoder_set_lane_runner(gui_rf_decoder_t *decoder,
+                                    const gui_rf_lane_runner_t *runner);
 
 #endif

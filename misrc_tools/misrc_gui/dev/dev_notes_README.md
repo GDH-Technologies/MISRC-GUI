@@ -1,5 +1,126 @@
 # MISRC GUI development notes
 
+## 2026-11-30 RockPro64 (arm64) CPU baseline + rebuild on 8279d77 (OPEN: 6-core use)
+
+- harrypm 2026-11-30: "pull the rockpro 64 data for arm64 optimisations";
+  "The core isssue of the GUI not opening was critical priority, the bigger
+  issue was lack of use of all 6 cores"; "rebuild and log your test report
+  into dev notes".
+- Board: RockPro64, RK3399 = 4x Cortex-A53 (cpu0-3, 1.416 GHz) + 2x
+  Cortex-A72 (cpu4-5, 1.8 GHz), NEON only (no SVE / dotprod / fp16), Armbian
+  6.18.65-current-rockchip64, Panfrost (Mesa gallium 26.0.8), ondemand
+  governor, all 6 cores online. SSH: harrypm@192.168.8.242.
+- Data pulled (read-only) to C:\Users\Harry\prompt_logs\rockpro64-data-2026-11-30\
+  (arm64 patch, board info, build options, dropout logs, usbmon trace,
+  baseline\ perf data / log / screenshot, README).
+- Board build: ~/MISRC-GUI/build-local, release -O3, LTO, no -mcpu tuning.
+  Pop-out panels are compiled out there (meson found no GLFW through raylib
+  and no system glfw3).
+
+### Test report: baseline CPU (board build e458dd3 + arm64 patch)
+
+- Workload: playback of DC_NTSC_SP_head_20msps.flac (Daimler NTSC SP, 30 s
+  loop, 20 MSPS 16-bit, channel A only), Video RF Preview NTSC VHS full frame
+  + WFM, fresh config. Settled 10 s, then /proc sampled 20 s and perf
+  (sudo, per-PMU) 15 s.
+- Per core busy: A53 cpu0-3 57 / 62 / 62 / 64 %, A72 cpu4-5 86 / 83 %.
+  Sum 413 % of 600 %. GUI process 348 % (of one core), 7 threads:
+
+| thread | CPU | hot spots (perf) |
+|---|---|---|
+| main / render | 84 % | libc memcpy, rlVertex3f (raylib immediate-mode vertices), Mesa gallium |
+| playback | 80 % | libFLAC decode, decoder_io_write_cb_a |
+| RF Preview worker | 58 % | rf_backend_sample, atan2f, rf_render_field, rf_scopes_line |
+| RF Preview lane | 51 % | rf_front_end_job |
+| display | 45 % | memcpy, cosf, gui_fft_process_raw, waveform_resample_to_buffer |
+| extraction | 31 % | extract_A_C, memcpy |
+| audio | < 1 % | |
+
+- Status bar: Missed 0, Errors 0. RF Preview budget "Cores: 2.00" (default
+  for 6-11 cores, gui_settings.c) not reached: worker + lane ~110 %.
+- Reading: this workload is not core-bound (no thread at 100 %). The
+  pipeline is a fixed set of ~6 busy threads (RF Preview = 1 worker + at most
+  1 helper lane; main thread renders alone), so it cannot spread further when
+  load rises: the first thread to hit 100 % (likely main / render or
+  playback / capture) caps the GUI while other cores have headroom.
+- Not reproduced yet: the 6-core shortfall harrypm saw. Needed: the workload
+  (live MS2130 capture at 40 MSPS A+B vs playback; which panels) and the
+  symptom (low fps / missed frames / RF Preview field drops / idle cores).
+
+### harrypm's live run on the board (13:09, old build)
+
+- Live MS2130 capture, A+B, Waveform | FFT on both channels.
+- Errors in ~/.xsession-errors: "[THREAD] Thread priority request 3 could not
+  be elevated (rt_err=1, nice_err=13)" (x3) and "Process priority request 1
+  could not be elevated (rt_err=0, nice_err=13)": the user has no RT / nice
+  permission (EPERM / EACCES), so capture threads run at normal priority.
+  "[AUDIO] No data in buffer (iter 0-4)" at start-up only. A 2026-11-29 run of
+  the same build logged "Capture stopped: 93119 frames, 7837 missed, 28033
+  errors (parser=20196, system=7837)".
+- Open: decide whether the AppImage / udev step should grant RT priority
+  (limits.conf rtprio / CAP_SYS_NICE) or whether the GUI should stop trying.
+  Never use whole-process chrt SCHED_FIFO (2026-11-29: the app never syncs).
+
+### arm64 patch merged to main (cfb8f29 rebased)
+
+- harrypm 2026-11-30: "pull from the rockpro, rebase push and merge into main".
+  Committed on the board (branch arm64-gui-open-fix), fetched over SSH,
+  rebased onto 6fdd537 (no-op). Windows build OK, suite 65/66 (update_cli),
+  Windows GUI opens (GPU path).
+- README.md approval (HARD RULE, readme_hands_off_rules.md): harrypm saw the
+  exact README hunks and approved them with one change: "text info should be
+  in a dropdwon". Both additions ship as <details> dropdowns: "Install Linux
+  (udev device permissions)" and, under ## Troubleshooting, "Window never
+  opens on ARM SBCs".
+
+### Rebuild on 8279d77 (13:11-13:18)
+
+- Board repo fast-forwarded e458dd3 -> 8279d77; the uncommitted arm64 patch
+  re-applied cleanly on top (backup /tmp/arm64-patch-pre-pull-1311.patch on
+  the board). harrypm's running GUI was closed first.
+- First link FAILED: undefined reference to `gui_popout_set_icon` (added in
+  8279d77 only to the GLFW branch of gui_popout.c). Every build without
+  pop-outs (Android, Linux without GLFW) was broken. Fix: stub in the
+  `!POPOUT_ENABLED` branch. Second build OK (ninja 3 min 15 s at 414 % CPU).
+- Board tools installed for this (apt): gdb, linux-perf, scrot. Kernel perf
+  sysctls NOT changed (perf run under sudo).
+
+## 2026-11-30 RF Preview: VHS levels follow vhs-decode; WFM + Parade show tbc-analyse's view (USER-VERIFIED)
+
+- harrypm sign-off 2026-11-30, real GUI against tbc-analyse v3.3.2 on the
+  Daimler NTSC SP tape: "Not 1:1 but within margin for real world use this
+  is now acceptable quality". Full log: prompt_video_field_view_readme.md.
+  Restore point: C:\Users\Harry\MISRC-GUI-restore-points\wfm-tbc-analyse-levels-2026-11-30.
+- Levels (signal/gui_rf_preview.c, rf_prepare_display_levels): VHS / S-VHS
+  use vhs-decode's rule: 0 IRE = the measured back porch per field, the
+  format's nominal Hz/IRE (vhsdecode/field.py hz_to_output, default
+  --ire0_adjust backporch). This replaces the 2026-11-28 sync-depth
+  calibration for VHS. SuperBeta, ED Beta and SECAM keep the sync-depth
+  calibration; Betamax and LaserDisc are unchanged.
+- Scopes (signal/gui_rf_scopes.c, rf_scopes_tbc_view): the WFM and Parade
+  feeds are mapped to how tbc-analyse draws a default vhs-decode TBC. The
+  default --level_adjust 0.1 stores the JSON black / white references x0.9 /
+  x1.1, so tbc-analyse shows NTSC 5.46 + 0.827x and PAL 3.67 + 0.842x. The
+  vectorscope is not rescaled. If vhs-decode's -L default or tbc-tools'
+  tbc_cvbs_conversion.h changes, RF_SCOPES_TBC_LEVEL_ADJUST must follow.
+- Parade (visualization/gui_histogram_panel.c): on an RF Preview channel it
+  reads the decoder's IRE / U / V (not the 8-bit picture, which clips at
+  ~104 IRE) and draws on the TBC code scale (NTSC sync 0x0400, 100 IRE
+  0xDC00; PAL 0x0100 / 0xD300), so it does not clip.
+- Picture brightness change (ACCEPTED by harrypm 2026-11-30, "this is fine"):
+  the RF Preview VHS picture uses the same porch-referenced levels, so on
+  tapes whose back porch sits above nominal it is darker than before
+  (Daimler: porch 66 kHz / ~9 IRE above nominal). The picture does not get
+  the -L 0.1 squeeze; only the scopes show tbc-analyse's view. This is the
+  intended behaviour, not a regression.
+- Test: gui_rf_preview "carrier-only +35kHz" now expects 0 offset (a uniform
+  carrier shift is cancelled by the porch reference, as in vhs-decode).
+- OPEN, optimisation (deferred by harrypm 2026-11-30, "we can tidy this up as
+  there is other optimisations left to be worked on"): the RF-fed Parade costs
+  ~+4% of one core over the picture-fed Parade (A/B 98.9% vs 103.3% total).
+  Candidate fix: update the Parade from every other field. Measure against a
+  baseline build before and after (no added CPU load rule).
+
 ## 2026-11-03 Player: per-channel transport icons on the timeline rows + waveform Res (Coarse/Fine point presets) + per-channel hold gates (USER-VERIFIED)
 
 - User request chain (all same-day, same session): "fix the player by
@@ -237,6 +358,11 @@
     a channel reaching EOF without loop pauses only itself. Per-channel freeze
     comes free from producer starvation (no worker changes). Scrub stays
     per-timeline in both modes (timeline rows are already per channel).
+  - Auto link (2026-11-28, harrypm: "if duration not equal independent
+    channel play/pause applies separately"): each load starts Separate when
+    A and B differ in length by > 0.1 s (samples / rate; equal sample counts
+    when a rate is unresolved), else Synced. Logged as `[PLAYBACK] Link mode:
+    SEPARATE (A x s, B y s: different durations)`. The toggle still overrides.
 - Verified: build + link OK (44/46 meson: only the two PRE-EXISTING baseline
   failures `update_cli` + `gui_rf_routes`, reproduced on stashed baseline;
   `gui_rf_playback_start` + `gui_rf_preview` suites pass). User real-GUI

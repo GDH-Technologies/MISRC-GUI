@@ -253,13 +253,6 @@ bool bufmgr_write_commit(buffer_manager_t *mgr, buffer_id_t id, size_t bytes);
 void *bufmgr_try_write_begin(buffer_manager_t *mgr, buffer_id_t id, size_t bytes);
 
 /*
- * Free space in bytes as the producer sees it (0 for an uninitialized
- * buffer). The consumer only ever frees space, so the answer is a lower
- * bound by the time the caller uses it.
- */
-size_t bufmgr_free_space(buffer_manager_t *mgr, buffer_id_t id);
-
-/*
  * Convenience: write data with default policy
  *
  * @param mgr       Buffer manager instance

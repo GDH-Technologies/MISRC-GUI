@@ -599,20 +599,6 @@ typedef struct {
     thrd_t audio_thread;
     bool audio_thread_started;
     int card_count;
-    // Card 1 is opened and read only while RF B is on. card_count keeps
-    // meaning "cards present" (it selects the Clockgen 40/20 rate), so an
-    // RF-B-off capture on a two-card rig still reports the modded rate.
-    // RF B can be toggled while connected: the main thread opens or closes
-    // card 1 (gui_cxadc_sync_card_b) and hands it over with a two-flag
-    // handshake, so a card is never closed under the RF thread's read():
-    //   b_enabled  main -> RF: card 1 is open and may be read
-    //   b_active   RF -> main: the RF thread may be reading card 1
-    // The RF thread raises b_active before it reads b_enabled; the main
-    // thread clears b_enabled before it reads b_active, and closes the card
-    // only when both are down.
-    bool read_b;
-    atomic_bool b_enabled;
-    atomic_bool b_active;
     bool misrc_clockgen_mode;
     bool tenbit_mode[CXADC_MAX_CARDS];
     uint32_t card_sample_rate_hz[CXADC_MAX_CARDS];
@@ -762,7 +748,7 @@ int gui_cxadc_get_center_offset(int card_idx, int *value_out)
     return cxadc_win_get_center_offset(card_idx, value_out);
 #else
     #if defined(__APPLE__)
-    (void)card_idx; return gui_cxadc_macos_get("center_offset", value_out);
+    return gui_cxadc_macos_get_card(card_idx,"center_offset",value_out);
 #else
     return cxadc_sysfs_read_int_param(card_idx, "center_offset", value_out);
 #endif
@@ -791,7 +777,7 @@ int gui_cxadc_set_center_offset(int card_idx, int value)
 #if defined(_WIN32)
     return cxadc_win_set_center_offset(card_idx, value);
 #elif defined(__APPLE__)
-    (void)card_idx; return gui_cxadc_macos_set("center_offset", value);
+    return gui_cxadc_macos_set_card(card_idx,"center_offset",value);
 #else
     if (value < CXADC_SYSFS_CENTER_OFFSET_MIN) value = CXADC_SYSFS_CENTER_OFFSET_MIN;
     if (value > CXADC_SYSFS_CENTER_OFFSET_MAX) value = CXADC_SYSFS_CENTER_OFFSET_MAX;
@@ -920,7 +906,7 @@ bool gui_cxadc_get_sample_rate_hz(int card_idx, bool tenbit, uint32_t *rate_hz_o
     if (!rate_hz_out) return false;
     *rate_hz_out = 0;
 #if defined(__APPLE__)
-    if (card_idx>=0 && card_idx<CXADC_MAX_CARDS && !tenbit) {*rate_hz_out=28636363;return true;}
+    if (card_idx>=0 && card_idx<CXADC_MAX_CARDS && !tenbit) {*rate_hz_out=gui_cxadc_macos_rate();return true;}
     return false;
 #endif
     if (card_idx < 0 || card_idx >= CXADC_MAX_CARDS) return false;
@@ -1488,6 +1474,9 @@ bool gui_cxadc_get_effective_rate_hz(int card_idx, bool tenbit, uint32_t *rate_h
 
 int gui_cxadc_probe_card_rates(int card_count, const bool tenbit_modes[CXADC_MAX_CARDS])
 {
+#if defined(__APPLE__)
+    (void)card_count;(void)tenbit_modes;return 0; /* no Linux boot backlog on DriverKit */
+#endif
     if (card_count < 0) card_count = 0;
     if (card_count > CXADC_MAX_CARDS) card_count = CXADC_MAX_CARDS;
     if (card_count == 0) return 0;
@@ -2293,35 +2282,44 @@ static void cxadc_close_audio_capture(cxadc_ctx_t *ctx)
         ctx->audio_com_initialized = false;
     }
 }
+#elif defined(__APPLE__)
+static int cxadc_open_audio_capture(cxadc_ctx_t *ctx) {
+    uint32_t rate=0;
+    if(gui_cxadc_macos_audio_open(&rate))return -1;
+    ctx->audio_sample_rate_hz=rate;ctx->audio_channels=3;
+    ctx->audio_format=CXADC_AUDIO_FMT_FLOAT32;ctx->audio_sample_bytes=4;
+    snprintf(ctx->audio_device_name,sizeof(ctx->audio_device_name),"CXADC+ADC-ClockGen");return 0;
+}
+static void cxadc_abort_audio_capture(cxadc_ctx_t *ctx) {(void)ctx; /* reader is nonblocking */}
+static void cxadc_close_audio_capture(cxadc_ctx_t *ctx) {(void)ctx;gui_cxadc_macos_audio_close();}
 #else
 static int cxadc_open_audio_capture(cxadc_ctx_t *ctx) { (void)ctx; return -1; }
 static void cxadc_abort_audio_capture(cxadc_ctx_t *ctx) { (void)ctx; }
 static void cxadc_close_audio_capture(cxadc_ctx_t *ctx) { (void)ctx; }
 #endif
 
-static int cxadc_audio_capture_thread(void *ctx_ptr)
+static int cxadc_run_audio_capture(cxadc_ctx_t *ctx)
 {
-    cxadc_ctx_t *ctx = (cxadc_ctx_t *)ctx_ptr;
-    if (!ctx || !ctx->app) return -1;
     gui_app_t *app = ctx->app;
 
 #if defined(_WIN32)
     if (!ctx->audio_capture || !ctx->audio_client ||
         ctx->audio_format == CXADC_AUDIO_FMT_NONE || ctx->audio_sample_bytes == 0) {
-        return 0;
+        return -1;
     }
 
     thrd_set_priority(THRD_PRIORITY_ABOVE);
     int dev_channels = ctx->audio_channels;
     if (dev_channels < 1) dev_channels = 1;
     size_t input_frame_bytes = (size_t)dev_channels * ctx->audio_sample_bytes;
+    bool received_audio = false;
 
     while (atomic_load(&ctx->running) && app->is_capturing && !atomic_load(&do_exit)) {
         UINT32 packet_frames = 0;
         HRESULT hr = ctx->audio_capture->lpVtbl->GetNextPacketSize(ctx->audio_capture, &packet_frames);
         if (FAILED(hr)) {
             gui_app_set_status(app, "CXADC WASAPI audio read error");
-            break;
+            return -1;
         }
         if (packet_frames == 0) {
             thrd_sleep_ms(1);
@@ -2338,15 +2336,22 @@ static int cxadc_audio_capture_thread(void *ctx_ptr)
                                                        NULL, NULL);
             if (FAILED(hr)) {
                 gui_app_set_status(app, "CXADC WASAPI GetBuffer error");
-                goto cxadc_wasapi_done;
+                return -1;
             }
 
-            if (data && frames_available > 0 && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+            const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+            if (received_audio && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))
+                gui_record_mark_audio_source_loss();
+            if (frames_available && !data && !silent)
+                gui_record_mark_audio_source_loss();
+            if (frames_available > 0 && (data || silent)) {
+                received_audio = true;
                 size_t output_bytes = (size_t)frames_available * CXADC_AUDIO_PACKED_FRAME_BYTES;
                 uint8_t *out = (uint8_t *)bufmgr_write_begin(&app->buffers, BUF_CAPTURE_AUDIO,
                                                              output_bytes, NULL);
                 if (out) {
-                    for (UINT32 i = 0; i < frames_available; i++) {
+                    if (silent) memset(out, 0, output_bytes);
+                    for (UINT32 i = 0; !silent && i < frames_available; i++) {
                         const uint8_t *src_frame = data + ((size_t)i * input_frame_bytes);
                         uint8_t *dst_frame = out + ((size_t)i * CXADC_AUDIO_PACKED_FRAME_BYTES);
                         for (int ch = 0; ch < CXADC_AUDIO_CHANNEL_COUNT; ch++) {
@@ -2395,22 +2400,51 @@ static int cxadc_audio_capture_thread(void *ctx_ptr)
                 }
             }
 
-            ctx->audio_capture->lpVtbl->ReleaseBuffer(ctx->audio_capture, frames_available);
-            hr = ctx->audio_capture->lpVtbl->GetNextPacketSize(ctx->audio_capture, &packet_frames);
+            hr = ctx->audio_capture->lpVtbl->ReleaseBuffer(ctx->audio_capture, frames_available);
+            if (SUCCEEDED(hr))
+                hr = ctx->audio_capture->lpVtbl->GetNextPacketSize(ctx->audio_capture, &packet_frames);
             if (FAILED(hr)) {
-                packet_frames = 0;
-                break;
+                gui_app_set_status(app, "CXADC WASAPI audio read error");
+                return -1;
             }
         }
     }
-cxadc_wasapi_done:
     return 0;
+#elif defined(__APPLE__)
+    uint8_t *data=malloc(4096u*CXADC_AUDIO_PACKED_FRAME_BYTES);
+    if(!data)return -1;
+    uint64_t last=get_time_ms();
+    while(atomic_load(&ctx->running) && app->is_capturing && !atomic_load(&do_exit)) {
+        size_t frames=0;
+        int read_result=gui_cxadc_macos_audio_read(data,4096,&frames);
+        if(read_result || (!frames && get_time_ms()-last>2000)) {
+            gui_cxadc_macos_mark_failed();gui_record_mark_audio_source_loss();
+            gui_app_set_status(app,read_result?gui_cxadc_macos_error():"ClockGen stopped delivering audio; reconnect USB and check input access");
+            atomic_store(&app->dropout_stop_reason,GUI_DROPOUT_DEVICE_ERROR);
+            atomic_store(&app->dropout_stop_requested,true);free(data);return -1;
+        }
+        if(!frames){thrd_sleep_ms(1);continue;}
+        last=get_time_ms();size_t bytes=frames*CXADC_AUDIO_PACKED_FRAME_BYTES;
+        uint8_t *out=bufmgr_write_begin(&app->buffers,BUF_CAPTURE_AUDIO,bytes,NULL);
+        if(!out) {
+            atomic_fetch_add(&app->rb_drop_count,1);gui_record_mark_audio_source_loss();gui_cxadc_macos_mark_failed();
+            atomic_store(&app->dropout_stop_reason,GUI_DROPOUT_BACKPRESSURE);
+            atomic_store(&app->dropout_stop_requested,true);free(data);return -1;
+        }
+        memcpy(out,data,bytes);
+        gui_headswitch_lock_ingest_s24le_interleaved(out,bytes,ctx->audio_sample_rate_hz);
+        bufmgr_write_end(&app->buffers,BUF_CAPTURE_AUDIO,bytes);
+        bufmgr_signal_data(&app->buffers,BUF_CAPTURE_AUDIO);
+        gui_monitor_audio_server_tap(app,out,bytes);
+        atomic_store(&app->audio_sample_rate,ctx->audio_sample_rate_hz);
+    }
+    free(data);return 0;
 #elif !LIBASOUND_ENABLED
     (void)app;
-    return 0;
+    return -1;
 #else
     if (!ctx->audio_pcm || ctx->audio_format == CXADC_AUDIO_FMT_NONE || ctx->audio_sample_bytes == 0) {
-        return 0;
+        return -1;
     }
 
     thrd_set_priority(THRD_PRIORITY_ABOVE);
@@ -2429,11 +2463,17 @@ cxadc_wasapi_done:
             thrd_sleep_ms(1);
             continue;
         }
+        if (frames < 0 && !atomic_load(&ctx->running)) break;
         if (frames == -EPIPE) {
-            fprintf(stderr, "[CXADC] ALSA underrun (EPIPE) on %s, preparing\n",
+            fprintf(stderr, "[CXADC] ALSA capture overrun (EPIPE) on %s, preparing\n",
                     ctx->audio_device_name);
-            (void)snd_pcm_prepare(ctx->audio_pcm);
-            continue;
+            if (snd_pcm_prepare(ctx->audio_pcm) >= 0) {
+                gui_record_mark_audio_source_loss();
+                continue;
+            }
+            gui_app_set_status(app, "CXADC ALSA audio recovery failed");
+            free(input_buf);
+            return -1;
         }
         if (frames < 0) {
             fprintf(stderr, "[CXADC] ALSA readi error on %s: %s (errno %d)\n",
@@ -2443,11 +2483,13 @@ cxadc_wasapi_done:
                 fprintf(stderr, "[CXADC] ALSA recover failed: %s\n", snd_strerror(rec));
             }
             if (rec >= 0) {
+                gui_record_mark_audio_source_loss();
                 continue;
             }
             fprintf(stderr, "[CXADC] ALSA audio thread exiting after unrecoverable read error\n");
             gui_app_set_status(app, "CXADC ALSA audio read error");
-            break;
+            free(input_buf);
+            return -1;
         }
 
         size_t output_bytes = (size_t)frames * CXADC_AUDIO_PACKED_FRAME_BYTES;
@@ -2498,6 +2540,18 @@ cxadc_wasapi_done:
 #endif
 }
 
+static int cxadc_audio_capture_thread(void *ctx_ptr)
+{
+    cxadc_ctx_t *ctx = ctx_ptr;
+    if (!ctx || !ctx->app) return -1;
+
+    atomic_store(&ctx->app->cxadc_audio_ready, true);
+    int result = cxadc_run_audio_capture(ctx);
+    atomic_store(&ctx->app->cxadc_audio_ready, false);
+    if (result < 0 && atomic_load(&ctx->running)) gui_record_mark_audio_source_loss();
+    return result;
+}
+
 static int cxadc_capture_thread(void *ctx_ptr)
 {
     cxadc_ctx_t *ctx = (cxadc_ctx_t *)ctx_ptr;
@@ -2506,17 +2560,21 @@ static int cxadc_capture_thread(void *ctx_ptr)
     gui_app_t *app = ctx->app;
     thrd_set_priority(THRD_PRIORITY_CRITICAL);
 
-    uint8_t *card_buf_a = (uint8_t *)malloc(CXADC_READ_CHUNK_BYTES);
-    // Card B's buffer exists whenever a second card does, so RF B can be
-    // turned on while connected.
-    uint8_t *card_buf_b = (ctx->card_count > 1) ? (uint8_t *)malloc(CXADC_READ_CHUNK_BYTES) : NULL;
-    if (!card_buf_a || (ctx->card_count > 1 && !card_buf_b)) {
+    // Leave room for one carried byte if a 10-bit read splits a sample.
+    uint8_t *card_buf_a = (uint8_t *)malloc(CXADC_READ_CHUNK_BYTES + 1);
+    uint8_t *card_buf_b = (uint8_t *)malloc(CXADC_READ_CHUNK_BYTES + 1);
+    if (!card_buf_a || !card_buf_b) {
         free(card_buf_a);
         free(card_buf_b);
+        gui_record_mark_source_loss();
         gui_app_set_status(app, "CXADC: failed to allocate capture buffers");
         return -1;
     }
-    const int input_bytes_per_sample_a = ctx->tenbit_mode[0] ? 2 : 1;
+    uint8_t *const card_buffer[2] = {card_buf_a, card_buf_b};
+    const size_t sample_bytes[2] = {ctx->tenbit_mode[0] ? 2 : 1, ctx->tenbit_mode[1] ? 2 : 1};
+    const int card_count = ctx->card_count > 1 ? 2 : 1;
+    const bool native_rates_differ = card_count > 1 && ctx->card_sample_rate_hz[0] != ctx->card_sample_rate_hz[1];
+    size_t queued[2] = {0, 0};
     uint32_t tap_frame_index = 0;
 #if defined(__APPLE__)
     uint64_t native_last_data=get_time_ms();
@@ -2526,77 +2584,49 @@ static int cxadc_capture_thread(void *ctx_ptr)
     atomic_store(&app->sample_rate, ctx->rf_sample_rate_hz);
 
     while (atomic_load(&ctx->running) && app->is_capturing && !atomic_load(&do_exit)) {
+        size_t direct_bytes[2] = {0, 0};
+        for (int card = 0; card < card_count; ++card) {
+            // With equal sample clocks, keep unmatched samples until the
+            // other card catches up. Unequal clocks feed their native RAW
+            // taps on every read instead of making the faster card wait.
+            if (queued[card] >= sample_bytes[card]) continue;
 #if defined(_WIN32)
-        int read_a = cxadc_read_card(ctx->card_handles[0], card_buf_a, CXADC_READ_CHUNK_BYTES);
+            int count = cxadc_read_card(ctx->card_handles[card], card_buffer[card] + queued[card],
+                                        CXADC_READ_CHUNK_BYTES);
 #else
-        int read_a = cxadc_read_card(ctx->card_fds[0], card_buf_a, CXADC_READ_CHUNK_BYTES);
+            int count = cxadc_read_card(ctx->card_fds[card], card_buffer[card] + queued[card],
+                                        CXADC_READ_CHUNK_BYTES);
 #endif
-        if (read_a < 0) {
+            if (count < 0) {
+                if (!atomic_load(&ctx->running)) goto done;
+                gui_record_mark_source_loss();
 #if defined(__APPLE__)
-            gui_app_set_status(app,gui_cxadc_macos_error());
-            gui_cxadc_macos_mark_failed();
-            atomic_store(&app->dropout_stop_reason,GUI_DROPOUT_DEVICE_ERROR);
-            atomic_store(&app->dropout_stop_requested,true);
-#else
-            gui_app_set_status(app, "CXADC read error on card 0");
-#endif
-            break;
-        }
-        if (read_a == 0) {
-#if defined(__APPLE__)
-            if(get_time_ms()-native_last_data>2000){
-                gui_app_set_status(app,"macOS CXADC stopped delivering samples (device/driver unavailable)");
+                gui_app_set_status(app, gui_cxadc_macos_error());
                 gui_cxadc_macos_mark_failed();
-                atomic_store(&app->dropout_stop_reason,GUI_DROPOUT_CALLBACK_GAP);
-                atomic_store(&app->dropout_stop_requested,true);break;
-            }
-#endif
-            thrd_sleep_ms(1);
-            continue;
-        }
-
-#if defined(__APPLE__)
-        native_last_data=get_time_ms();
-#endif
-        int output_samples = read_a / input_bytes_per_sample_a;
-        if (output_samples <= 0) {
-            thrd_sleep_ms(1);
-            continue;
-        }
-        // Handshake with gui_cxadc_sync_card_b: raise b_active first, then
-        // look at b_enabled, and drop b_active again if card 1 is not ours.
-        bool read_b = false;
-        int read_b_bytes = 0;
-        if (card_buf_b) {
-            atomic_store(&ctx->b_active, true);
-            read_b = atomic_load(&ctx->b_enabled);
-            if (!read_b) atomic_store(&ctx->b_active, false);
-        }
-        const bool tenbit_b = read_b && ctx->tenbit_mode[1];
-        if (read_b) {
-#if defined(_WIN32)
-            read_b_bytes = cxadc_read_card(ctx->card_handles[1], card_buf_b, CXADC_READ_CHUNK_BYTES);
+                atomic_store(&app->dropout_stop_reason, GUI_DROPOUT_DEVICE_ERROR);
+                atomic_store(&app->dropout_stop_requested, true);
 #else
-            read_b_bytes = cxadc_read_card(ctx->card_fds[1], card_buf_b, CXADC_READ_CHUNK_BYTES);
+                gui_app_set_status(app, card ? "CXADC read error on card 1" : "CXADC read error on card 0");
 #endif
-            if (read_b_bytes < 0) {
-                gui_app_set_status(app, "CXADC read error on card 1");
-                break;
+                goto done;
             }
-            if (read_b_bytes == 0) {
-                thrd_sleep_ms(1);
-                continue;
+#if defined(__APPLE__)
+            if (count > 0) native_last_data = get_time_ms();
+            else if (get_time_ms() - native_last_data > 2000) {
+                gui_record_mark_source_loss();
+                gui_app_set_status(app, "macOS CXADC stopped delivering samples (device/driver unavailable)");
+                gui_cxadc_macos_mark_failed();
+                atomic_store(&app->dropout_stop_reason, GUI_DROPOUT_CALLBACK_GAP);
+                atomic_store(&app->dropout_stop_requested, true);
+                goto done;
             }
-            int output_samples_b = read_b_bytes / (tenbit_b ? 2 : 1);
-            if (output_samples_b < output_samples) {
-                output_samples = output_samples_b;
-            }
+#endif
+            queued[card] += (size_t)count;
+            direct_bytes[card] = queued[card] - queued[card] % sample_bytes[card];
         }
 
-        // Direct native RAW taps (cards 0/1 -> channels A/B): the exact bytes
-        // just read, before the A/B pairing truncation above (which truncates
-        // both reads to the shorter one and drops card A's data when card B
-        // returns 0). Gated per iteration: both channels' taps are entered
+        // Direct RAW taps write newly read complete samples, independent of
+        // how much can be paired for conversion. Both taps are entered
         // (marked in-flight, so the record-stop handshake's wait-idle covers
         // the whole iteration) and the record decision is latched ONCE, then
         // both chunks are pushed with the same decision — a record start/stop
@@ -2606,19 +2636,19 @@ static int cxadc_capture_thread(void *ctx_ptr)
         // set up as direct native at record start.
         {
             const bool tap_a_ch = gui_record_direct_tap_channel_active(0);
-            const bool tap_b_ch = read_b &&
+            const bool tap_b_ch = (ctx->card_count > 1) &&
                                   gui_record_direct_tap_channel_active(1);
             if (tap_a_ch || tap_b_ch) {
                 bool a_on = tap_a_ch ? gui_record_tap_iteration_enter(0) : true;
                 bool b_on = tap_b_ch ? gui_record_tap_iteration_enter(1) : true;
                 bool tap_this_iter = a_on && b_on;
-                if (tap_a_ch && tap_this_iter) {
+                if (tap_a_ch && tap_this_iter && direct_bytes[0]) {
                     gui_record_direct_tap_push_latched(0, true, card_buf_a,
-                                                       (size_t)read_a, tap_frame_index);
+                                                       direct_bytes[0], tap_frame_index);
                 }
-                if (tap_b_ch && tap_this_iter) {
+                if (tap_b_ch && tap_this_iter && direct_bytes[1]) {
                     gui_record_direct_tap_push_latched(1, true, card_buf_b,
-                                                       (size_t)read_b_bytes, tap_frame_index + 1);
+                                                       direct_bytes[1], tap_frame_index + 1);
                 }
                 if (tap_a_ch) gui_record_tap_iteration_leave(0);
                 if (tap_b_ch) gui_record_tap_iteration_leave(1);
@@ -2626,35 +2656,37 @@ static int cxadc_capture_thread(void *ctx_ptr)
             }
         }
 
-        if (output_samples <= 0) {
+        size_t output_samples = queued[0] / sample_bytes[0];
+        if (card_count > 1 && queued[1] / sample_bytes[1] < output_samples)
+            output_samples = queued[1] / sample_bytes[1];
+        if (!output_samples && !native_rates_differ) {
             thrd_sleep_ms(1);
             continue;
         }
 
-        size_t output_bytes = (size_t)output_samples * sizeof(uint32_t);
-        uint32_t *raw_out = (uint32_t *)bufmgr_write_begin(&app->buffers, BUF_CAPTURE_RF, output_bytes, NULL);
-        if (!raw_out) {
+        size_t output_bytes = output_samples * sizeof(uint32_t);
+        uint32_t *raw_out = output_bytes ? bufmgr_write_begin(&app->buffers, BUF_CAPTURE_RF, output_bytes, NULL) : NULL;
+        if (output_bytes && !raw_out) {
             atomic_fetch_add(&app->rb_drop_count, 1);
 #if defined(__APPLE__)
             gui_cxadc_macos_mark_failed();
             atomic_store(&app->dropout_stop_reason,GUI_DROPOUT_BACKPRESSURE);
             atomic_store(&app->dropout_stop_requested,true);break;
 #endif
-            continue;
         }
 
-        for (int i = 0; i < output_samples; i++) {
+        for (size_t i = 0; raw_out && i < output_samples; i++) {
             int16_t sample_a = 0;
             if (ctx->tenbit_mode[0]) {
-                int idx = i * 2;
+                size_t idx = i * 2;
                 sample_a = cxadc_decode_sample_tenbit(card_buf_a[idx], card_buf_a[idx + 1]);
             } else {
                 sample_a = cxadc_decode_sample_8bit(card_buf_a[i]);
             }
             int16_t sample_b = 0;
-            if (read_b) {
-                if (tenbit_b) {
-                    int idx = i * 2;
+            if (ctx->card_count > 1) {
+                if (ctx->tenbit_mode[1]) {
+                    size_t idx = i * 2;
                     sample_b = cxadc_decode_sample_tenbit(card_buf_b[idx], card_buf_b[idx + 1]);
                 } else {
                     sample_b = cxadc_decode_sample_8bit(card_buf_b[i]);
@@ -2663,6 +2695,18 @@ static int cxadc_capture_thread(void *ctx_ptr)
             raw_out[i] = cxadc_encode_raw_sample(sample_a, sample_b);
         }
 
+        for (int card = 0; card < card_count; ++card) {
+            size_t consumed = output_samples * sample_bytes[card];
+            // Mixed clocks can only be recorded by the native taps. The
+            // legacy packed display consumes the common prefix of the reads.
+            if (native_rates_differ) consumed = direct_bytes[card];
+            queued[card] -= consumed;
+            if (queued[card]) memmove(card_buffer[card], card_buffer[card] + consumed, queued[card]);
+        }
+        if (!raw_out) {
+            if (!output_bytes) thrd_sleep_ms(1);
+            continue;
+        }
         bufmgr_write_end(&app->buffers, BUF_CAPTURE_RF, output_bytes);
         bufmgr_signal_data(&app->buffers, BUF_CAPTURE_RF);
 
@@ -2670,6 +2714,7 @@ static int cxadc_capture_thread(void *ctx_ptr)
         atomic_fetch_add(&app->frame_count, 1);
     }
 
+done:
     free(card_buf_a);
     free(card_buf_b);
     return 0;
@@ -2763,74 +2808,6 @@ bool gui_cxadc_audio_capture_active(void)
     return s_cxadc.audio_device_name[0] != '\0';
 }
 
-static bool cxadc_card_b_is_open(const cxadc_ctx_t *ctx)
-{
-#if defined(_WIN32)
-    return ctx->card_handles[1] != INVALID_HANDLE_VALUE;
-#else
-    return ctx->card_fds[1] >= 0;
-#endif
-}
-
-int gui_cxadc_sync_card_b(gui_app_t *app, bool want)
-{
-    if (!app || !atomic_load(&s_cxadc.running) || !s_cxadc.rf_thread_started ||
-        s_cxadc.card_count < 2) {
-        return 0;
-    }
-    bool enabled = atomic_load(&s_cxadc.b_enabled);
-
-    if (!want && enabled) {
-        atomic_store(&s_cxadc.b_enabled, false);
-        enabled = false;
-    }
-    if (!enabled && !atomic_load(&s_cxadc.b_active) && cxadc_card_b_is_open(&s_cxadc)) {
-#if defined(_WIN32)
-        cxadc_close_handle(&s_cxadc.card_handles[1]);
-#else
-        cxadc_close_fd(&s_cxadc.card_fds[1]);
-#endif
-        s_cxadc.read_b = false;
-        fprintf(stderr, "[CXADC] RF B off: card 1 closed\n");
-    }
-
-    if (want && !enabled && !cxadc_card_b_is_open(&s_cxadc)) {
-        // The depth chosen at connect, not the live setting: a bit-mode change
-        // applies on the next connect, and cards at different depths would
-        // cut every A chunk to B's sample count.
-        if (cxadc_apply_tenbit_mode_card(app, 1, s_cxadc.tenbit_mode[1]) != 0) {
-            fprintf(stderr, "[CXADC] RF B on: tenbit setup failed on card 1\n");
-            return -1;
-        }
-#if defined(_WIN32)
-        s_cxadc.card_handles[1] = cxadc_open_card(1);
-        bool opened = s_cxadc.card_handles[1] != INVALID_HANDLE_VALUE;
-#else
-        s_cxadc.card_fds[1] = cxadc_open_card(1);
-        bool opened = s_cxadc.card_fds[1] >= 0;
-#endif
-        if (!opened) {
-            fprintf(stderr, "[CXADC] RF B on: failed to open card 1\n");
-            return -1;
-        }
-        s_cxadc.read_b = true;
-        atomic_store(&s_cxadc.b_enabled, true);
-        fprintf(stderr, "[CXADC] RF B on: card 1 opened\n");
-    }
-    return 0;
-}
-
-bool gui_cxadc_card_b_reading(void)
-{
-    return atomic_load(&s_cxadc.running) && atomic_load(&s_cxadc.b_enabled) &&
-           atomic_load(&s_cxadc.b_active);
-}
-
-bool gui_cxadc_has_card_b(void)
-{
-    return atomic_load(&s_cxadc.running) && s_cxadc.rf_thread_started && s_cxadc.card_count > 1;
-}
-
 /* --- F1b: synchronized card starts (exact boundary grid) ---------------
  *
  * The per-card capture-start rate probes (drain + timed 4 MiB live window,
@@ -2865,6 +2842,7 @@ bool gui_cxadc_has_card_b(void)
  * near-identical per card on the same system) + the measured-rate error
  * over the skip (microseconds) - byte-exact A/B content alignment.
  */
+#if !defined(__APPLE__)
 #define CXADC_SYNC_CHUNK_BYTES       ((size_t)64 * 1024)
 #define CXADC_SYNC_RELEASE_BYTES     (2u * 1024 * 1024) /* driver 512-page boundary grid */
 #define CXADC_SYNC_LIVE_CHUNK_MIN_US 4000
@@ -3038,6 +3016,8 @@ static void cxadc_sync_card_starts(cxadc_ctx_t *ctx, int card_count)
     fprintf(stderr, " -> all streams at T_ref (byte-exact; residual ~tens of us)\n");
 }
 
+#endif
+
 int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
 {
     if (!app) return -1;
@@ -3046,13 +3026,18 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
     if(app->selected_device>=0 && app->selected_device<app->device_count)
         sscanf(app->devices[app->selected_device].serial,"CXADC_MACOS_%d",&native_index);
     gui_cxadc_macos_select(native_index);
-    if(card_count!=1 || misrc_clockgen_mode){gui_app_set_status(app,"macOS CXADC supports one stock RAW8 card per capture");return -1;}
-    app->settings.cxadc_tenbit_mode_card[0]=false;
-    app->settings.rf_bits_a=8;app->settings.enable_resample_a=false;
-    app->settings.capture_a=true;app->settings.capture_b=false;
-    app->settings.enable_audio_4ch=false;app->settings.enable_audio_2ch_12=false;app->settings.enable_audio_2ch_34=false;
-    for(int n=0;n<4;n++)app->settings.enable_audio_1ch[n]=false;
-    app->settings.audio_monitor_playback=false;app->settings.use_flac=false;
+    if(misrc_clockgen_mode || (card_count!=1 && card_count!=2))return -1;
+    if(gui_cxadc_macos_prepare(card_count,card_count==2)) {
+        gui_app_set_status(app,gui_cxadc_macos_error());return -1;
+    }
+    for(int i=0;i<2;i++)app->settings.cxadc_tenbit_mode_card[i]=false;
+    app->settings.rf_bits_a=8;app->settings.rf_bits_b=8;
+    app->settings.enable_resample_a=false;app->settings.enable_resample_b=false;
+    if(card_count==1) {
+        app->settings.capture_a=true;app->settings.capture_b=false;
+        app->settings.enable_audio_4ch=false;app->settings.enable_audio_2ch_12=false;app->settings.enable_audio_2ch_34=false;
+        for(int n=0;n<4;n++)app->settings.enable_audio_1ch[n]=false;
+    }
     app->settings.stop_on_dropout=true;
 #endif
     if (atomic_load(&s_cxadc.running)) return 0;
@@ -3066,14 +3051,10 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
     memset(&s_cxadc, 0, sizeof(s_cxadc));
     s_cxadc.app = app;
     s_cxadc.card_count = card_count;
-    s_cxadc.read_b = (card_count > 1) && app->settings.capture_b;
-    // The RF thread is not running yet, so b_active can start where it will
-    // be after its first read.
-    atomic_store(&s_cxadc.b_enabled, s_cxadc.read_b);
-    atomic_store(&s_cxadc.b_active, s_cxadc.read_b);
     s_cxadc.misrc_clockgen_mode = misrc_clockgen_mode;
-    // Cards actually programmed and opened: card 1 only when RF B is read.
-    const int open_count = s_cxadc.read_b ? card_count : (card_count > 0 ? 1 : 0);
+    // Every present card is programmed and opened (upstream's model since the
+    // v1.2.8 sync; the fork's live RF B on/off handshake is retired).
+    const int open_count = card_count;
     for (int i = 0; i < CXADC_MAX_CARDS; i++) {
         bool mode = app->settings.cxadc_tenbit_mode_card[i];
         if (i >= card_count) {
@@ -3123,9 +3104,6 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
     // Skip CXADC card programming/open when there are no RF cards (audio-only
     // MISRC Clockgen). tenbit/center-offset sysfs writes would fail and abort.
     if (card_count > 0) {
-        if (!s_cxadc.read_b && card_count > 1) {
-            fprintf(stderr, "[CXADC] RF B off: card 1 not opened\n");
-        }
         if (cxadc_apply_tenbit_modes(app, open_count, s_cxadc.tenbit_mode) != 0) {
             int saved_errno = errno;
             fprintf(stderr, "[CXADC] failed to apply tenbit mode on %d card(s): %s (errno %d)\n",
@@ -3221,6 +3199,11 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
 #endif
     }
 
+#if defined(__APPLE__)
+    if(card_count==2 && !audio_capture_available) {
+        gui_app_set_status(app,gui_cxadc_macos_error());cxadc_close_cards(&s_cxadc);return -1;
+    }
+#endif
     app->is_capturing = true;
     int r = gui_extract_start(app);
     if (r < 0) {
@@ -3241,14 +3224,22 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
 
     (void)gui_audio_start(app, &app->buffers);
 
+#if defined(__APPLE__)
+    if(gui_cxadc_macos_start_cards() || (audio_capture_available && gui_cxadc_macos_audio_start())) {
+        gui_app_set_status(app,gui_cxadc_macos_error());
+        gui_audio_stop(app);
+        if(app->display_thread)gui_display_thread_stop(app->display_thread);
+        gui_extract_stop();app->is_capturing=false;
+        cxadc_close_audio_capture(&s_cxadc);cxadc_close_cards(&s_cxadc);return -1;
+    }
+#endif
     atomic_store(&s_cxadc.running, true);
     // Measured feed-rate check (uses the already-open card fds): corrects
     // card_sample_rate_hz when the sysfs crystal/tenxfsc belief is stale
     // (e.g. a 40 MHz-modded card still reporting the stock 28.636 crystal).
     // Runs before the RF thread starts so the rate readout, resample options
     // and the direct RAW availability check all use the measured truth.
-    // Only the cards this capture opened (open_count): with RF B off, card 1
-    // stays closed and has no fd to probe or align.
+    // Every card this capture opened (open_count).
     if (open_count > 0) {
         for (int i = 0; i < open_count && i < CXADC_MAX_CARDS; i++) {
 #if defined(__APPLE__)
@@ -3271,11 +3262,11 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
     // time, and the RF thread's lockstep preserves that offset for the whole
     // capture (measured 114 ms on 2026-10-06). Re-align both streams to a
     // common content instant before the RF thread starts (2+ cards only).
-    // A card B opened later by gui_cxadc_sync_card_b (RF B turned on while
-    // connected) is not aligned.
-    if (open_count > 1) {
-        cxadc_sync_card_starts(&s_cxadc, open_count);
+#if !defined(__APPLE__)
+    if (card_count > 1) {
+        cxadc_sync_card_starts(&s_cxadc, card_count);
     }
+#endif
     // Publish the final measured rates before any RF write reaches the
     // extraction sideband; initial sysfs rates may have been corrected above.
     atomic_store(&app->rf_source_rate_hz[0], s_cxadc.card_sample_rate_hz[0]);

@@ -149,6 +149,19 @@ static const char *const s_transformed[] = {
     NULL,
 };
 
+/* Keys the fixture carries that the table now writes at the END, not at their
+ * v1.1.8 position: upstream's nine Ingest metadata keys, retired by the fork
+ * (v1.1.9-era to v1.2.7-gdh) and revived at the v1.2.8 sync as rows appended
+ * after every other row. They sit outside the positional comparison and are
+ * checked by key instead: written once, after the fixture's other keys, with
+ * the fixture's value. */
+static const char *const s_reappended[] = {
+    "ingest_project", "ingest_tape_id", "ingest_tape_format", "ingest_tape_size",
+    "ingest_tape_speed", "ingest_tape_condition", "ingest_operator", "ingest_location",
+    "ingest_notes",
+    NULL,
+};
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <fixture.json>\n", argv[0]);
@@ -205,6 +218,7 @@ int main(int argc, char **argv) {
         if (seen) continue;
         const gui_setting_desc_t *d = gui_settings_find(fx[i].key);
         if (!d || (d->flags & GS_LOAD_ONLY)) continue;
+        if (in_list(fx[i].key, s_reappended)) continue;
         expect[nexp++] = fx[i];
     }
     /* The fixture is an OLD settings file, and the build under test may know
@@ -227,6 +241,7 @@ int main(int argc, char **argv) {
         }
     }
     for (size_t i = nexp; same_keys && i < nsv; i++) {
+        if (in_list(sv[i].key, s_reappended)) continue;
         for (size_t j = 0; j < nfx; j++) {
             if (strcmp(fx[j].key, sv[i].key) == 0) {
                 fprintf(stderr, "  key %s is in the fixture but was written after the new keys\n", sv[i].key);
@@ -259,6 +274,37 @@ int main(int argc, char **argv) {
         }
     }
     check(values_kept, "every untransformed value survives load -> save verbatim");
+
+    /* The re-appended keys: each fixture value comes back once, after the
+     * fixture's positional keys, verbatim. */
+    bool reappended_ok = true;
+    for (size_t r = 0; s_reappended[r]; r++) {
+        const char *fixture_value = NULL;
+        for (size_t j = 0; j < nfx; j++)
+            if (strcmp(fx[j].key, s_reappended[r]) == 0) { fixture_value = fx[j].value; break; }
+        size_t at = nsv;
+        for (size_t j = 0; j < nsv; j++)
+            if (strcmp(sv[j].key, s_reappended[r]) == 0) { at = j; break; }
+        if (!gui_settings_find(s_reappended[r])) {
+            fprintf(stderr, "  %s is no longer a table row\n", s_reappended[r]);
+            reappended_ok = false;
+            continue;
+        }
+        if (at == nsv || at < nexp) {
+            fprintf(stderr, "  %s was %s\n", s_reappended[r], at == nsv ? "not written" : "written among the fixture's positional keys");
+            reappended_ok = false;
+            continue;
+        }
+        if (!fixture_value) continue;
+        char decoded[512];
+        const char *saved = sv[at].value;
+        if (gui_settings_find_value(text1, s_reappended[r], decoded, sizeof(decoded), true)) saved = decoded;
+        if (strcmp(fixture_value, saved) != 0) {
+            fprintf(stderr, "  value of %s changed: fixture '%s', saved '%s'\n", s_reappended[r], fixture_value, saved);
+            reappended_ok = false;
+        }
+    }
+    check(reappended_ok, "the re-appended ingest_* keys are written once, at the end, with the fixture's values");
     check(strstr(text1, "\"bogus_future_key\"") == NULL, "an unknown key is not re-emitted");
 
     /* spot checks on the transformed ones */

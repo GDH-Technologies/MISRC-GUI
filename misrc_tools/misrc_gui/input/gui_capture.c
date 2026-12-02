@@ -40,18 +40,36 @@
 #include "../visualization/gui_panel.h"
 #include "../visualization/panel_interface.h"
 #include "../visualization/gui_histogram_panel.h"
+#include "../visualization/gui_vectorscope_panel.h"
+#include "../visualization/gui_wfm_panel.h"
+#include "../visualization/gui_hifi_panel.h"
 #include "../visualization/gui_spectrogram.h"
 #include "../signal/gui_cvbs.h"
 #include "../signal/gui_demod.h"
 #include "../signal/gui_testgen.h"
 #ifdef ENABLE_RTLSDR
 #include "gui_rtlsdr.h"
+#ifdef __ANDROID__
+#include "android_rtlsdr_usb.h"
+#endif
+#endif
+#ifdef __ANDROID__
+#include <pthread.h>
+#include "../ui/gui_ui.h"
+
+extern int android_usb_has_fd(void);
+extern void android_usb_clear_fd(void);
+extern int android_permission_pending(void);
+extern int android_poll_usb_permission_result(int *granted);
+extern int android_request_usb_permission_async(void);
+static void android_poll_capture_transition(gui_app_t *app);
 #endif
 #include "../processing/gui_display_thread.h"
 #include "../output/gui_audio.h"
 #include "../net/gui_net.h"
 #include "../core/gui_capture_meta.h"
 #include "../ui/gui_popup.h"
+#include "../net/gui_monitor_local_save.h"
 #include "../net/gui_monitor_transport.h"
 #include "../net/gui_monitor_audio.h"
 #include "../net/gui_remote_display.h"
@@ -416,20 +434,9 @@ static inline void gui_capture_update_backpressure_counters(gui_app_t *app)
 
 void gui_capture_request_dropout_stop(gui_app_t *app, gui_dropout_reason_t reason)
 {
-    if (!app || !app->settings.stop_on_dropout) return;
-    atomic_store(&app->dropout_stop_reason, (uint32_t)reason);
-    atomic_store(&app->dropout_stop_requested, true);
-}
-
-// Request a capture stop unconditionally, bypassing the stop_on_dropout
-// toggle. Used for frame-level errors that are always dropout-worthy
-// (parser frame-error bursts and persistent missed-frame bursts) so they
-// halt capture even when the user has not enabled stop-on-dropout. Other
-// dropout events (callback gap, device error, backpressure) keep using
-// the gated gui_capture_request_dropout_stop() helper.
-static void gui_capture_force_dropout_stop(gui_app_t *app, gui_dropout_reason_t reason)
-{
     if (!app) return;
+    gui_record_mark_source_loss();
+    if (!app->settings.stop_on_dropout) return;
     atomic_store(&app->dropout_stop_reason, (uint32_t)reason);
     atomic_store(&app->dropout_stop_requested, true);
 }
@@ -441,6 +448,9 @@ static void gui_capture_force_dropout_stop(gui_app_t *app, gui_dropout_reason_t 
 int gui_app_set_sdr_frequency(gui_app_t *app, uint64_t hz)
 {
     if (!app || hz == 0) return -1;
+#if defined(__ANDROID__)
+    if (gui_app_capture_busy() || gui_net_capture_controls_locked(app)) return -1;
+#endif
 #ifdef ENABLE_RTLSDR
     // Today the only SDR backend is RTL-SDR. When a second SDR backend is
     // added, dispatch on the selected device type here (and move the settings
@@ -451,6 +461,71 @@ int gui_app_set_sdr_frequency(gui_app_t *app, uint64_t hz)
     }
 #endif
     (void)hz;
+    return -1;
+}
+
+static bool gui_app_sdr_selected(const gui_app_t *app) {
+#ifdef ENABLE_RTLSDR
+    return app && app->selected_device >= 0 && app->selected_device < app->device_count &&
+           app->devices[app->selected_device].type == DEVICE_TYPE_RTLSDR;
+#else
+    (void)app;
+    return false;
+#endif
+}
+
+int gui_app_sdr_retune_live(gui_app_t *app, uint64_t hz)
+{
+#ifdef ENABLE_RTLSDR
+    if (gui_app_sdr_selected(app)) return gui_rtlsdr_retune_live(app, hz);
+#endif
+    (void)app;
+    (void)hz;
+    return -1;
+}
+
+int gui_app_sdr_gain_step(gui_app_t *app, int dir)
+{
+#ifdef ENABLE_RTLSDR
+    if (gui_app_sdr_selected(app)) return gui_rtlsdr_gain_step(app, dir);
+#endif
+    (void)app;
+    (void)dir;
+    return -1;
+}
+
+int gui_app_set_sdr_rate(gui_app_t *app, uint32_t hz)
+{
+    if (!gui_app_sdr_selected(app) || hz == 0) return -1;
+    if (app->is_recording) {
+        gui_app_set_status(app, "Stop recording before changing the SDR rate");
+        return -1;
+    }
+    if (app->settings.rtlsdr_sample_rate_hz == hz) return 0;
+    app->settings.rtlsdr_sample_rate_hz = hz;
+    gui_settings_save(&app->settings);
+    char msg[64];
+#if defined(__ANDROID__)
+    snprintf(msg, sizeof(msg), "SDR rate %.3f MSPS: reconnect to apply", hz / 1e6);
+#else
+    if (app->is_capturing) {
+        gui_app_stop_capture(app);
+        (void)gui_app_start_capture(app);
+    }
+    snprintf(msg, sizeof(msg), hz > 2560000U ? "SDR rate %.3f MSPS - above 2.56 may drop samples (watch Missed)"
+                                             : "SDR rate %.3f MSPS", hz / 1e6);
+#endif
+    gui_app_set_status(app, msg);
+    return 0;
+}
+
+int gui_app_sdr_set_agc(gui_app_t *app, bool on)
+{
+#ifdef ENABLE_RTLSDR
+    if (gui_app_sdr_selected(app)) return gui_rtlsdr_set_agc(app, on);
+#endif
+    (void)app;
+    (void)on;
     return -1;
 }
 
@@ -568,6 +643,9 @@ static void gui_capture_apply_cxadc_profile(gui_app_t *app, int card_count)
     if (!app) return;
     if (card_count < 1) card_count = 1;
     if (card_count > 2) card_count = 2;
+#if defined(__APPLE__)
+    gui_cxadc_macos_profile(card_count==2);
+#endif
 
     bool changed = false;
     const bool tenbit_mode_a = app->settings.cxadc_tenbit_mode_card[0];
@@ -772,6 +850,7 @@ static void gui_sync_event_cb(void *user_ctx, frame_sync_result_t result,
             }
             atomic_store(&app->stream_synced, false);
             if (was_synced) {
+                gui_record_mark_source_loss();
                 gui_record_log_capture_event(app, "ERROR", "Lost sync to HDMI input stream",
                                              GUI_ERROR_CLASS_SYSTEM, 1);
             }
@@ -779,6 +858,7 @@ static void gui_sync_event_cb(void *user_ctx, frame_sync_result_t result,
             s_capture_missed_burst_reported = false;
             break;
         case FRAME_SYNC_MISSED:
+            gui_record_mark_source_loss();
             atomic_fetch_add(&app->rf_stream_epoch, 1);
             if (misrc_debug_enabled()) {
                 // Match CLI usefulness: include framecounter. Note expected counter isn't directly
@@ -795,12 +875,13 @@ static void gui_sync_event_cb(void *user_ctx, frame_sync_result_t result,
                 atomic_fetch_add(&app->missed_frame_count, 1);
                 s_capture_missed_burst_reported = true;
                 // Log as ERROR (not WARN) so the burst increments
-                // system_error_count + error_count via gui_record_log_capture_event,
-                // and force a dropout stop so missed-frame bursts always halt
-                // capture regardless of the stop_on_dropout toggle.
+                // system_error_count + error_count via gui_record_log_capture_event.
+                // Report-and-continue: the stop request goes through the
+                // stop_on_dropout toggle, so users who disabled stop-on-dropout
+                // keep capturing while the errors stream into the log.
                 gui_record_log_capture_event(app, "ERROR", "Persistent missed-frame burst detected",
                                              GUI_ERROR_CLASS_SYSTEM, 1);
-                gui_capture_force_dropout_stop(app, GUI_DROPOUT_MISSED_FRAME);
+                gui_capture_request_dropout_stop(app, GUI_DROPOUT_MISSED_FRAME);
             }
             break;
         case FRAME_SYNC_ACQUIRED:
@@ -985,12 +1066,12 @@ void gui_capture_callback(void *data_info_ptr) {
             fprintf(stderr, "[CB] %d frame errors, %u frames since last error\n",
                     result.error_count, s_capture_handler.frame_state.frames_since_error);
         }
-        // Frame errors are always dropout-worthy: force a stop regardless of
-        // the stop_on_dropout toggle so parser frame-error bursts always halt
-        // capture (the user explicitly wants frame errors to count and stop).
+        // Frame-error bursts report-and-continue: errors are logged and
+        // counted, and the stop request honors the stop_on_dropout toggle
+        // so users who disabled stop-on-dropout keep capturing.
         // Tolerated CRC-only frames (report_errors == false) are still not
         // counted/dropped, per the MISRC frame-mode tolerated-frame rule.
-        gui_capture_force_dropout_stop(app, GUI_DROPOUT_FRAME_ERROR);
+        gui_capture_request_dropout_stop(app, GUI_DROPOUT_FRAME_ERROR);
         return;  // Discard frame with errors
     }
 
@@ -1015,6 +1096,8 @@ void gui_capture_callback(void *data_info_ptr) {
     buf_out = bufmgr_write_begin(&app->buffers, BUF_CAPTURE_RF, result.stream0_bytes, &s_capture_rf_write_policy);
     gui_capture_update_backpressure_counters(app);
     if (!buf_out) {
+        // This callback discards both RF and its accompanying audio.
+        gui_record_mark_source_loss();
         uint32_t total_drops = atomic_load(&app->rb_drop_count);
         uint32_t delta_drops = (total_drops > s_capture_last_logged_drop_total)
                                  ? (total_drops - s_capture_last_logged_drop_total)
@@ -1118,6 +1201,9 @@ double gui_runtime_time(void) {
 
 // Initialize application
 void gui_app_init(gui_app_t *app) {
+#ifdef __ANDROID__
+    atomic_init(&app->is_capturing, false);
+#endif
     // Initialize panel registry and register all panel types
     // This must happen before any panel state is created
     if (!app->headless_server) {
@@ -1126,9 +1212,11 @@ void gui_app_init(gui_app_t *app) {
         gui_fft_panel_register();
         gui_cvbs_panel_register();
         gui_histogram_panel_register();
-        gui_waterfall_panel_register();
-        gui_spectrograph_panel_register();
+        gui_spectrograph_panel_register();   // Spectro (Waterfall merged in: Dir Vertical)
         gui_demod_panel_register();
+        gui_vectorscope_panel_register();
+        gui_wfm_panel_register();
+        gui_hifi_panel_register();
         gui_preview_panel_register();
     }
 
@@ -1318,6 +1406,9 @@ void gui_app_init(gui_app_t *app) {
     atomic_store(&app->net_connected, false);
     atomic_store(&app->net_error, false);
     atomic_store(&app->net_reenumerate_pending, false);
+#ifdef __ANDROID__
+    atomic_init(&app->net_device_catalogue_generation, 0u);
+#endif
     gui_net_init_globals();
     // Stock loadup is always Local (net_mode is a per-session setting, NOT
     // resumed from saved settings) so a restart never auto-resumes a
@@ -1342,11 +1433,19 @@ void gui_app_init(gui_app_t *app) {
 
 // Cleanup application
 void gui_app_cleanup(gui_app_t *app) {
-    // A pending FLAC preparation owns file resources until its worker exits.
-    // Join it before releasing any application, buffer or panel state.
+#ifdef __ANDROID__
+    gui_app_finish_capture_transitions(app);
+#endif
+    // The private loader owns its paths and readers and cleans up when I/O returns.
     gui_playback_finish_start(app);
 
-    // Stop any active server/client networking first (joins worker/pump threads).
+    // Local Save sends its last writes, closes and COMMIT on the server connection.
+    // Keep that connection alive until the recording finalizer has finished.
+    if (gui_monitor_local_save_recording()) {
+        if (app->is_recording) gui_app_stop_recording(app);
+        gui_record_wait_for_finalize();
+    }
+
     gui_net_stop(app);
     gui_net_cleanup_globals();
 
@@ -1432,8 +1531,11 @@ void gui_app_cleanup(gui_app_t *app) {
 // Enumerate available capture devices
 void gui_app_enumerate_devices(gui_app_t *app) {
     if (!app || gui_playback_is_starting(app)) return;
+#ifdef __ANDROID__
+    if (app->is_capturing || gui_app_capture_busy() || gui_net_transition_busy()) return;
+    atomic_fetch_add(&app->net_device_catalogue_generation, 1u);
+#endif
     app->device_count = 0;
-    fprintf(stderr, "[GUI] enumerate_devices: count=%d\n", app->device_count); //debugging
     // Use shared device enumeration (hsdaoh + simple_capture + optionally FX3)
     misrc_device_list_t devices;
     misrc_device_list_init(&devices);
@@ -1448,8 +1550,13 @@ void gui_app_enumerate_devices(gui_app_t *app) {
     if (count < 0) {
         gui_app_set_status(app, "Device enumeration failed");
         misrc_device_list_free(&devices);
+#ifdef __ANDROID__
+        atomic_fetch_add(&app->net_device_catalogue_generation, 1u);
+#endif
         return;
     }
+
+    fprintf(stderr, "[GUI] enumerate_devices: found %d\n", count); //debugging
 
 #ifdef ENABLE_DDD
     bool ddd_device_added = false;
@@ -1589,8 +1696,16 @@ void gui_app_enumerate_devices(gui_app_t *app) {
     for(int i=0;i<cxadc_card_count && app->device_count<MAX_DEVICES;i++) {
         device_info_t *dst=&app->devices[app->device_count++];
         snprintf(dst->name,sizeof(dst->name),"[CXADC] %s",gui_cxadc_macos_name(i));
-        snprintf(dst->serial,sizeof(dst->serial),"CXADC_MACOS_%d",i);
+        snprintf(dst->serial,sizeof(dst->serial),"CXADC_MACOS_%d_%llx",i,
+                 (unsigned long long)gui_cxadc_macos_registry_id(i));
         dst->type=DEVICE_TYPE_CXADC;dst->index=1;
+    }
+    if(cxadc_card_count>=2 && gui_cxadc_macos_clockgen_available() && app->device_count<MAX_DEVICES) {
+        device_info_t *dst=&app->devices[app->device_count++];
+        snprintf(dst->name,sizeof(dst->name),"[CXADC] CXADC Clockgen");
+        snprintf(dst->serial,sizeof(dst->serial),"CXADC_MACOS_PAIR_%llx_%llx",
+            (unsigned long long)gui_cxadc_macos_registry_id(0),(unsigned long long)gui_cxadc_macos_registry_id(1));
+        dst->type=DEVICE_TYPE_CXADC;dst->index=2;
     }
 #else
     if (cxadc_card_count > 1) {
@@ -1635,6 +1750,7 @@ void gui_app_enumerate_devices(gui_app_t *app) {
             snprintf(dst->serial, sizeof(dst->serial), "%s", rtls[i].serial);
             dst->type = DEVICE_TYPE_RTLSDR;
             dst->index = rtls[i].index;
+            dst->rtlsdr_blog_v4 = rtls[i].blog_v4;
             app->device_count++;
         }
     }
@@ -1669,6 +1785,9 @@ void gui_app_enumerate_devices(gui_app_t *app) {
         snprintf(msg, sizeof(msg), "Found %d device(s)", app->device_count);
         gui_app_set_status(app, msg);
     }
+#ifdef __ANDROID__
+    atomic_fetch_add(&app->net_device_catalogue_generation, 1u);
+#endif
 }
 
 static void gui_capture_flush_upstream_audio_pairs(gui_app_t *app)
@@ -1968,12 +2087,18 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
     if (!app || gui_playback_is_starting(app)) {
         return -1;
     }
+#ifdef __ANDROID__
+    if (gui_net_capture_controls_locked(app)) return -1;
+#endif
     /* M-Server owns the local capture hardware and publishes extracted samples
      * through the independent monitor preview transport. M-Client must not
      * open hardware: queue a command for the verified M-Server instead.
      * Keep Harry's existing Local/Server/Client paths unchanged. */
     if (app->settings.net_mode == GUI_NET_MODE_MONITOR_CLIENT) {
-        gui_net_client_request_start(app);
+        if (!gui_net_client_request_start(app)) {
+            gui_net_set_status(app, "Check the server device list and select a device before starting capture");
+            return -1;
+        }
         gui_net_set_status(app, "Monitor & Remote: requested capture start on Server");
         return 0;
     }
@@ -1999,6 +2124,11 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
     }
 
     device_info_t *dev = &app->devices[app->selected_device];
+#ifdef __ANDROID__
+    /* Do not carry the previous device's pending stop into a new backend. */
+    atomic_store(&app->dropout_stop_reason, GUI_DROPOUT_NONE);
+    atomic_store(&app->dropout_stop_requested, false);
+#endif
     // FLAC preparation commits and resets its stream only after it succeeds.
     if (dev->type != DEVICE_TYPE_PLAYBACK) gui_extract_prepare_stream(app);
     bool use_upstream_backend = (dev->type == DEVICE_TYPE_HSDAOH) && (!app->user_capture_mode_misrc);
@@ -2065,10 +2195,11 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
         // capability flags first so extraction selects the correct A/B path.
         app->capture_backend_upstream = false;
         // The profile runs first: it forces capture_b off for a single card.
-        // With RF B off on a two-card rig, card 1 is never opened, so B is
-        // absent for extraction, display and net clients alike.
+        // Every card is opened and read (upstream's per-card loop since the
+        // v1.2.8 sync), so B is in the stream whenever a second card is;
+        // RF B only decides whether B is recorded.
         gui_capture_apply_cxadc_profile(app, cxadc_cards);
-        app->capture_has_channel_b = (cxadc_cards > 1) && app->settings.capture_b;
+        app->capture_has_channel_b = (cxadc_cards > 1);
         int cxadc_rc = gui_cxadc_start(app, cxadc_cards, false);
         if (cxadc_rc == 0) {
             bool prev_runtime_mode = app->capture_mode_runtime_misrc;
@@ -2160,7 +2291,8 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
         // Open + apply settings (freq/gain/rate/agc/offset) first.
         int r = gui_rtlsdr_open(app, dev->index);
         if (r < 0) {
-            gui_app_set_status(app, "Failed to open RTL-SDR device");
+            gui_app_set_status(app, r == GUI_RTLSDR_VGA_FAILED
+                ? "Failed to set Blog V4 manual VGA" : "Failed to open RTL-SDR device");
             proc_set_priority(PROC_PRIORITY_NORMAL);
             return -1;
         }
@@ -2183,6 +2315,9 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
             }
             gui_capture_hold_power_assertions();
         } else {
+#ifdef __ANDROID__
+            gui_rtlsdr_close(app);
+#endif
             proc_set_priority(PROC_PRIORITY_NORMAL);
         }
         return rtl_rc;
@@ -2629,6 +2764,9 @@ windows_mf_open_hid:
 
 void gui_app_poll_capture_start(gui_app_t *app) {
     if (!app) return;
+#ifdef __ANDROID__
+    android_poll_capture_transition(app);
+#endif
     if (gui_playback_poll_start(app) == 1) {
         gui_capture_hold_power_assertions();
         app->reconnect_pending = false;
@@ -2637,99 +2775,385 @@ void gui_app_poll_capture_start(gui_app_t *app) {
 }
 
 #if defined(__ANDROID__)
-/* Offload gui_app_start_capture() to a worker thread so the render loop stays
- * responsive. hsdaoh_open + start_stream + extraction/display thread spawns can
- * be slow or stall on the Android fd-wrap path; running them on the render
- * thread freezes the UI (the "connect locks up" symptom). The worker sets
- * app->is_capturing / status; the render thread just observes. */
-#include <pthread.h>
-static atomic_int s_capture_starting = 0;
-static atomic_int s_capture_stopping = 0;
-static void *capture_start_thread(void *arg)
-{
-    gui_app_t *app = (gui_app_t *)arg;
-    int rc = gui_app_start_capture(app);
-    if (rc != 0) {
-        fprintf(stderr, "[GUI] Android async capture start failed: rc=%d\n", rc);
-    }
-    atomic_store(&s_capture_starting, 0);
-    return NULL;
-}
-void gui_app_start_capture_async(gui_app_t *app)
-{
-    if (!app) return;
-    if (gui_playback_is_starting(app)) return;
-    if (atomic_load(&s_capture_starting) || atomic_load(&s_capture_stopping)) return;
-    if (app->selected_device >= 0 && app->selected_device < app->device_count &&
-        app->devices[app->selected_device].type == DEVICE_TYPE_PLAYBACK) {
-        // FLAC preparation already has its own worker and UI-thread commit.
-        (void)gui_app_start_capture(app);
-        return;
-    }
-    if (atomic_load(&s_capture_stopping)) {
-        /* stop still in flight; don't start on top of it */
-        return;
-    }
-    if (atomic_exchange(&s_capture_starting, 1) != 0) {
-        /* a start is already in flight; ignore */
-        return;
-    }
-    pthread_t t;
-    if (pthread_create(&t, NULL, capture_start_thread, app) != 0) {
-        atomic_store(&s_capture_starting, 0);
-        /* fallback: run synchronously (may briefly stall UI) */
-        (void)gui_app_start_capture(app);
-    } else {
-        pthread_detach(t);
-        gui_app_set_status(app, "Starting capture...");
-    }
-}
+/* The main thread owns the worker handle, permission intent and device
+ * selection. A worker finishes before another can use or release app state. */
+static pthread_t s_capture_worker;
+static bool s_capture_worker_joinable;
+static atomic_bool s_capture_worker_running;
+static bool s_cancel_usb_start;
+static bool s_stop_after_worker;
+static int s_remote_mode_after_stop = -1;
+static const char *s_capture_stop_status;
+static int s_switch_selection = -1;
+static bool s_switch_persist;
+static bool s_switch_restart;
+static device_info_t s_switch_device;
+#ifdef ENABLE_RTLSDR
+static android_rtlsdr_usb_identity_t s_connected_rtlsdr = {.usb = {.id = -1}};
+static char s_rtlsdr_reconnect_serial[ANDROID_RTL_USB_SERIAL_SIZE];
 
-/* Offload gui_app_stop_capture() as well: hsdaoh_stop_stream/hsdaoh_close on
- * the wrapped Android fd join libusb/libuvc transfer threads and can hang for
- * seconds (or indefinitely) if the device never delivered data. Running stop
- * on the render thread is what froze the app AFTER connect: the watchdog
- * detected "no data for 2s" and called stop_capture synchronously. */
-static void *capture_stop_thread(void *arg)
+bool gui_app_rtlsdr_reconnect_identity(int device_id, android_rtlsdr_usb_identity_t *identity)
 {
-    gui_app_t *app = (gui_app_t *)arg;
-    gui_app_stop_capture(app);
-    atomic_store(&s_capture_stopping, 0);
-    return NULL;
-}
-void gui_app_stop_capture_async(gui_app_t *app)
-{
-    if (!app) return;
-    if (gui_playback_is_starting(app) || gui_playback_is_running(app)) {
-        // Active FLAC context publication and retirement belong to the UI.
-        gui_app_stop_capture(app);
-        return;
-    }
-    if (atomic_load(&s_capture_starting)) {
-        /* start still in flight; let it finish first (watchdog will retry) */
-        return;
-    }
-    if (atomic_exchange(&s_capture_stopping, 1) != 0) {
-        return;  /* stop already in flight */
-    }
-    pthread_t t;
-    if (pthread_create(&t, NULL, capture_stop_thread, app) != 0) {
-        atomic_store(&s_capture_stopping, 0);
-        gui_app_stop_capture(app);  /* fallback: sync */
-    } else {
-        pthread_detach(t);
-        gui_app_set_status(app, "Stopping capture...");
-    }
-}
-int gui_app_capture_busy(void)
-{
-    return atomic_load(&s_capture_starting) || atomic_load(&s_capture_stopping);
+    if (device_id != s_connected_rtlsdr.usb.id) return false;
+    *identity = s_connected_rtlsdr;
+    return true;
 }
 #endif
 
-// Stop capture
-void gui_app_stop_capture(gui_app_t *app) {
+static bool android_capture_usb_pending(void)
+{
+#ifdef ENABLE_RTLSDR
+    if (android_rtlsdr_permission_pending()) return true;
+#endif
+    return android_permission_pending() != 0;
+}
+
+bool gui_app_capture_busy(void)
+{
+    return atomic_load(&s_capture_worker_running) || s_stop_after_worker ||
+           s_switch_selection >= 0 || s_remote_mode_after_stop >= 0 ||
+           android_capture_usb_pending();
+}
+
+static bool android_capture_uses_remote(const gui_app_t *app)
+{
+    return app->settings.net_mode == GUI_NET_MODE_CLIENT ||
+           app->settings.net_mode == GUI_NET_MODE_MONITOR_CLIENT;
+}
+
+static const device_info_t *android_capture_selected(const gui_app_t *app)
+{
+    if (app->selected_device < 0 || app->selected_device >= app->device_count) {
+        return NULL;
+    }
+    return &app->devices[app->selected_device];
+}
+
+static bool android_capture_uses_hsdaoh(const device_info_t *device)
+{
+    return device && (device->type == DEVICE_TYPE_HSDAOH ||
+                      device->type == DEVICE_TYPE_MISRC_CLOCKGEN);
+}
+
+static void android_join_capture_worker(void)
+{
+    if (!s_capture_worker_joinable) return;
+    pthread_join(s_capture_worker, NULL);
+    s_capture_worker_joinable = false;
+}
+
+void gui_app_finish_capture_transitions(gui_app_t *app)
+{
+    s_cancel_usb_start = true;
+    s_stop_after_worker = false;
+    s_switch_selection = -1;
+    s_remote_mode_after_stop = -1;
+#ifdef ENABLE_RTLSDR
+    s_connected_rtlsdr.usb.id = -1;
+    s_rtlsdr_reconnect_serial[0] = '\0';
+#endif
+    android_join_capture_worker();
+
+    /* An exiting RF Client transition may still own the ingest/display
+     * teardown. Join it before touching recording or capture resources. */
+    gui_net_join_transition();
+    atomic_store(&app->net_reenumerate_pending, false);
+    gui_record_cancel_capture_confirmation(app);
+    if (app->is_recording) gui_app_stop_recording(app);
+#ifdef ENABLE_RTLSDR
+    /* Exit stops the backend that owns the USB handle even if the UI
+     * selection or network mode no longer describes that backend. */
+    gui_rtlsdr_stop(app);
+#endif
+}
+
+static void *capture_start_thread(void *arg)
+{
+    if (gui_app_start_capture(arg) != 0) {
+        fprintf(stderr, "[GUI] Android async capture start failed\n");
+    }
+    atomic_store(&s_capture_worker_running, false);
+    return NULL;
+}
+
+static void *capture_stop_thread(void *arg)
+{
+    gui_app_t *app = arg;
+    gui_app_stop_capture(app);
+    /* Callback producers for this device have stopped. Discard late old-source
+     * requests before the main thread is allowed to select a new device. */
+    atomic_store(&app->dropout_stop_reason, GUI_DROPOUT_NONE);
+    atomic_store(&app->dropout_stop_requested, false);
+    if (s_capture_stop_status) gui_app_set_status(app, s_capture_stop_status);
+    atomic_store(&s_capture_worker_running, false);
+    return NULL;
+}
+
+static bool android_spawn_capture_worker(gui_app_t *app,
+                                         void *(*run)(void *), const char *status)
+{
+    if (atomic_load(&s_capture_worker_running)) return false;
+    android_join_capture_worker();
+    gui_app_set_status(app, status);
+    atomic_store(&s_capture_worker_running, true);
+    if (pthread_create(&s_capture_worker, NULL, run, app) != 0) {
+        atomic_store(&s_capture_worker_running, false);
+        gui_app_set_status(app, "Could not start the Android capture worker");
+        return false;
+    }
+    s_capture_worker_joinable = true;
+    return true;
+}
+
+static void android_start_capture_async(gui_app_t *app, const char *expected_serial)
+{
+#ifndef ENABLE_RTLSDR
+    (void)expected_serial;
+#endif
+    if (!app || gui_playback_is_starting(app) || gui_app_capture_busy() ||
+        gui_net_capture_controls_locked(app)) return;
+    if (android_capture_uses_remote(app)) {
+        if (gui_net_is_client(app)) (void)gui_app_start_capture(app);
+        return;
+    }
+    if (app->is_capturing) return;
+    const device_info_t *device = android_capture_selected(app);
+    if (!device) {
+        gui_app_set_status(app, "No capture device selected");
+        return;
+    }
+    if (device->type == DEVICE_TYPE_PLAYBACK) {
+        (void)gui_app_start_capture(app);
+        return;
+    }
+    s_cancel_usb_start = false;
+#ifdef ENABLE_RTLSDR
+    if (device->type == DEVICE_TYPE_RTLSDR) {
+        bool requested = android_rtlsdr_request_permission(device->index);
+        snprintf(s_rtlsdr_reconnect_serial, sizeof(s_rtlsdr_reconnect_serial),
+                 "%s", requested && expected_serial ? expected_serial : "");
+        gui_app_set_status(app, requested ? "Requesting RTL-SDR USB permission..."
+                                          : "RTL-SDR USB permission request failed to start");
+        return;
+    }
+#endif
+    if (android_capture_uses_hsdaoh(device) && !android_usb_has_fd()) {
+        android_usb_clear_fd();
+        bool requested = android_request_usb_permission_async() != 0;
+        gui_app_set_status(app, requested ? "Requesting USB permission..."
+                                          : "USB permission request failed to start");
+        return;
+    }
+    (void)android_spawn_capture_worker(app, capture_start_thread, "Starting capture...");
+}
+
+void gui_app_start_capture_async(gui_app_t *app)
+{
+    android_start_capture_async(app, NULL);
+}
+
+#ifdef ENABLE_RTLSDR
+void gui_app_start_rtlsdr_reconnect_async(gui_app_t *app, const char *expected_serial)
+{
+    if (app && !android_capture_uses_remote(app)) {
+        android_start_capture_async(app, expected_serial);
+    }
+}
+#endif
+
+static void android_stop_capture_async(gui_app_t *app, const char *status, bool keep_selection)
+{
+    if (!app || gui_net_capture_controls_locked(app)) return;
+    s_cancel_usb_start = true;
+    if (!keep_selection) s_switch_selection = -1;
+    s_switch_restart = false;
+    app->reconnect_pending = false;
+    app->reconnect_attempts = 0;
+    if (!android_capture_uses_remote(app)) gui_record_cancel_capture_confirmation(app);
+    if (atomic_load(&s_capture_worker_running)) {
+        s_stop_after_worker = true;
+        return;
+    }
+    if (android_capture_uses_remote(app)) {
+        if (gui_net_is_client(app)) gui_app_stop_capture(app);
+    } else if (gui_playback_is_starting(app) || gui_playback_is_running(app)) {
+        gui_app_stop_capture(app);
+        if (status) gui_app_set_status(app, status);
+    } else if (app->is_capturing) {
+        /* Recording control belongs to the main thread. Complete its stop
+         * handoff before the capture worker can start tearing the backend down. */
+        if (app->is_recording) gui_app_stop_recording(app);
+        s_capture_stop_status = status;
+        (void)android_spawn_capture_worker(app, capture_stop_thread,
+                                          status ? status : "Stopping capture...");
+    }
+}
+
+static void android_stop_local_capture_async(gui_app_t *app, const char *status)
+{
+    if (app && app->settings.net_mode == GUI_NET_MODE_SERVER && !gui_net_capture_controls_locked(app))
+        gui_net_cancel_pending_server_start();
+    android_stop_capture_async(app, status, false);
+}
+
+void gui_app_stop_capture_async(gui_app_t *app)
+{
+    android_stop_local_capture_async(app, NULL);
+}
+
+void gui_app_stop_server_capture_async(gui_app_t *app)
+{
+    android_stop_capture_async(app, NULL, true);
+}
+
+void gui_app_stop_capture_on_dropout_async(gui_app_t *app, const char *status)
+{
+    /* The status is a static reason string, valid through worker teardown. */
+    android_stop_local_capture_async(app, status);
+}
+
+bool gui_app_defer_remote_mode(gui_app_t *app, int mode)
+{
+    if ((mode != GUI_NET_MODE_CLIENT && mode != GUI_NET_MODE_MONITOR_CLIENT) ||
+        android_capture_uses_remote(app)) return false;
+
+    if (app->is_recording || gui_record_is_finalizing()) {
+        gui_app_set_status(app, "Stop recording before switching to a remote mode");
+        return true;
+    }
+
+    app->reconnect_pending = false;
+    app->reconnect_attempts = 0;
+    if (!app->is_capturing) {
+        gui_record_cancel_capture_confirmation(app);
+        return false;
+    }
+
+    /* The old mode and device selection are still needed by local Stop.
+     * Leave both intact until the worker releases the backend. */
+    gui_app_stop_capture_async(app);
+    s_remote_mode_after_stop = mode;
+    return true;
+}
+
+static void android_select_capture_device(gui_app_t *app, int selection, bool persist)
+{
+    app->selected_device = selection;
+    app->reconnect_pending = false;
+    app->reconnect_attempts = 0;
+    gui_ui_sync_capture_mode_state(app);
+    if (persist) {
+        app->settings.device_index = selection;
+        gui_settings_save(&app->settings);
+    }
+}
+
+void gui_app_select_capture_device_async(gui_app_t *app, int selection, bool persist, bool restart)
+{
+    if (!app || android_capture_uses_remote(app) ||
+        selection < 0 || selection >= app->device_count ||
+        selection == app->selected_device) return;
+    if (gui_app_capture_busy() || gui_net_capture_controls_locked(app) ||
+        gui_playback_is_starting(app)) {
+        gui_app_set_status(app, "Device selection is locked while capture changes");
+        return;
+    }
+    if (app->is_recording || gui_record_is_finalizing()) {
+        gui_app_set_status(app, "Stop recording before changing device");
+        return;
+    }
+    if (!app->is_capturing) {
+        android_select_capture_device(app, selection, persist);
+        return;
+    }
+
+    /* Retain the old selection until its backend has finished stopping.
+     * USB refresh and other device switches are deferred during this interval. */
+    android_stop_capture_async(app, NULL, false);
+    s_switch_selection = selection;
+    s_switch_persist = persist;
+    s_switch_restart = restart;
+    s_switch_device = app->devices[selection];
+}
+
+static void android_poll_capture_transition(gui_app_t *app)
+{
+    if (atomic_load(&s_capture_worker_running)) return;
+    android_join_capture_worker();
+    /* Permission results and queued capture actions are consumed once. */
+    if (gui_net_transition_busy()) return;
+    if (s_stop_after_worker) {
+        s_stop_after_worker = false;
+        if (app->is_capturing) {
+            android_stop_capture_async(app, NULL, s_switch_selection >= 0);
+            return;
+        }
+    }
+    if (s_remote_mode_after_stop >= 0) {
+        int mode = s_remote_mode_after_stop;
+        s_remote_mode_after_stop = -1;
+        if (!app->is_capturing) gui_ui_net_mode_apply(app, mode);
+        return;
+    }
+    if (s_switch_selection >= 0) {
+        int selection = s_switch_selection;
+        s_switch_selection = -1;
+        if (!app->is_capturing && !android_capture_uses_remote(app) &&
+            selection < app->device_count) {
+            const device_info_t *device = &app->devices[selection];
+            if (device->type == s_switch_device.type && device->index == s_switch_device.index &&
+                strcmp(device->name, s_switch_device.name) == 0 &&
+                strcmp(device->serial, s_switch_device.serial) == 0) {
+                android_select_capture_device(app, selection, s_switch_persist);
+                if (s_switch_restart) gui_app_start_capture_async(app);
+            } else {
+                gui_app_set_status(app, "Selected capture device changed before reconnect");
+            }
+        }
+    }
+
+    int granted;
+    const device_info_t *selected = android_capture_selected(app);
+    bool can_start = !atomic_load(&s_capture_worker_running) && !app->is_capturing &&
+        !gui_playback_is_starting(app) && !android_capture_uses_remote(app) &&
+        !gui_net_capture_controls_locked(app) && !s_cancel_usb_start;
+#ifdef ENABLE_RTLSDR
+    android_rtlsdr_usb_identity_t identity;
+    if (android_rtlsdr_poll_permission(&identity, &granted) && can_start &&
+        selected && selected->type == DEVICE_TYPE_RTLSDR && selected->index == identity.usb.id) {
+        if (granted && (!s_rtlsdr_reconnect_serial[0] ||
+                        strcmp(s_rtlsdr_reconnect_serial, identity.serial) == 0)) {
+            android_rtlsdr_set_open_identity(&identity);
+            if (android_spawn_capture_worker(app, capture_start_thread, "Starting RTL-SDR capture...")) {
+                s_connected_rtlsdr = identity;
+            }
+        } else {
+            app->reconnect_pending = false;
+            app->reconnect_attempts = 0;
+            gui_app_set_status(app, granted
+                ? "RTL-SDR identity changed. Select a device and connect manually."
+                : "RTL-SDR USB permission denied or device disconnected");
+        }
+    }
+#endif
+    if (android_poll_usb_permission_result(&granted) && can_start &&
+        android_capture_uses_hsdaoh(selected)) {
+        if (granted && android_usb_has_fd()) {
+            (void)android_spawn_capture_worker(app, capture_start_thread, "Starting capture...");
+        } else {
+            app->reconnect_pending = false;
+            app->reconnect_attempts = 0;
+            gui_app_set_status(app, "USB permission denied or no USB capture device found");
+        }
+    }
+}
+#endif
+
+static void gui_app_stop_capture_impl(gui_app_t *app) {
     if (!app) return;
+#ifdef __ANDROID__
+    if (gui_net_capture_controls_locked(app)) return;
+#endif
     if (gui_playback_is_starting(app)) {
         gui_playback_cancel_start(app);
         app->reconnect_pending = false;
@@ -2895,63 +3319,42 @@ void gui_app_stop_capture(gui_app_t *app) {
 // Note: Audio buffer now accessed via app->buffers (buffer_manager)
 // Use BUF_CAPTURE_AUDIO with bufmgr_read_begin/bufmgr_read_end
 
-// A net client records in one of two places, chosen by the client-local
-// net_client_record_local: on the server (the default: Record drives the
-// server's recording) or on this machine, from the RF and audio the server
-// streams. The local file is only as complete as the network feed: /rf drops
-// the oldest data when the link cannot keep up. A local recording that is
-// already running stays in charge until it stops, whatever the setting says.
-static bool gui_app_client_records_here(const gui_app_t *app) {
-    /* Legacy Client only: an M-Client has no /rf feed to record from, and
-     * gui_net_is_client() is true for it since upstream v1.2.7. */
-    return gui_net_is_client(app) &&
-           app->settings.net_mode == GUI_NET_MODE_CLIENT &&
-           (app->is_recording || app->settings.net_client_record_local);
+void gui_app_stop_capture(gui_app_t *app) {
+    if (!app) return;
+    bool was_capturing = app->is_capturing;
+    gui_app_stop_capture_impl(app);
+    if (was_capturing && !app->is_capturing) gui_net_end_capture(app);
 }
 
-// Recording wrappers - delegate to gui_record module
+// Recording wrappers - delegate to gui_record module.
+// A legacy Client records on THIS machine, from the RF and audio the server
+// streams (upstream's model; the fork's record-on-the-server option retired
+// at the v1.2.8 sync). The start/stop is queued: during the UI pass a legacy
+// client's app->settings is the SERVER's copy (the fork's view swap), and
+// gui_record_start() must name files from this machine's own output
+// settings. gui_app_service_local_record_request() runs it after
+// gui_net_client_view_end().
+static bool gui_app_is_legacy_client(const gui_app_t *app) {
+    return gui_net_is_client(app) && app->settings.net_mode == GUI_NET_MODE_CLIENT;
+}
+
 int gui_app_start_recording(gui_app_t *app) {
-    if (gui_app_client_records_here(app)) {
-        // Queued: during the UI pass app->settings is the SERVER's copy, and
-        // gui_record_start() must name files from this machine's own output
-        // settings. gui_app_service_local_record_request() runs it after
-        // gui_net_client_view_end().
-        app->net_local_record_request = 1;
-        return 0;
+#ifdef __ANDROID__
+    if (gui_app_capture_busy() || gui_net_capture_controls_locked(app)) {
+        gui_app_set_status(app, "Wait for capture to finish changing before recording");
+        return RECORD_ERROR;
     }
-    // Client mode: forward record-on to the server (master controls recording).
-    if (gui_net_is_client(app)) {
-        // A linked seat must not start a recording whose files it does not
-        // write: the server records with its OWN capture metadata, so the
-        // link would silently not reach the files.
-        const gui_capture_meta_t *meta = gui_capture_meta_get();
-        if (meta->linked) {
-            static char refusal[GUI_META_NAME_CAP * 2 + GUI_META_ID_CAP + 320];
-            snprintf(refusal, sizeof(refusal),
-                     "This seat is linked to %s \xC2\xB7 %s (%s) but records on the server - "
-                     "the server's files would not carry the link.\n\n"
-                     "Turn on Record locally, or launch the capture on the server.",
-                     meta->client_name, meta->display_name, meta->asset_id);
-            gui_popup_info("Recording not started", refusal);
-            gui_net_set_status(app, "Linked seat records on the server: not started");
-            return 0;
-        }
-        gui_net_client_request_record(app, true);
-        gui_net_set_status(app, "Requested record start on server");
+#endif
+    if (gui_app_is_legacy_client(app)) {
+        app->net_local_record_request = 1;
         return 0;
     }
     return gui_record_start(app);
 }
 
 void gui_app_stop_recording(gui_app_t *app) {
-    if (gui_app_client_records_here(app)) {
+    if (gui_app_is_legacy_client(app)) {
         app->net_local_record_request = -1;
-        return;
-    }
-    // Client mode: forward record-off to the server.
-    if (gui_net_is_client(app)) {
-        gui_net_client_request_record(app, false);
-        gui_net_set_status(app, "Requested record stop on server");
         return;
     }
     gui_record_stop(app);
@@ -2980,8 +3383,7 @@ bool gui_app_effective_recording(const gui_app_t *app) {
     if (!app) return false;
     int m_state = gui_app_monitor_client_peer_state(app);
     if (m_state >= 0) return m_state == 2;
-    if (gui_app_client_records_here(app)) return app->is_recording;
-    if (gui_net_is_client(app)) return gui_net_client_peer_recording(app);
+    /* A legacy client records here, so its own is_recording is the answer. */
     return app->is_recording;
 }
 
@@ -3064,7 +3466,8 @@ float gui_app_level_autostop_vpp(const gui_app_t *app)
 static void update_vu_direction(float *level, float *peak, float *peak_hold_time,
                                  float target, float dt) {
     // Fast attack, slow release
-    if (target > *level) {
+    // After a long frame, release only as far as the target.
+    if (target > *level || dt >= VU_RELEASE_TIME) {
         *level = target;
     } else {
         *level += (target - *level) * dt / VU_RELEASE_TIME;
@@ -3234,18 +3637,4 @@ bool gui_capture_device_timeout(gui_app_t *app, uint32_t timeout_ms) {
     }
 
     return (now - last_cb) > timeout_ms;
-}
-
-void gui_capture_service_channel_b(gui_app_t *app)
-{
-    if (!app || !app->is_capturing || !gui_cxadc_has_card_b()) return;
-    // capture_b is locked while recording; never move card 1 under a file.
-    if (app->is_recording) return;
-    if (gui_cxadc_sync_card_b(app, app->settings.capture_b) != 0) {
-        app->settings.capture_b = false;
-        app->settings.enable_resample_b = false;
-        gui_settings_save(&app->settings);
-        gui_app_set_status(app, "CXADC card 1 could not be opened; RF B turned off");
-    }
-    app->capture_has_channel_b = gui_cxadc_card_b_reading();
 }
