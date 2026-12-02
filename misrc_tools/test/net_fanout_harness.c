@@ -2,8 +2,9 @@
  * net_fanout_harness.c - drives misrc_gui/net/gui_net_fanout.c the way the
  * /rf and /baseband handlers do (one producer, subscribers reading into a
  * 64 KB buffer with a timeout) and measures what comes out: bytes produced vs
- * delivered vs dropped, ordering, wake-up latency, memory held, and the
- * shutdown hand-off.
+ * delivered vs dropped, ordering, wake-up latency, memory held, the shutdown
+ * hand-off, and capture boundaries (what each subscriber gets around
+ * net_fanout_end_capture(), and the capture id it is told).
  *
  * Build and run (ci_guard_tests.py "net fanout runtime" does exactly this):
  *
@@ -122,7 +123,7 @@ static void test_ordered_delivery_no_replay(void) {
     net_fanout_t f;
     net_fanout_sub_t s;
     uint8_t buf[4096];
-    net_fanout_init(&f, 0);
+    net_fanout_init(&f, 0, 1);
     net_fanout_subscribe(&f, &s);
     for (uint8_t k = 1; k <= 5; k++) push_tagged(&f, k, 16);
     size_t total = drain(&s, buf, sizeof(buf), 0);
@@ -138,7 +139,7 @@ static void test_queued_data_read_without_waiting(void) {
     net_fanout_t f;
     net_fanout_sub_t s;
     uint8_t buf[64 * KIB];
-    net_fanout_init(&f, 0);
+    net_fanout_init(&f, 0, 1);
     net_fanout_subscribe(&f, &s);
     for (uint8_t k = 1; k <= 3; k++) push_tagged(&f, k, 16);
     uint64_t t0 = now_ms();
@@ -157,7 +158,7 @@ static void test_push_wakes_blocked_reader_promptly(void) {
     net_fanout_t f;
     net_fanout_sub_t s;
     uint8_t buf[64 * KIB];
-    net_fanout_init(&f, 0);
+    net_fanout_init(&f, 0, 1);
     net_fanout_subscribe(&f, &s);
     single_read_t r = { &s, buf, sizeof(buf), 2000, 0, 0 };
     pthread_t t;
@@ -177,7 +178,7 @@ static void test_no_replay_when_reader_waits_between_pushes(void) {
     net_fanout_t f;
     net_fanout_sub_t s;
     uint8_t buf[4096];
-    net_fanout_init(&f, 0);
+    net_fanout_init(&f, 0, 1);
     net_fanout_subscribe(&f, &s);
     drain_thread_t d = { &s, buf, sizeof(buf), 300, 0 };
     pthread_t t;
@@ -200,7 +201,7 @@ static void test_keeping_up_consumer_holds_no_memory(void) {
     net_fanout_t f;
     net_fanout_sub_t s;
     uint8_t *out = (uint8_t *)malloc(64 * KIB);
-    net_fanout_init(&f, 0);
+    net_fanout_init(&f, 0, 1);
     net_fanout_subscribe(&f, &s);
     size_t got = 0;
     for (int i = 0; i < 1000; i++) {
@@ -229,7 +230,7 @@ static void test_slow_consumer_drops_oldest_with_exact_accounting(void) {
     net_fanout_sub_t s;
     uint8_t *tmp = (uint8_t *)malloc(chunk);
     uint8_t *out = (uint8_t *)malloc(count * chunk);
-    net_fanout_init(&f, 1 * MIB);
+    net_fanout_init(&f, 1 * MIB, 1);
     net_fanout_subscribe(&f, &s);
     for (uint32_t k = 0; k < count; k++) {
         memset(tmp, (int)(k & 0xFF), chunk);
@@ -269,7 +270,7 @@ static void test_two_subscribers_independent(void) {
     net_fanout_t f;
     net_fanout_sub_t a, b;
     uint8_t ba[4096], bb[4096];
-    net_fanout_init(&f, 0);
+    net_fanout_init(&f, 0, 1);
     net_fanout_subscribe(&f, &a);
     net_fanout_subscribe(&f, &b);
     for (uint8_t k = 1; k <= 3; k++) push_tagged(&f, k, 16);
@@ -299,7 +300,7 @@ static void test_subscriber_starts_at_live_edge(void) {
     net_fanout_t f;
     net_fanout_sub_t a, b;
     uint8_t ba[4096], bb[4096];
-    net_fanout_init(&f, 0);
+    net_fanout_init(&f, 0, 1);
     for (uint8_t k = 1; k <= 3; k++) push_tagged(&f, k, 16);
     size_t held_no_subs = 0;
     net_fanout_stats(&f, &held_no_subs, NULL, NULL);
@@ -326,7 +327,7 @@ static void test_shutdown_wakes_blocked_reader_with_eof(void) {
     net_fanout_t f;
     net_fanout_sub_t s;
     uint8_t buf[64 * KIB];
-    net_fanout_init(&f, 0);
+    net_fanout_init(&f, 0, 1);
     net_fanout_subscribe(&f, &s);
     single_read_t r = { &s, buf, sizeof(buf), 5000, 0, 0 };
     pthread_t t;
@@ -339,6 +340,137 @@ static void test_shutdown_wakes_blocked_reader_with_eof(void) {
            "blocked read(timeout 5000 ms) returned %d after %" PRIu64 " ms (shutdown at 50 ms; want -1), "
            "next read returned %d (want -1)",
            r.n, r.dt_ms, again);
+    net_fanout_unsubscribe(&s);
+    net_fanout_destroy(&f);
+}
+
+/* ---- Capture boundaries (upstream v1.2.8's X-MISRC-Capture-Id contract) -- */
+
+/* A subscriber keeps exactly what was pushed before end_capture(), then reads
+ * EOF; a push after the end, with no subscriber left in the new capture,
+ * allocates nothing. */
+static void test_capture_end_drains_then_eof(void) {
+    net_fanout_t f;
+    net_fanout_sub_t s;
+    uint8_t buf[4096];
+    net_fanout_init(&f, 0, 100);
+    uint64_t id = net_fanout_subscribe(&f, &s);
+    push_tagged(&f, 1, 16);
+    push_tagged(&f, 2, 16);
+    net_fanout_end_capture(&f, 200);
+    push_tagged(&f, 3, 16);
+    uint64_t pushed = 0;
+    net_fanout_stats(&f, NULL, NULL, &pushed);
+    size_t total = drain(&s, buf, sizeof(buf), 0);
+    int eof = net_fanout_read(&s, buf, sizeof(buf), 1000);
+    size_t held = 0;
+    net_fanout_stats(&f, &held, NULL, NULL);
+    uint64_t next_id = net_fanout_capture_id(&f);
+    bool ok = id == 100 && total == 32 && tags_in_order(buf, 32, 16, 1) && eof == -1 &&
+              pushed == 32 && held == 0 && next_id == 200 && net_fanout_sub_ended(&s);
+    report(ok, __func__,
+           "subscribed as capture %" PRIu64 " (want 100); drained %zu of the 32 pre-end bytes, then read "
+           "returned %d (want -1); stream bytes after a post-end push %" PRIu64 " (want 32, nothing "
+           "allocated); queue at end %zu chunk(s); next capture id %" PRIu64 " (want 200)",
+           id, total, eof, pushed, held, next_id);
+    net_fanout_unsubscribe(&s);
+    net_fanout_destroy(&f);
+}
+
+/* A subscriber that joins after the end gets the new id and only the new
+ * capture's bytes; the old one gets only the old capture's. */
+static void test_subscriber_after_end_gets_new_capture(void) {
+    net_fanout_t f;
+    net_fanout_sub_t a, b;
+    uint8_t ba[4096], bb[4096];
+    net_fanout_init(&f, 0, 100);
+    uint64_t ida = net_fanout_subscribe(&f, &a);
+    push_tagged(&f, 1, 16);
+    net_fanout_end_capture(&f, 200);
+    uint64_t idb = net_fanout_subscribe(&f, &b);
+    push_tagged(&f, 2, 16);
+    push_tagged(&f, 3, 16);
+    size_t nb = drain(&b, bb, sizeof(bb), 0);
+    size_t na = drain(&a, ba, sizeof(ba), 0);
+    int eof_a = net_fanout_read(&a, ba, sizeof(ba), 0);
+    int idle_b = net_fanout_read(&b, bb + nb, sizeof(bb) - nb, 0);
+    bool ok = ida == 100 && idb == 200 && na == 16 && ba[0] == 1 && eof_a == -1 &&
+              nb == 32 && tags_in_order(bb, 32, 16, 2) && idle_b == 0;
+    report(ok, __func__,
+           "old subscriber (capture %" PRIu64 ") got %zu bytes (want 16, tag 1) then %d (want -1); "
+           "new subscriber (capture %" PRIu64 ", want 200) got %zu bytes (want 32, tags 2..3) and "
+           "stays open (read %d, want 0)",
+           ida, na, eof_a, idb, nb, idle_b);
+    net_fanout_unsubscribe(&a);
+    net_fanout_unsubscribe(&b);
+    net_fanout_destroy(&f);
+}
+
+/* end_capture() wakes a reader blocked on an idle feed with EOF, so the
+ * handler closes that stream promptly instead of after its read timeout. */
+static void test_capture_end_wakes_blocked_reader(void) {
+    net_fanout_t f;
+    net_fanout_sub_t s;
+    uint8_t buf[64 * KIB];
+    net_fanout_init(&f, 0, 100);
+    net_fanout_subscribe(&f, &s);
+    single_read_t r = { &s, buf, sizeof(buf), 5000, 0, 0 };
+    pthread_t t;
+    pthread_create(&t, NULL, single_read_main, &r);
+    sleep_ms(50);
+    net_fanout_end_capture(&f, 200);
+    pthread_join(t, NULL);
+    report(r.n == -1 && r.dt_ms < 1000, __func__,
+           "blocked read(timeout 5000 ms) returned %d after %" PRIu64 " ms (capture ended at 50 ms; want -1)",
+           r.n, r.dt_ms);
+    net_fanout_unsubscribe(&s);
+    net_fanout_destroy(&f);
+}
+
+/* A subscriber that fell behind past its capture's end: the queue trims its
+ * old bytes for the new capture's reader, and it accounts as dropped only the
+ * bytes of its own capture before reading EOF. */
+static void test_slow_subscriber_trimmed_past_capture_end(void) {
+    const size_t chunk = 16 * KIB;
+    net_fanout_t f;
+    net_fanout_sub_t a, b;
+    uint8_t *buf = (uint8_t *)malloc(4 * MIB);
+    net_fanout_init(&f, 1 * MIB, 100);
+    net_fanout_subscribe(&f, &a);
+    for (int k = 0; k < 128; k++) push_tagged(&f, 1, chunk);      /* 2 MiB, capture 100 */
+    net_fanout_end_capture(&f, 200);
+    net_fanout_subscribe(&f, &b);
+    for (int k = 0; k < 128; k++) push_tagged(&f, 2, chunk);      /* 2 MiB, capture 200 */
+    size_t na = drain(&a, buf, 4 * MIB, 0);
+    int eof = net_fanout_read(&a, buf, 4 * MIB, 0);
+    uint64_t delivered = 0, dropped = 0;
+    net_fanout_sub_stats(&a, &delivered, &dropped, NULL);
+    bool only_old = true;
+    for (size_t i = 0; i < na; i++) if (buf[i] != 1) { only_old = false; break; }
+    size_t nb = drain(&b, buf, 4 * MIB, 0);
+    bool ok = only_old && eof == -1 && delivered + dropped == 2 * MIB && nb > 0 && nb <= 1 * MIB;
+    report(ok, __func__,
+           "ended subscriber delivered %" PRIu64 " + dropped %" PRIu64 " = %" PRIu64 " (want its capture's "
+           "2 MiB exactly)%s, then read %d (want -1); new-capture reader got %zu bytes (budget 1 MiB)",
+           delivered, dropped, delivered + dropped, only_old ? "" : " WITH NEW-CAPTURE BYTES", eof, nb);
+    net_fanout_unsubscribe(&a);
+    net_fanout_unsubscribe(&b);
+    net_fanout_destroy(&f);
+    free(buf);
+}
+
+/* subscribe() after shutdown returns no capture id, so the handler sends no
+ * stream header at all. */
+static void test_subscribe_after_shutdown_returns_no_id(void) {
+    net_fanout_t f;
+    net_fanout_sub_t s;
+    uint8_t buf[16];
+    net_fanout_init(&f, 0, 100);
+    net_fanout_shutdown(&f);
+    uint64_t id = net_fanout_subscribe(&f, &s);
+    int n = net_fanout_read(&s, buf, sizeof(buf), 0);
+    report(id == 0 && n == -1, __func__,
+           "subscribe after shutdown returned capture %" PRIu64 " (want 0), read %d (want -1)", id, n);
     net_fanout_unsubscribe(&s);
     net_fanout_destroy(&f);
 }
@@ -411,7 +543,7 @@ static void *consumer_main(void *arg) {
 static void test_stress_producer_consumer(void) {
     net_fanout_t f;
     net_fanout_sub_t s;
-    net_fanout_init(&f, 4 * MIB);
+    net_fanout_init(&f, 4 * MIB, 1);
     net_fanout_subscribe(&f, &s);
     producer_t p = { &f, 0, 3000, 0 };
     consumer_t c = { &s, &p, 0, 0, 0 };
@@ -448,6 +580,11 @@ int main(void) {
     test_two_subscribers_independent();
     test_subscriber_starts_at_live_edge();
     test_shutdown_wakes_blocked_reader_with_eof();
+    test_capture_end_drains_then_eof();
+    test_subscriber_after_end_gets_new_capture();
+    test_capture_end_wakes_blocked_reader();
+    test_slow_subscriber_trimmed_past_capture_end();
+    test_subscribe_after_shutdown_returns_no_id();
     test_stress_producer_consumer();
     printf("%d check(s) failed\n", g_failed);
     return g_failed > 255 ? 255 : g_failed;

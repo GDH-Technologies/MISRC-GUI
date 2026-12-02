@@ -49,6 +49,11 @@ void gui_record_check_popup(gui_app_t *app);
 const char *gui_record_pending_message(void);
 void gui_record_resolve_pending(gui_app_t *app, bool confirm);
 
+// GDH net server: the process-wide capture source-loss count
+// (gui_record_mark_source_loss), recording or not. The server compares it
+// across a capture to tell legacy clients whether that capture lost data.
+uint64_t gui_record_source_loss_count(void);
+
 // GDH fork (output/gui_record_gdh.c): headless modes and selftests.
 // --headless-record: the Simulated device straight to files, no window.
 int gui_record_auto_record_main(const char *out_dir, int seconds, bool with_video,

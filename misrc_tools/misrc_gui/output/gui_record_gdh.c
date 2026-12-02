@@ -797,6 +797,12 @@ static void gui_record_gdh_finished(const gui_record_gdh_end_t *end) {
     }
 }
 
+/* Net server: upstream's capture source-loss counter (gui_record.c), read so
+ * a capture end can be reported to legacy clients as lost or clean. */
+uint64_t gui_record_source_loss_count(void) {
+    return (uint64_t)atomic_load(&s_capture_source_loss_count);
+}
+
 
 /* ---- headless modes and selftests (ported from the fork's record path) ---- */
 /* Harnesses that compile gui_record.c on its own define

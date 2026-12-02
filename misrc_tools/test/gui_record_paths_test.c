@@ -1286,6 +1286,9 @@ static void check_receiver_stage_pinning(const char *directory, bool collision) 
 #endif
 
 bool gui_net_client_wav_ready(const gui_app_t *app) { (void)app; return true; }
+/* GDH: no server-ended capture in this harness, so upstream's client
+ * source-loss checks keep their meaning. */
+bool gui_net_client_capture_ended_clean(const gui_app_t *app) { (void)app; return false; }
 
 static void check_physical_audio_source_loss(gui_app_t *app) {
     gui_record_output_targets_t targets = {0};
