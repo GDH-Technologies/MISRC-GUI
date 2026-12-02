@@ -52,104 +52,71 @@ python3 ~/.claude/skills/sync-fork/preflight.py --base origin/main --target <ref
   --fork-only 'misrc_tools/misrc_gui/output/gui_video_record.*' --fork-only 'misrc_tools/misrc_gui/visualization/gui_preview_panel.*'
 ```
 
-## Invariants: where the fork's side wins, or both sides are kept
+## Invariants: upstream first, and the few places the fork's side wins
 
-- **Settings.** The fork's descriptor table replaced upstream's hand-written struct and
-  load/save. On `gui_app.h` and `gui_settings.c`, take the fork's side, then port every new
-  upstream field: add it to `gui_settings.h`, give it a default, and APPEND a row to
-  `gui_settings_table.c`, since row order is the file's write order. Use `GS_LOCAL` if the
-  field describes this machine, and add it to the guard's `SETTINGS_CLIENT_LOCAL_KEYS`.
-  Legacy keys become `GS_LOAD_ONLY` alias rows placed before the new row; migrations
-  become hooks. The v1.1.8 key list never loses a key.
-  Watch for a changed **default**, not just a new field: upstream edits
-  `gui_settings_init_defaults` in `gui_settings.c`, the fork's copy of that function lives
-  in `gui_settings_table.c`, and taking the fork's side of the file drops the change with
-  no marker. Diff that one file across the incoming range and port every changed default
-  deliberately -- the v1.2.1 sync's FLAC level 8 / threads 8 arrived this way.
-- **Net record model.** A client records on the server unless `net_client_record_local` is
-  on (`58bf460`, a follow-on commit to the v1.2.0 merge). Upstream changes to
-  `gui_app_start/stop_recording` or `gui_app_effective_recording` do not replace this.
-  `check_record_parity` guards it.
-- **Net server.** The published snapshot goes out before the listener starts (`b407a5c`).
-  HTTP threads read only published copies, and `/set` is applied on the main thread.
-- **FLAC finalize.** Keep the fork's `gui_record` finalize, and resolve only
-  `flac_writer.c` toward upstream (see `.claude/CLAUDE.md`).
-- **`gui_stats_layout_harness.c`.** The panel-name stub keeps the fork's `"Preview"` entry
-  and its table-size bound.
-- **Recording locks.** Keep the ones from upstream v1.2.0; a fork change must not drop
-  them: `gui_record_cleanup()` before `bufmgr_cleanup()`, and Disconnect, Space and the
-  mode toggle refused while recording or finalizing.
-- **No record start while finalizing.** Since 2026-10-02 the fork matches upstream again:
-  `gui_record_start()` refuses while `gui_record_is_finalizing()`. Keep the fork's
-  decoupled finalize thread and its "Saving..." idle label; do not take upstream's
-  button-click gate as a second copy. `check_record_start_refuses_while_finalizing`
-  guards it.
-- **RAW sample encoding.** Upstream's since the v1.2.4 sync: direct CXADC passthrough
-  `.u8`/`.u16`, converted signed `.s8`/`.s16`; `convert_i16_to_raw_bytes` resolves toward
-  upstream. Any upstream RAW-naming change goes into both auto-namers (the table's
-  `raw_ext_for_bits` is the load-time preview); `--video-name-test` catches drift.
-- **Direct RAW on the session.** Upstream's direct tap callbacks are global; the fork's
-  record state is per session. Keep the callbacks' `user` = the `gui_record_session_t`
-  (the direct writer drains after `s_active` is cleared), the finalize copy of the direct
-  byte totals into `ses->acc_raw`, and the producer-gate handshake ahead of
-  `gui_record_stop`'s no-session branch.
-- **Ordered record FIFO (fork-only, 2026-10-22).** Upstream's record path spills one block
-  at a time and retries the ring on the next, which reorders RF under backpressure (1998
-  Christmas Gift, Martin Luther 1953). The fork replaces it end to end:
-  `output/gui_record_fifo.{c,h}` (record ring first, a spill file on a LOCAL disk for
-  overflow, a segment log for order), `gui_record_sink.{c,h}` (RAW hold-and-retry),
-  extraction and the direct tap push through one producer gate, and every writer reads only
-  its FIFO. Resolve `gui_record.c`'s writers, start/stop/finalize, the spill code,
-  `gui_extract.c`'s record block and `gui_record_direct.{c,h}` toward the fork; port any
-  upstream change in those areas by hand. `common/ringbuffer.c` keeps the fork's grow-only
-  counters (upstream's rebase can drop a commit at a wrap) and `common/flac_writer.c` its
-  `samples_committed`/`last_write_errno`. The capture side never touches the output
-  filesystem: free space and the capture log go through the per-session record monitor
-  thread. Guards: `record FIFO contract`, `record FIFO runtime`,
-  `record order selftest (post-build)`.
-- **CXADC RF B.** The fork's RF B on/off handshake (`b_enabled`/`b_active`, card 1 closed
-  while off) stays; upstream's RF-thread changes key card B on `read_b`, and probes/sync run
-  over `open_count`, not `card_count`.
-- **`--headless-record`.** The fork's Simulated-device recorder; upstream owns
-  `--auto-record`.
-- **`ci_guard_tests.py`.** Both sides append guards. Keep both, upstream's first.
-- **Settings format 2 and `gui_settings.c`.** Since v1.2.6 the table writes and reads
-  upstream's format 2 (version key first, escaped strings, oversize loads empty). On
-  `gui_settings.c`, take the fork's table-driven load/save/defaults but upstream's path
-  helpers, settings/desktop path lookup and pickers. Diff upstream's
+Since the v1.2.8 sync (Reece, 2026-12-01) the default is **upstream's side** wherever upstream
+has an equivalent. Resolve each conflict BLOCK toward upstream unless it is one of the kept
+fork features below; fork hunks that merge cleanly stay. Do not re-defend a retired divergence
+(the ordered record FIFO, the grow-only ring counters, the CXADC RF B live toggle, client
+records on the server, the pre-adopted WAV API, the Local Save refusal) without asking Reece.
+
+Kept fork features (their conflicts resolve toward the fork, then re-check against upstream):
+
+- **Settings descriptor table.** The fork's net server is built on it, so on `gui_app.h` and
+  `gui_settings.c` take the fork's side of the struct and the load/save/defaults, and port
+  every new upstream field: add it to `gui_settings.h`, give it a default, and APPEND a row to
+  `gui_settings_table.c` (row order is write order). `GS_LOCAL` if the field describes this
+  machine, and add it to the guard's `SETTINGS_CLIENT_LOCAL_KEYS`. Diff upstream's
   `gui_settings_init_defaults`, `sanitize_tag` and `gui_settings_refresh_auto_names` across
-  the range: each has a copy in the table that a taken fork side silently leaves behind.
-- **Adapted upstream tests.** `gui_settings_paths_test.c` (also includes the table, a
-  `find_value` shim, `output_base_name` for the shadow check) and `gui_record_paths_test.c`
-  (the fork's finalize, true `total_samples`) keep their fork hunks; `gui_record_paths_test`
-  links `common/flac_writer.c`.
-- **Playback thread priority.** The main playback thread stays `THRD_PRIORITY_ABOVE`, both
-  its `thrd_create_with_priority` and its own `thrd_set_priority`; upstream writes CRITICAL.
-- **Retired metadata window.** Upstream code that reads `s_metadata_window_open` uses
-  `gui_capture_meta_panel_is_open()` on the fork (a compile error, not a marker).
-- **Monitor & Remote (v1.2.7).** `gui_net_is_client()` is true for the M-Client (mode 4):
-  every fork legacy-client path stays gated on `net_mode == GUI_NET_MODE_CLIENT`
-  (`gui_ui_legacy_client`, `gui_app_client_records_here`); upstream code that calls a
-  `gui_net_client_peer_*` reader inside an `is_client` branch needs the same gate.
-  `gui_net_request_apply_mode` stays synchronous on the main thread; Local Save stays
-  refused by the server; `gui_monitor_settings.c`'s allow-list never carries `ingest_*`.
-  Upstream's `gui_net_tap_rf/audio` calls stay out (the fork's buffer-manager write tap and
-  `gui_net_fanout.c` own `/rf` + `/baseband`); a monitor tap upstream reaches through them
-  is called directly.
-- **Self-update (v1.2.7).** `gui_updater_install_asset` keeps the GDH refusal of any
-  non-loopback asset; resolve the rest of `gui_updater.c` toward upstream.
-- **UI scale in overlay rows.** The fork draws the whole Clay pass inside one
-  `rlScalef(ui_scale)`; upstream's waveform overlay rows keep re-adding a `1/scale`
-  (`to_logical_w`) conversion on measured text. Remove it (guard "channel gear clears the
-  panel labels").
+  the range for changed defaults: a taken fork side drops them silently (FLAC 8/8 in v1.2.1,
+  `rtlsdr_gain_mode` 1 / `rtlsdr_agc` false in v1.2.8). Ranged ints use `GS_RANGE_HOOK`
+  (non-integers keep the default, as upstream's `gui_settings_paths_test` checks). Path
+  helpers and pickers resolve toward upstream. The nine `ingest_*` keys are rows again.
+- **Net server** (`gui_net.c`): keep the fork's `/settings`, `/set` on the main thread, the
+  client settings view, the published snapshot (before the listener starts), the fanout +
+  buffer-manager write tap feeding `/rf` + `/baseband` from every backend, `--net-serve`,
+  `--net-client-probe`, `/device` before `/start` (5a92062). Take upstream's client side:
+  the client record model (records locally; queued through
+  `gui_app_service_local_record_request` because of the view swap), capture boundaries,
+  `rf_stream_ended`, stream revocation, the monitor transport. Drop upstream's
+  `gui_net_tap_rf/audio` and its capture-tap pointer; `gui_net_end_capture` stays a no-op
+  until the fanout carries capture ids. Seams to re-check after resolving: a fork function
+  whose closing brace was the shared one (add it back), and upstream code that reads values
+  the fork's `client_apply_stats` parses (read them back from the atomics).
+- **Record path**: upstream's `gui_record.c` + the fork's `gui_record_gdh.c` (#included).
+  Keep the `gui_record_gdh_*` hook calls and the GDH hunks: the LOCAL spill dir in the spill
+  open, the true STREAMINFO count in `gui_record_finalize_flac_metadata`, Video + Captions in
+  `gui_record_check_output_paths` (extra slots after the WAV slice), the pending-prompt API,
+  the video/caption names in `gui_record_apply_auto_names`, the video bytes in the disk guard.
+  `common/flac_writer.c` keeps `initial_tags` / `finalize_streaminfo` / `embed_tags` /
+  `samples_committed` and the worker-priority wrapper. Upstream's test
+  `gui_record_paths_test.c` keeps the fork's `total_samples == 8000`, defines
+  `GUI_RECORD_GDH_NO_HEADLESS` and links `test/gui_record_gdh_stub.c`.
+- **Panels**: the fork's Preview view is LAST in the picker (`panel_view_menu_order`) and
+  after upstream's ids in the enum; `gui_panel.c`, `panel_registry.c` `s_prof_names` and the
+  stats harness list it last. Per-pane source (`left_source`/`right_source`) is threaded
+  through upstream's pop-out slot rendering (`render_single_panel(app, row, side, data_ch, ...)`).
+- **Metadata**: upstream's Ingest window/keys/log block AND the fork's capture metadata
+  (renamed "Asset" in PR B). Both log blocks are written; they never read each other.
+- **Kept small hunks in upstream code**: priority clamp + I/O priority (`threading.h`, the
+  extraction/audio/writer threads, display/playback at ABOVE), `capture_ab_swap_invert` for
+  off-main-thread swap reads, the CLI's true FLAC count (`misrc_capture.c`), the updater's
+  refusal of non-loopback assets, the UI-scale fix (no `to_logical_w` division inside
+  `rlScalef`; upstream re-adds it in new overlay code every release), the window
+  class/Wayland setup, the UI zoom (`ui_zoom_percent`).
+- **`ci_guard_tests.py`**: upstream's checks first, then the fork's. A fork guard that reads
+  `gui_record.c` goes through `read_record_c()` (both record files).
+- **`build-deps-unix.sh`**: keep the fork's lib64 hsdaoh probe and `RAY_PLATFORM_ARGS`
+  (Wayland + X11) and add upstream's new deps (rtl-sdr since v1.2.8).
 
 ## Verification (quote every number)
 
 ```bash
 scripts/build-local.sh --clean                                   # build + --smoke-test
-python3 misrc_tools/test/ci_guard_tests.py --post-build --gui-path build-local/misrc_gui   # 115 PASS since v1.2.7 (88 static)
-meson test -C build-local                                         # 50 targets since v1.2.7 (gui_rf_preview ~70 s); 3 fail in upstream's own v1.2.7 tree too
-build-local/misrc_gui --record-order-selftest                     # every sample once, in order, through a forced overflow
+python3 misrc_tools/test/ci_guard_tests.py --post-build --gui-path build-local/misrc_gui   # 116 PASS since v1.2.8 (88 static)
+meson test -C build-local                                         # 68 targets since v1.2.8; gui_rf_playback_start fails in upstream's own v1.2.8 tree too
+build-local/misrc_gui --capture-meta-selftest                     # capture metadata, sidecar, verdict, prompt cancel (scratch dirs)
+build-local/misrc_gui --config <scratch.json> --headless-record <dir> 4 [novideo raw]   # FLAC/RAW, true STREAMINFO count, both log blocks
 bash misrc_tools/test/net_settings_e2e.sh build-local/misrc_gui <free port>  # 33 PASS (5/5 runs at v1.2.7 after 5a92062 + 44c9f10), from the worktree root
 build-local/misrc_gui --video-name-test                           # both auto-namers agree, FLAC and RAW
 ```
@@ -194,6 +161,7 @@ upstream's tree on every machine.
 
 | Sync | Conflicts |
 | --- | --- |
+| 2026-12-01, v1.2.8 + bc427ef (`edfa5f0`, 66 commits; merge `f5c03c8`) | 32 files. **Reece reversed the posture: upstream first.** Retired: the ordered record FIFO (upstream's spill now keeps order), the grow-only ring counters, the CXADC RF B toggle, client-records-on-server + `net_client_record_local`, the pre-adopted WAV API, the Local Save refusal. Kept: the net server + settings table, the fork features, and hunks for the local spill dir, the true FLAC count and no self-install. The fork's record features moved into the new `output/gui_record_gdh.c` (#included, `gui_record_gdh_*` hooks). Ingest metadata is back beside capture metadata (two buttons); Preview is last. `gui_record.c` 80 blocks, `gui_ui.c` 22, `gui_net.c` 18 (the fork server + upstream's client stream machinery; three seams lost a closing brace or a variable), `gui_cxadc.c` 9, `misrc_gui.c` 8. Silent clashes: the overlay `to_logical_w` division (again), `DEVICE_TYPE_RTLSDR` needs RTL-SDR to compile, the stub pair in `gui_playback_audio_stub.c` (now weak), the ingest rows positionally in the round-trip harness, the Clay-text guard (now function-scoped). Upstream's own failing test: `gui_rf_playback_start` |
 | 2026-11-11, v1.2.7 (`b5a3cf5`, 155 commits; merge `55ba9c3`) | 24 files: `gui_ui.c` (26 hunks: fork effective-recording model extended to the M-Client, upstream's mode toggle + hold menu replace the fork's direct-pick buttons by Reece's call); `gui_record.c` (14, toward the FIFO; Local Save and `gui_record_clock` dropped, macOS stops onto the session); `gui_net.c` (13: fork fanout/registry/`/set`, `/monitor/` routing on the shared listener, fanout telemetry from the fork's fanout); `misrc_gui.c` (8); `gui_cxadc.c` (6: open_count + upstream's Windows WMI fallback in the fork's per-card helper); `gui_settings.c` (fork + M-Client profile hooks; `gen_tape_format`, `monitor_local_save_*` appended); `gui_simulated.c` (upstream testgen + fork counter); `meson.build`; `build-deps-unix.sh`; 14 small. Silent clashes: `gui_net_is_client` now true in mode 4; hsdaoh Opus tap via the removed `gui_net_tap_audio`; `ingest_*` in `gui_monitor_settings.c`; stack buffer to CLAY_TEXT; overlay `to_logical_w`; unbounded opus/openh264 builds; three short guard windows; usage `%s` count. Reece's calls: exactly the tag (c1dae40 deferred), no self-install, Local Save refused, CLI true total_samples, upstream mode toggle. The e2e exposed two latent net races (5a92062, 44c9f10) |
 | 2026-10-21, v1.2.6 (`9c3894c`, 25 commits; merge `2deb08a`) | 14 files: `buffer_manager.c/.h` (observer + tap both); `meson.build` (hsdaoh probe combined, interleaved test blocks rebuilt); `gui_app.h` (fork); `gui_settings.c` (rebuilt: upstream helpers/pickers, fork load/save); `misrc_gui.c` (icons + modal frame, Space play/pause ahead of the net-aware disconnect, view_begin ahead of the shared layout); `gui_playback.c` (ABOVE); `gui_record.c` (session paths widened, `check_output_paths` + video/CC); `gui_extract.c` (unpack switch follows per-block B); `gui_cvbs.c`, `gui_vhs_fm.c`, `clay_renderer_raylib.c` (upstream); `gui_ui.c` (locks merged); `ci_guard_tests.py`. Silent clashes: `s_metadata_window_open`; defaults/sanitize/namer copies in the table; `gui_net.c` `val[600]`; two upstream tests written against upstream's settings/finalize; four stale guards. Reece adopted settings format 2, oversize-loads-empty, and upstream's `gui_font` measure |
 | 2026-10-07, v1.2.4 + `c1b231b` (`74c24dc`) | `build.yml` (upstream's side); `meson.build`, `build-appimage-local.sh` (both; mediamtx kept); `gui_settings.c` (fork's side, `.s8`/`.s16` preview ported to the table); `misrc_gui.c` (usage/args both, fork's `--auto-record` renamed `--headless-record`, window on upstream's `MISRC_WINDOW_CLASS_TITLE`); `gui_cxadc.c` (RF B handshake + tap gate, `open_count`); `gui_record.c` (direct tap ported onto `gui_record_session_t`); `ci_guard_tests.py`. Silent clashes: upstream's direct-RAW callbacks on globals the fork removed; `import textwrap` dropped; a comment naming `InitWindow()` fooled a guard; libc direct-include guard vs two fork harnesses. Reece adopted upstream's RAW model, retiring 27c020f/612c086 |
@@ -204,126 +172,11 @@ upstream's tree on every machine.
 | 2026-09-06, v1.1.9 (`60f5d1d`) | `gui_ui.c` (toolbar); the stats harness `"Preview"` stub |
 | 2026-09-02, v1.1.8 (`7b92f44`); `38814fe`; `e9ddaf6` | by hand, before this skill existed |
 
-## Next sync: pre-read of upstream/main past v1.2.7 (2026-11-17)
+## Next sync
 
-Reece chose to wait for v1.2.8 after a trial merge of `upstream/main` 24900d7 (34 commits
-past v1.2.7, 176 files, +31k/-3.7k). Start the next sync from this map, then diff only what
-upstream added after 24900d7 (`git log 24900d7..<target>`). It was a read-only review
-(`git merge-tree --write-tree`, nothing built), so treat each item as a prediction to check.
-
-**Conflicts (26 files, 138 blocks):** `gui_record.c` 51, `gui_net.c` 18, `gui_ui.c` 16,
-`gui_cxadc.c` 6, `gui_record_direct_harness.c` 6, `gui_extract.c` 5, `misrc_gui.c` 5,
-`gui_capture.c` 4, `gui_settings.c` 3, `ringbuffer.c` 3, and 1-2 each in `gui_app.h`,
-`gui_net.h`, `gui_record.h`, `gui_record_direct.{c,h}`, `gui_audio.c`, `gui_cvbs.c`,
-`gui_panel.c`, `panel_registry.c`, `meson.build`, `build-deps-unix.sh`, `ci_guard_tests.py`,
-`gui_stats_layout_harness.c`, `gui_settings_paths_test.c`, `gui_rf_playback_reconnect_test.c`,
-`gui_rf_input_stamps_test.c`.
-
-**c1dae40 ("Fix shared capture buffers and recording finalization"), most of the risk.** The
-commit message is one line with no dev note, so the intent below comes from the code:
-- Record path: keep the fork's FIFO side of `gui_record.c` (session globals, writers,
-  start, finalize, disk guard), `gui_record_direct.{c,h}` and the direct harness. The fork
-  already has the ordered spill, suffix retry (sink), SoXR EOF drain and backlog guard. Port
-  by hand:
-  - `fclose`/`flac_writer_finish` result checks, with no tag rewrite after a write error;
-  - `"wbx"` exclusive create for files not confirmed for overwrite;
-  - cancel a pending overwrite confirmation on a capture or net mode change;
-  - refuse resample without SoXR, and converted RAW when the two CX cards' rates differ;
-  - source-loss counters, `gui_record_last_stop_failed` ("Recording incomplete") and
-    `gui_record_wait_for_finalize`.
-
-  Skip upstream's numbered capture-log rename (the fork's log and sidecar share one stem).
-- **WAV opens only through `gui_audio_begin_recording(paths, mask)`** (with
-  `gui_audio_request_record_stop` / `gui_audio_wait_recording_idle`). The fork's start path
-  must call it, or WAV silently stops recording. Add a guard.
-- `gui_extract.c`:
-  - `s_recording_enabled` disappears in the merge while the fork still uses it (a compile
-    error).
-  - Upstream's `RECORD_PUBLISH_*` state machine cuts at the producer cursor
-    (sample-exact start/stop, partial tail kept). Feed it through the fork's gate plus
-    `gui_record_push(trimmed)` instead of `push_converted`.
-  - Push `sample_count` bytes, not a fixed `BUFFER_READ_SIZE*2`: RTL-SDR and tail blocks are
-    variable.
-- Symbols other merged files call, which the fork's `gui_record.c` must define:
-  `gui_record_mark_source_loss`, `_mark_audio_source_loss`, `_cancel_capture_confirmation`,
-  `_last_stop_failed`, `_wait_for_finalize`, `_reset_stats`, `_rtlsdr_active` /
-  `_rtlsdr_push` / `_get_rtlsdr_hifi_output`. `bufmgr_write_tap_harness.c` needs an
-  `rb_fill_level` stub.
-- **Ringbuffer.** Upstream independently fixed the fork's 65c8d8d race with cursors that
-  wrap at 2x capacity plus `rb_fill_level()`. Recommended (not yet decided by Reece): keep the
-  fork's grow-only counters, add `rb_fill_level`, and adapt `ringbuffer_wrap_harness.c:66-67`.
-  Under upstream's scheme `bufmgr_free_space` returns 0 after a wrap and the gui_ui fill
-  percentages break.
-- `gui_cxadc.c`: take upstream's per-card RF loop (queued bytes, 10-bit carry,
-  `native_rates_differ`) and rebuild the RF B handshake inside it:
-  - latch `read_b` each iteration;
-  - loop `card < (read_b ? 2 : 1)`;
-  - reset `queued[1]` when B drops;
-  - allocate B only when `card_count > 1`.
-
-  The "CXADC card B stays closed" guard accepts that loop shape since 2026-11-17.
-- Net (`gui_net.c`):
-  - **Capture boundaries.** `gui_net_end_capture` (called from `gui_capture.c`) plus the
-    `X-MISRC-Capture-Id` header. Keep the fork's fanout. Recommended: a no-op
-    `gui_net_end_capture`, don't advertise `capture_boundaries`, and port into
-    `gui_net_fanout.c` later.
-  - Delete upstream's subscribe/header block after the `/rf` marker: it doesn't compile and
-    would send a second 200.
-  - Drop `gui_net_tap_rf/audio` and the `s_server_capture_tap` store. Move the boundary
-    heuristic into `client_apply_stats`.
-  - Wrap only the monitor-select block in `#ifndef __ANDROID__`; `/set` and `server_publish`
-    stay unconditional.
-  - **Client feed latch.** `rf_stream_ended` is cleared only by
-    `gui_extract_discard_client_rf()`. Port that function, or the client RF pump never
-    reconnects.
-  - **Local stop.** `client_finish_recording` → `gui_app_stop_recording` only QUEUES the
-    stop of a client local recording. Call `gui_record_stop` directly, gated on
-    `GUI_NET_MODE_CLIENT`.
-  - Keep `gui_monitor_client_device_frame_rendered()` after `view_end` in `misrc_gui.c`.
-  - Local Save is still refused (the refusal merges clean); upstream's receiver hardening comes
-    along.
-- Settings to append: `rtlsdr_vga_index` (int 0-8, default 8), `rtlsdr_hifi_rf_record`
-  (bool, false), `rtlsdr_hifi_rf_tag` (string[32], ""), and `ddd_use_winusb` /
-  `ddd_libusb_raw_io` (bool, false, `#ifdef ENABLE_DDD`, probably `GS_LOCAL`). Changed
-  defaults: `rtlsdr_gain_mode` 0→1, `rtlsdr_agc` true→false. WFM and vectorscope have no keys
-  (`--wfm`, `--panel-view` only).
-- UI and panels:
-  - Add `PANEL_VIEW_VECTORSCOPE`/`WFM` next to the fork's `PREVIEW`. The order is Reece's
-    call (UX).
-  - `gui_panel.c`, the stats harness and `panel_registry` `s_prof_names` must list all three
-    in enum order.
-  - `gui_ui.h` needs `UI_TEXT_FIELD_RTLSDR_HIFI_RF_TAG` and `_RTLSDR_RATE`.
-  - Use upstream's `s_rtlsdr_*` field rows; `s_rtlsdr_freq_str` is gone.
-
-**Build and CI.**
-- **liba52.** A meson `custom_target` downloads `a52dec-0.8.0.tar.gz` (macports, MIT
-  mirror; SHA-256 pinned) on every build and patches it. It's a hard dependency: MISRC calls
-  the patched `a52_reset` and sized `a52_frame`, so Fedora's `liba52-devel` 0.7.4 can't
-  substitute. Set a persistent `MISRC_DEP_CACHE` in `selfhosted-deploy.yml` (checkout
-  `clean: true` wipes `.deps/downloads`).
-- **rtl-sdr.** `build-deps-unix.sh` / `build-deps-windows.sh` download and build osmocom
-  619ac31 via `scripts/build-rtlsdr.sh`, and the stamp now requires `librtlsdr.pc`, so every
-  deps cache rebuilds cold once. Its `cmake --build --parallel` is unbounded: set
-  `CMAKE_BUILD_PARALLEL_LEVEL=8`. Fedora's `rtl-sdr-devel` 2.0.1 would also build (the Blog V4
-  API is detected and optional).
-- **The rule contradiction.** Both downloads contradict upstream's own
-  `self_contained_deps_rules.md`, mirrored in `.claude/CLAUDE.md`. Reece decides.
-- **Host check (2026-11-17).** wm, cs0, air0 and win0 all have ninja, python3, cmake,
-  pkg-config, git and libusb 1.0.30, and reach all three download URLs (HTTP 200). With
-  libusb >= 1.0.30, win0 links WinUSB DdD (CFGMGR32.DLL, WINUSB.DLL); the fork's allowlist
-  already carries both.
-- **Worktree builds.** Upstream's `build-local.sh` always runs the deps script unless
-  `MISRC_DEPS_PREFIX` is set. In a worktree it writes through the `.deps/install` symlink into
-  the main checkout.
-
-**Open decisions for Reece:** ringbuffer side; sample-exact start/stop on the FIFO path; a
-client recording locally when the feed drops (upstream: stop and fail; fork: keep, log the
-gap); RTL-SDR on fork builds (`-Drtlsdr=disabled` with refusing stubs, or port Hi-Fi RF as a
-FIFO producer); downloads (accept with a cache, or vendor); Preview's position among the new
-panel views.
-
-## Never
-
-- Never rebase `main`, never merge locally into `main`, never push `--force`.
-- Never resolve a conflict by taking the fork's side of an upstream-owned file.
-- Never edit `.github/workflows/build.yml` to make a guard pass.
+Read the v1.2.8 row above first. Known upstream defects to recheck (owed to harrypm only if
+Reece asks): `gui_rf_playback_start` aborts in upstream's own tree on wm
+(`start_test_fclose` assertion); `gui_capture_watchdog_test` fails to link without the weak
+stub pair; `DEVICE_TYPE_RTLSDR` is used unconditionally, so a build without RTL-SDR does not
+compile; `/start` before `/device` in upstream's net poll; `/rf` fed only from the hsdaoh
+callback.

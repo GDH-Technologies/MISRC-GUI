@@ -1,5 +1,14 @@
 # The record path (GDH fork)
 
+> **Superseded at the v1.2.8 sync (2026-12-01).** Reece chose upstream's record path:
+> upstream v1.2.8 spills in order itself (once bytes spill, newer bytes queue behind them),
+> so the ordered FIFO described below (`gui_record_fifo.c`, `gui_record_sink.c`,
+> `--record-order-selftest`) was retired. What the fork still adds lives in
+> `misrc_tools/misrc_gui/output/gui_record_gdh.c`; the spill goes to a LOCAL disk
+> (`record_spill_dir`, the output folder if local, else `~/.cache/misrc_gui/spill`), which
+> is the lesson from Martin Luther 1953 below that still applies. Kept for the incident history.
+
+
 How RF gets from the capture to the recorded files, and why. This replaces upstream's
 per-block spill, which `TECHNICAL.md` still describes for the direct path; on the fork the
 ordered record FIFO below applies to every record mode (FLAC, converted RAW, direct CXADC
