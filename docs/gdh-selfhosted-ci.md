@@ -185,6 +185,16 @@ the build links statically, so the static-link contract step still sees only sys
 (`modern_monitor_codecs`, auto) is optional and not installed on win0. Checked on win0
 2026-11-17: zstd 1.5.7, opus 1.6.1, openh264 2.6.0, no ffmpeg.
 
+Since upstream v1.2.8 every build (all four runners) also fetches two SHA-256-pinned source
+archives through `scripts/fetch-patched-dependency.py`: liba52 0.8.0 (a meson custom_target,
+patched with `third_party/liba52/misrc.patch`) and osmocom rtl-sdr (built by
+`scripts/build-rtlsdr.sh` from the deps scripts). Their default cache, the workspace's
+`.deps/downloads`, is wiped by checkout's clean, so "Resolve platform paths" points
+`MISRC_DEP_CACHE` at a per-runner `~/.cache/misrc/downloads` and sets
+`CMAKE_BUILD_PARALLEL_LEVEL=8` (the rtl-sdr build is otherwise unbounded). The runners need
+network access to the mirrors on a cold cache; all four reached them on 2026-11-17. Reece
+accepted the downloads on 2026-12-01 despite upstream's own self-contained-deps rule.
+
 Git for Windows must be installed: `actions/checkout` uses its `git`, and its `bash` is what
 `shell: bash` resolves to on a Windows runner. The job pins `defaults.run.shell: bash`
 because a Windows runner's default for a plain `run:` step is **pwsh** -- the first run of

@@ -575,6 +575,20 @@ jobs:
           echo "deps prefix: $deps_root/.deps/install${os_tag:+ (per release: $os_tag)}"
           {
             echo "MISRC_DEPS_PREFIX=$deps_root/.deps/install"
+            # Since upstream v1.2.8 the build fetches liba52 (meson custom_target)
+            # and rtl-sdr (build-deps scripts) as SHA-256-pinned archives
+            # (scripts/fetch-patched-dependency.py). They default to the workspace's
+            # .deps/downloads, which checkout's clean wipes every run; this keeps
+            # them per runner, outside the workspace (Reece, 2026-12-01).
+            if [ "${{ matrix.runner.os }}" = "Windows" ]; then
+              # Mixed form (C:/Users/...): read by MSYS2's Python as well as bash.
+              echo "MISRC_DEP_CACHE=$(cygpath -m "$HOME")/.cache/misrc/downloads"
+            else
+              echo "MISRC_DEP_CACHE=$HOME/.cache/misrc/downloads"
+            fi
+            # build-rtlsdr.sh runs `cmake --build --parallel` with no count (every
+            # core); cap it like every other build on the shared runners.
+            echo "CMAKE_BUILD_PARALLEL_LEVEL=8"
             if [ "${{ matrix.runner.os }}" = "Windows" ]; then
               echo "EXE=.exe"
               echo "INSTALL_BIN=$(cygpath -u "$LOCALAPPDATA")/Programs/MISRC"
