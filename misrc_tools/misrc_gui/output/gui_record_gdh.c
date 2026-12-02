@@ -29,6 +29,7 @@
 #include "../input/gui_preview_v4l2.h"
 #include "../core/gui_capture_meta.h"
 #include "../streaming/gui_alsa_device.h"
+#include <dirent.h>      /* the capture-meta selftest walks its scratch dirs */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,7 @@
 #include <windows.h>
 #else
 #include <sys/types.h>
+#include <unistd.h>     /* getpid, rmdir (capture-meta selftest) */
 #if defined(__APPLE__)
 #include <sys/mount.h>
 #include <sys/param.h>
