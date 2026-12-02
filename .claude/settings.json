@@ -2,13 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "permissions": {
     "allow": [
-      "Bash(git add:*)",
-      "Bash(git diff:*)",
-      "Bash(git log:*)",
-      "Bash(git status:*)",
       "Bash(meson *)",
-      "Bash(ninja *)",
-      "Bash(pkg-config *)",
       "Bash(scripts/build-local.sh*)",
       "Bash(python3 misrc_tools/test/ci_guard_tests.py*)",
       "Bash(build-local/misrc_gui --smoke-test)",
@@ -20,16 +14,10 @@
       "Bash(build-local/misrc_gui.exe --smoke-test)",
       "Bash(build-local/misrc_gui.exe --version)",
       "Bash(build-local/misrc_gui.exe --help)",
-      "Bash(build-local/misrc_gui.exe --device-list)",
-      "Bash(git commit:*)",
-      "Bash(gh label list *)",
-      "Bash(gh run watch *)",
-      "Bash(gh run view *)"
+      "Bash(build-local/misrc_gui.exe --device-list)"
     ],
     "deny": [
       "Read(*.env)",
-      "Bash(git push --force:*)",
-      "Bash(git push -f:*)",
       "Bash(pip install:*)"
     ],
     "ask": [

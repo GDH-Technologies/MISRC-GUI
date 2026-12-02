@@ -61,8 +61,9 @@ every `.sh` as CRLF and breaks it under MSYS2 bash). Streaming, V4L2 preview, vi
 mediamtx are compiled-out stubs on Windows, so the `--rtsp-*`, `--preview-*`, `--video-*` and
 `--mediamtx-test` modes prove nothing there.
 
-In a worktree the `WorktreeCreate` hook symlinks `.deps` from the main checkout (a directory
-junction on Windows), so the same commands work. Without the symlink:
+In a worktree the `worktrees@gdh` plugin links `.deps/install` from the main checkout
+(`worktree.symlinkDirectories` in `.claude/settings.json`; a directory junction on Windows), so
+the same commands work. Without the symlink:
 `PKG_CONFIG_PATH=/home/rdodge/Repos/MISRC-GUI/.deps/install/lib/pkgconfig meson setup <scratch> misrc_tools`.
 Meson then warns it "fell back to system hsdaoh" — that is its literal `.deps/install`-under-
 source check; the vendored library is what links.
