@@ -6,7 +6,7 @@ allowed-tools:
   - Bash(scripts/build-local.sh *)
   - Bash(scripts/build-appimage-local.sh *)
   - Bash(meson *)
-  - Bash(ninja *)
+  - Bash(ninja -C * -j*)
   - Bash(python3 misrc_tools/test/ci_guard_tests.py *)
   - Bash(build-local/misrc_gui *)
   - Bash(pwsh -File scripts/build-local.ps1 *)
@@ -23,8 +23,8 @@ allowed-tools:
 | Checkout | Deps | Build command |
 | --- | --- | --- |
 | Main checkout `~/Repos/MISRC-GUI` | `.deps/install*` is real | `scripts/build-local.sh` |
-| Hook-built worktree | `.deps/install*` are symlinks to the main checkout's | `scripts/build-local.sh` (unchanged) |
-| Worktree without `.deps/` | none | `PKG_CONFIG_PATH=/home/rdodge/Repos/MISRC-GUI/.deps/install/lib/pkgconfig meson setup build-local misrc_tools && ninja -C build-local` |
+| worktrees@gdh worktree | `.deps/install` is a symlink to the main checkout's | `scripts/build-local.sh` (unchanged) |
+| Worktree without `.deps/` | none | `PKG_CONFIG_PATH=/home/rdodge/Repos/MISRC-GUI/.deps/install/lib/pkgconfig meson setup build-local misrc_tools && ninja -C build-local -j8` (wm: always pass `-j8`, see `~/.claude/rules/build-parallelism.md`) |
 | Windows host (MSYS2 MINGW64 at `C:\msys64`) | `.deps/install` built by `scripts/build-deps-windows.sh` | `pwsh -File scripts/build-local.ps1 [-All] [-Clean]` → `build-local/misrc_gui.exe` |
 
 If `.deps/` has no `install*` in the main checkout at all, run
