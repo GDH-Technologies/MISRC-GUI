@@ -1,0 +1,25 @@
+# Repo facts for the gdh-claude plugins: only what can't be discovered (slug, default
+# branch, labels and fork status are read live). Keys: plugins/github/README.md in
+# GDH-Technologies/gdh-claude.
+
+[github]
+priority_framing = "Captures are irreplaceable analog tape, so \"can a capture with missing samples pass as good?\" outranks \"is something broken?\"."
+effort_high_examples = "Touches the capture path or a vendored dependency, needs all six upstream targets or a live-rig check, or root cause still unknown."
+# No tiers: the merge to main is the deploy (selfhosted-deploy.yml installs on wm, cs0, air0).
+owed_examples = [
+  "the installed build on the rigs (`~/.local/bin/misrc_gui --version` on wm and cs0, ~/Applications/MISRC.app on air0, the -gdh.N tag)",
+  "live-rig smoke on a real capture",
+  "a guard added for the defect",
+  "the upstream PR opened (upstream-bound fixes)",
+]
+verify_commands = [
+  "python3 misrc_tools/test/ci_guard_tests.py --static-only",
+  "python3 misrc_tools/test/ci_guard_tests.py --post-build",
+  "build-local/misrc_gui --smoke-test",
+]
+cross_repo_targets = ["GDH-Technologies/digitization-toolkit", "GDH-Technologies/cxadc-linux"]
+
+[github.priority_examples]
+urgent = "Samples being lost or corrupted right now, or no rig can capture."
+high = "A capture with missing samples finishes looking clean, or wrong metadata is written into a recorded file."
+low = "Cosmetic, display-only, dead code. Would shipping it change any recorded byte?"
