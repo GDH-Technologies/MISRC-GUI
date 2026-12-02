@@ -679,10 +679,21 @@ static void cli_sync_event_cb(void *user_ctx, frame_sync_result_t result,
 			break;
 		case FRAME_SYNC_DUPLICATE:
 			break;
-		case FRAME_SYNC_MISSED:
-			print_capture_message(NULL, HSDAOH_ERROR, "Missed at least one frame, fcnt %d, expected %d!\n",
-			                      meta->framecounter, ((ctx->handler.frame_state.sync.last_frame_cnt) & 0xffff));
+		case FRAME_SYNC_MISSED: {
+			const frame_sync_state_t *sync = &ctx->handler.frame_state.sync;
+			print_capture_message(NULL, HSDAOH_ERROR,
+			                      "Missed at least one frame, fcnt %d, expected %d! recent (newest first): %u %u %u %u %u %u %u %u\n",
+			                      meta->framecounter, sync->last_miss_expected,
+			                      sync->recent_fcnt[(sync->recent_fcnt_count + 7u) % 8u],
+			                      sync->recent_fcnt[(sync->recent_fcnt_count + 6u) % 8u],
+			                      sync->recent_fcnt[(sync->recent_fcnt_count + 5u) % 8u],
+			                      sync->recent_fcnt[(sync->recent_fcnt_count + 4u) % 8u],
+			                      sync->recent_fcnt[(sync->recent_fcnt_count + 3u) % 8u],
+			                      sync->recent_fcnt[(sync->recent_fcnt_count + 2u) % 8u],
+			                      sync->recent_fcnt[(sync->recent_fcnt_count + 1u) % 8u],
+			                      sync->recent_fcnt[sync->recent_fcnt_count % 8u]);
 			break;
+		}
 		case FRAME_SYNC_ACQUIRED:
 			print_capture_message(NULL, HSDAOH_INFO, "Syncronized to HDMI input stream\n MISRC uses CRC: %s\n MISRC uses stream ids: %s\n",
 			                      yesno[((meta->crc_config == CRC_NONE) ? 0 : 1)],
@@ -908,7 +919,7 @@ int audio_file_writer(void *ctx)
 			thrd_sleep(&(struct timespec){.tv_nsec=10000000}, NULL);
 		}
 		if (do_exit) {
-			len = audio_ctx->rb->tail - audio_ctx->rb->head;
+			len = rb_fill_level(audio_ctx->rb);
 			if (len == 0) break;
 			buf = rb_read_ptr(audio_ctx->rb, len);
 		}
@@ -986,7 +997,7 @@ int raw_file_writer(void *ctx)
 			thrd_sleep(&(struct timespec){.tv_nsec=10000000}, NULL);
 		}
 		if (do_exit) {
-			len = file_ctx->rb.tail - file_ctx->rb.head;
+			len = rb_fill_level(&file_ctx->rb);
 			if (len == 0) break;
 			buf = rb_read_ptr(&file_ctx->rb, len);
 		}
@@ -1173,7 +1184,7 @@ int flac_file_writer(void *ctx)
 			thrd_sleep(&(struct timespec){.tv_nsec=10000000}, NULL);
 		}
 		if (do_exit) {
-			len = file_ctx->rb.tail - file_ctx->rb.head;
+			len = rb_fill_level(&file_ctx->rb);
 			if (len == 0) break;
 			buf = rb_read_ptr(&file_ctx->rb, len);
 		}

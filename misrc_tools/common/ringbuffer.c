@@ -33,10 +33,12 @@
 #endif
 #endif
 #include "ringbuffer.h"
+#include <stdbool.h>
 #include <string.h>
 
 
 int rb_init(ringbuffer_t *rb, char *name, size_t size) {
+	if (size == 0 || size > SIZE_MAX / 2) return 1;
 
 #ifdef _WIN32
 
@@ -125,90 +127,80 @@ int rb_init(ringbuffer_t *rb, char *name, size_t size) {
 }
 
 /*
- * head and tail are byte counters that only ever grow; a position in the
- * buffer is the counter modulo buffer_size, and the mirrored second mapping
- * makes any run of up to buffer_size bytes from such a position contiguous.
- *
- * The reader used to rebase both counters when head passed buffer_size
- * (head -= size; tail -= size): two separate atomic updates, one of them to
- * the counter the writer owns. A writer that loaded head before the rebase
- * and tail after it saw tail < head and failed its commit -- bufmgr_write_end
- * ignores that result, so the block was silently dropped -- and one that
- * loaded them the other way round saw a full ring as empty. With counters
- * that only grow, each side writes only its own counter and every
- * combination of loads is consistent: the writer can only see too little
- * free space, the reader too little data.
- *
- * 64-bit size_t never wraps in practice (2^64 bytes); a 32-bit build would
- * wrap after 4 GiB and break the modulo, so it is refused at compile time.
+ * Cursors each wrap independently at twice the capacity. The extra phase
+ * distinguishes full from empty and keeps offsets correct for any capacity.
  */
-_Static_assert(sizeof(size_t) >= 8, "ringbuffer counters need a 64-bit size_t");
+static size_t rb_distance(const ringbuffer_t *rb, size_t head, size_t tail) {
+	return tail >= head ? tail - head : rb->buffer_size * 2 - (head - tail);
+}
 
-static inline size_t rb_index(const ringbuffer_t *rb, size_t counter) {
-	return counter % rb->buffer_size;
+static size_t rb_offset(const ringbuffer_t *rb, size_t cursor) {
+	return cursor >= rb->buffer_size ? cursor - rb->buffer_size : cursor;
+}
+
+static size_t rb_advance(const ringbuffer_t *rb, size_t cursor, size_t size) {
+	size_t to_wrap = rb->buffer_size * 2 - cursor;
+	return size >= to_wrap ? size - to_wrap : cursor + size;
+}
+
+static bool rb_can_write(const ringbuffer_t *rb, size_t tail, size_t size) {
+	size_t head = atomic_load_explicit(&rb->head, memory_order_acquire);
+	size_t used = rb_distance(rb, head, tail);
+	return used <= rb->buffer_size && size <= rb->buffer_size - used;
+}
+
+static bool rb_can_read(const ringbuffer_t *rb, size_t head, size_t size) {
+	size_t tail = atomic_load_explicit(&rb->tail, memory_order_acquire);
+	size_t used = rb_distance(rb, head, tail);
+	return used <= rb->buffer_size && size <= used;
 }
 
 int rb_put(ringbuffer_t *rb, void *data, size_t size) {
-	size_t head = atomic_load(&rb->head);
-	size_t tail = atomic_load(&rb->tail);
-	if(size > rb->buffer_size || rb->buffer_size - (tail - head) < size) {
-		return 1;
-	}
-	memcpy(&rb->buffer[rb_index(rb, tail)], data, size);
-	atomic_fetch_add(&rb->tail, size);
+	size_t tail = atomic_load_explicit(&rb->tail, memory_order_relaxed);
+	if (!rb_can_write(rb, tail, size)) return 1;
+	memcpy(rb->buffer + rb_offset(rb, tail), data, size);
+	atomic_store_explicit(&rb->tail, rb_advance(rb, tail, size), memory_order_release);
 	return 0;
 }
 
 void* rb_write_ptr(ringbuffer_t *rb, size_t size) {
-	size_t head = atomic_load(&rb->head);
-	size_t tail = atomic_load(&rb->tail);
-	if(size > rb->buffer_size || rb->buffer_size - (tail - head) < size) {
-		return NULL;
-	}
-	return &rb->buffer[rb_index(rb, tail)];
+	size_t tail = atomic_load_explicit(&rb->tail, memory_order_relaxed);
+	if (!rb_can_write(rb, tail, size)) return NULL;
+	return rb->buffer + rb_offset(rb, tail);
 }
 
 int rb_write_finished(ringbuffer_t *rb, size_t size) {
-	size_t head = atomic_load(&rb->head);
-	size_t tail = atomic_load(&rb->tail);
-	if(size > rb->buffer_size || rb->buffer_size - (tail - head) < size) {
-		return 1;
-	}
-	atomic_fetch_add(&rb->tail, size);
+	size_t tail = atomic_load_explicit(&rb->tail, memory_order_relaxed);
+	if (!rb_can_write(rb, tail, size)) return 1;
+	atomic_store_explicit(&rb->tail, rb_advance(rb, tail, size), memory_order_release);
 	return 0;
 }
 
 void* rb_read_ptr(ringbuffer_t *rb, size_t size) {
-	size_t head = atomic_load(&rb->head);
-	size_t tail = atomic_load(&rb->tail);
-	if(size > rb->buffer_size || tail - head < size){
-		return NULL;
-	}
-	return &rb->buffer[rb_index(rb, head)];
+	size_t head = atomic_load_explicit(&rb->head, memory_order_relaxed);
+	if (!rb_can_read(rb, head, size)) return NULL;
+	return rb->buffer + rb_offset(rb, head);
 }
 
 int rb_read_finished(ringbuffer_t *rb, size_t size) {
-	size_t head = atomic_load(&rb->head);
-	size_t tail = atomic_load(&rb->tail);
-	if(tail - head < size){
-		return 1;
-	}
-	atomic_fetch_add(&rb->head, size);
+	size_t head = atomic_load_explicit(&rb->head, memory_order_relaxed);
+	if (!rb_can_read(rb, head, size)) return 1;
+	atomic_store_explicit(&rb->head, rb_advance(rb, head, size), memory_order_release);
 	return 0;
 }
 
-/*
- * Upstream's observer API (post-v1.2.7), on the fork's grow-only counters.
- * head is loaded before tail: tail only grows and is never behind head, so
- * the later tail load can only be larger and the difference never underflows.
- * Both sides may move between the loads, so the answer is a snapshot; it is
- * clamped to the capacity like upstream's.
- */
 size_t rb_fill_level(const ringbuffer_t *rb) {
-	size_t head = atomic_load_explicit(&rb->head, memory_order_acquire);
-	size_t tail = atomic_load_explicit(&rb->tail, memory_order_acquire);
-	size_t used = tail >= head ? tail - head : 0;
-	return used <= rb->buffer_size ? used : rb->buffer_size;
+	/* A third-party observer can sample while both cursors are moving.
+	 * Retry briefly if the consumer moved during the snapshot. */
+	for (int attempt = 0; attempt < 3; attempt++) {
+		size_t head = atomic_load_explicit(&rb->head, memory_order_acquire);
+		size_t tail = atomic_load_explicit(&rb->tail, memory_order_acquire);
+		if (head == atomic_load_explicit(&rb->head, memory_order_acquire)) {
+			size_t used = rb_distance(rb, head, tail);
+			if (used <= rb->buffer_size) return used;
+		}
+	}
+	return 0;
 }
 
 void rb_close(ringbuffer_t *rb) {

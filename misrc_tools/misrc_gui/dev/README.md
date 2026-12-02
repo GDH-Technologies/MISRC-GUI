@@ -25,9 +25,13 @@ Use lowercase with underscores:
 | File | Description |
 |------|-------------|
 | `dev_notes_README.md` | General dev notes and capture-path constraints |
+| [`prompt_cvbs_50ohms_readme.md`](prompt_cvbs_50ohms_readme.md) | DdD 50 Ω CVBS preview, NTSC temporal separation, field statistics and verification |
 | `prompt_server_client_readme.md` | Server/client networking feature prompt log |
 | `prompt_statusbar_readme.md` | Status bar compaction / toolbar scaling prompt log |
 | `prompt_waveform_readout_bug.md` | Waveform readout bug prompt log |
+| [`prompt_windows_flac_affinity_readme.md`](prompt_windows_flac_affinity_readme.md) | Windows FLAC writer and compression worker affinity |
+| [`prompt_settings_overlay_input_bug.md`](prompt_settings_overlay_input_bug.md) | Settings overlay click, scroll, and drag isolation |
+| [`prompt_playback_startup_file_io_bug.md`](prompt_playback_startup_file_io_bug.md) | Playback startup file I/O, background loading, and cancellation |
 | `prompt_raw_readout_cxadc_single_flacwarn_bug.md` | RAW readout fix + CXADC single-card mode + FLAC-off startup warning prompt log |
 | `prompt_appimage_taskbar_desktop_icon_readme.md` | AppImage Desktop-icon cleanup + stable WM_CLASS / taskbar identity prompt log |
 | `prompt_cxadc_direct_native_raw_stream_readme.md` | CXADC direct native RAW stream (byte-exact `.u8`/`.u16`, converted `.s8`/`.s16`) prompt log |
@@ -39,6 +43,14 @@ Use lowercase with underscores:
 | `gui_ux_change_approval_rules.md` | HARD rule: no UX/GUI layout changes of any kind without direct sign-off from harrypm (Harry Munday) |
 | `readme_hands_off_rules.md` | HARD rule: root `README.md` is hands-off — no edits of any kind without a direct instruction from harrypm |
 | `self_contained_deps_rules.md` | HARD rule: all build deps self-contained from committed pinned `third_party/` trees; no build-time downloads; dep changes only via human-approved commits |
+| `prompt_vectorscope_smpte_readme.md` | Composite vectorscope panel + NTSC SMPTE SD bars Test Gen prompt log (UX sign-off record) |
+| `prompt_waveform_monitor_readme.md` | Composite waveform monitor panel (tbc-analyse WFM port): design, accuracy contract, CPU, open UX sign-off |
+| `prompt_vectorscope_advanced_readme.md` | Advanced (decode-orc composite measurement) vectorscope + beam renderer: both PAL phases, readouts, `--vector`, CPU vs baseline, open UX sign-off |
+| `prompt_spectro_direction_readme.md` | Waterfall merged into Spectro: Dir (Horizontal / Vertical) dropdown, `--spectro`, legacy `waterfall` alias; open UX sign-off |
+| `prompt_spectro_player_quickwins_readme.md` | Spectro player mode: frames / fields span dropdown, field lock to the active Video decoder mode (`signal/gui_field_locate.c`), boundary markers, line scale, hover readout, Heat default, arrow-key field step |
+| `prompt_cut_markers_readme.md` | Playback cut markers for FLAC-Chop ([ | ] button, menu, I / O keys, `--markers`), repeat-glyph loop icon, paused field-step cue fix |
+| `prompt_video_field_view_readme.md` | Video panel View: Frame / Split / Field (tbc-analyse style; CVBS, Tape Decode, RF Preview), `--video-fields` |
+| `docs_folder_rules.md` | HARD rule: user-facing sub-docs live in `docs/` (root keeps only README/CONTRIBUTING/INSTALLATION/TECHNICAL/UPDATE/LICENSE*); enforced by the docs layout CI guard |
 
 ### When starting a new prompt
 

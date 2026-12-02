@@ -17,6 +17,7 @@
 #include "../signal/gui_demod.h"
 #include "../ui/gui_ui.h"
 #include "../net/gui_net.h"
+#include "gui_popout.h"
 #include "../net/gui_monitor_transport.h"
 #include "../net/gui_remote_display.h"
 #include "gui_text.h"
@@ -31,10 +32,13 @@ static const char* s_view_names[] = {
     [PANEL_VIEW_WAVEFORM] = "Waveform",
     [PANEL_VIEW_FFT] = "FFT",
     [PANEL_VIEW_CVBS] = "Video",
-    [PANEL_VIEW_HISTOGRAM] = "Histogram",
+    [PANEL_VIEW_HISTOGRAM] = "Histogram",  // Mode: Amplitude / Parade (RGB, 2026-11-26)
     [PANEL_VIEW_WATERFALL] = "Waterfall",
     [PANEL_VIEW_SPECTROGRAPH] = "Spectro",
-    [PANEL_VIEW_DEMOD] = "Demod",
+    [PANEL_VIEW_DEMOD] = "Radio",          // was "Demod" (2026-11-26)
+    [PANEL_VIEW_VECTORSCOPE] = "Vector",
+    [PANEL_VIEW_WFM] = "WFM",
+    [PANEL_VIEW_HIFI] = "HiFi",
     [PANEL_VIEW_PREVIEW] = "Preview",
 };
 
@@ -79,6 +83,20 @@ Rectangle gui_panel_aspect_fit(Rectangle bounds, float aspect) {
                         draw_w, draw_h };
 }
 
+// View picker order (harrypm 2026-11-25: HiFi right under Video). Ids stay
+// as they are (saved settings / flags use names; tables use ids).
+panel_view_type_t panel_view_menu_order(int index) {
+    static const panel_view_type_t order[PANEL_VIEW_COUNT] = {
+        // harrypm 2026-11-26: Vector and WFM under HiFi.
+        PANEL_VIEW_WAVEFORM, PANEL_VIEW_FFT, PANEL_VIEW_CVBS, PANEL_VIEW_HIFI,
+        PANEL_VIEW_VECTORSCOPE, PANEL_VIEW_WFM, PANEL_VIEW_HISTOGRAM,
+        PANEL_VIEW_WATERFALL, PANEL_VIEW_SPECTROGRAPH, PANEL_VIEW_DEMOD,
+        // GDH: the fork's USB Preview view sorts last (Reece, 2026-12-01).
+        PANEL_VIEW_PREVIEW,
+    };
+    return (index >= 0 && index < PANEL_VIEW_COUNT) ? order[index] : PANEL_VIEW_WAVEFORM;
+}
+
 const char* panel_view_type_name(panel_view_type_t type) {
     if (type < PANEL_VIEW_COUNT) return s_view_names[type];
     return "Unknown";
@@ -89,12 +107,16 @@ bool panel_view_type_available(panel_view_type_t type) {
         case PANEL_VIEW_WAVEFORM:
         case PANEL_VIEW_CVBS:
         case PANEL_VIEW_HISTOGRAM:
+        case PANEL_VIEW_VECTORSCOPE:
+        case PANEL_VIEW_WFM:
+        case PANEL_VIEW_HIFI:
             return true;
         case PANEL_VIEW_FFT:
             return gui_fft_available();
-        case PANEL_VIEW_WATERFALL:
         case PANEL_VIEW_SPECTROGRAPH:
             return gui_spectrogram_available();
+        case PANEL_VIEW_WATERFALL:
+            return false;   // Legacy: merged into Spectro (Dir: Vertical); not listed
         case PANEL_VIEW_DEMOD:
             return gui_demod_available();
         case PANEL_VIEW_PREVIEW:
@@ -158,10 +180,44 @@ static Color panel_channel_color(int channel) {
     return (channel == 0) ? COLOR_CHANNEL_A : COLOR_CHANNEL_B;
 }
 
-// Helper: Render a single panel using vtable dispatch
-static void render_single_panel(gui_app_t *app, int channel,
+static void render_single_panel_impl(gui_app_t *app, int channel,
+                                      panel_view_type_t type, void *state,
+                                      Rectangle bounds, Color color);
+
+// Grid slot: a popped-out slot shows its placeholder; others render and
+// get the pop-out corner button (gui_popout.c). The slot is (row, side);
+// data_ch is the pane's source channel (GDH per-pane source).
+static void render_single_panel(gui_app_t *app, int channel, int side, int data_ch,
                                  panel_view_type_t type, void *state,
                                  Rectangle bounds, Color color) {
+    if (gui_popout_is_open(channel, side)) {
+        gui_popout_draw_placeholder(channel, side, bounds, panel_view_type_name(type));
+        return;
+    }
+    render_single_panel_impl(app, data_ch, type, state, bounds, color);
+    // Pop-out button (desktop) or full-screen button (mobile / no GLFW).
+    // Hidden with the panel's OSD by its double-click (harrypm 2026-11-26).
+    const panel_vtable_t *vt = panel_get_vtable(type);
+    const bool chrome_hidden = vt && vt->chrome_hidden && state && vt->chrome_hidden(state);
+    if (app->settings.net_mode != GUI_NET_MODE_MONITOR_CLIENT && !chrome_hidden)
+        gui_popout_draw_button(channel, side, bounds);
+    else
+        gui_popout_draw_button(channel, side, (Rectangle){ 0 });   // no button, no stale hit box
+}
+
+void panel_render_popout(gui_app_t *app, int channel, int side, Rectangle bounds) {
+    channel_panel_config_t *config = channel ? &app->panel_config_b : &app->panel_config_a;
+    const panel_view_type_t type = side ? config->right_view : config->left_view;
+    void *state = side ? config->right_state : config->left_state;
+    const int data_ch = panel_render_channel(type, channel,
+                                             side ? config->right_source : config->left_source);
+    render_single_panel_impl(app, data_ch, type, state, bounds, panel_channel_color(data_ch));
+}
+
+// Helper: Render a single panel using vtable dispatch
+static void render_single_panel_impl(gui_app_t *app, int channel,
+                                      panel_view_type_t type, void *state,
+                                      Rectangle bounds, Color color) {
     /* M-Client reuses the EXACT Local/Harry Waveform + FFT render vtables,
      * phosphor accumulation, grid, trigger lines, zoom and overlays.
      * Only reduced Zstd/float32 display data comes across the network. */
@@ -249,7 +305,7 @@ void render_channel_panels(gui_app_t *app, int channel,
         config->left_bounds = bounds;
         config->right_bounds = (Rectangle){0, 0, 0, 0};
 
-        render_single_panel(app, left_ch, config->left_view,
+        render_single_panel(app, channel, 0, left_ch, config->left_view,
                            config->left_state, bounds, panel_channel_color(left_ch));
     } else {
         // Split panels - divide width between left and right
@@ -263,7 +319,7 @@ void render_channel_panels(gui_app_t *app, int channel,
         config->right_bounds = right_bounds;
 
         // Left panel
-        render_single_panel(app, left_ch, config->left_view,
+        render_single_panel(app, channel, 0, left_ch, config->left_view,
                            config->left_state, left_bounds, panel_channel_color(left_ch));
 
         // Divider line
@@ -271,7 +327,7 @@ void render_channel_panels(gui_app_t *app, int channel,
                    2.0f, COLOR_GRID_MAJOR);
 
         // Right panel
-        render_single_panel(app, right_ch, config->right_view,
+        render_single_panel(app, channel, 1, right_ch, config->right_view,
                            config->right_state, right_bounds, panel_channel_color(right_ch));
     }
 }
@@ -352,7 +408,13 @@ static void panel_slot_switch_view(panel_view_type_t *view, void **state,
     *state = create_state ? panel_create_view_state(new_view) : NULL;
 }
 
+// The legacy Waterfall id opens Spectro (no Waterfall panel is registered).
+static panel_view_type_t panel_view_resolve(panel_view_type_t type) {
+    return type == PANEL_VIEW_WATERFALL ? PANEL_VIEW_SPECTROGRAPH : type;
+}
+
 void panel_config_set_left_view(channel_panel_config_t *config, panel_view_type_t type) {
+    type = panel_view_resolve(type);
     panel_slot_switch_view(&config->left_view, &config->left_state,
                            &config->left_cached_view,
                            &config->left_cached_state,
@@ -360,6 +422,7 @@ void panel_config_set_left_view(channel_panel_config_t *config, panel_view_type_
 }
 
 void panel_config_set_right_view(channel_panel_config_t *config, panel_view_type_t type) {
+    type = panel_view_resolve(type);
     panel_slot_switch_view(&config->right_view, &config->right_state,
                            &config->right_cached_view,
                            &config->right_cached_state,
@@ -443,7 +506,7 @@ static bool try_panel_click(gui_app_t *app, int channel, panel_view_type_t type,
 }
 
 bool panel_handle_all_clicks(gui_app_t *app, Vector2 mouse_pos) {
-    if (!app) return false;
+    if (!app || app->settings_panel_open) return false;
 
     // Process both channels
     for (int ch = 0; ch < 2; ch++) {
@@ -451,8 +514,15 @@ bool panel_handle_all_clicks(gui_app_t *app, Vector2 mouse_pos) {
             ? &app->panel_config_a
             : &app->panel_config_b;
 
+        // Pop-out button / popped placeholder first; a popped panel gets
+        // its input in its own window (gui_popout.c).
+        if (gui_popout_handle_grid_click(app, ch, 0, mouse_pos, config->left_bounds)) return true;
+        if (config->split &&
+            gui_popout_handle_grid_click(app, ch, 1, mouse_pos, config->right_bounds)) return true;
+
         // Try left panel
-        if (try_panel_click(app,
+        if (!gui_popout_is_open(ch, 0) &&
+            try_panel_click(app,
                             panel_render_channel(config->left_view, ch, config->left_source),
                             config->left_view, config->left_state,
                             config->left_bounds, mouse_pos)) {
@@ -460,7 +530,7 @@ bool panel_handle_all_clicks(gui_app_t *app, Vector2 mouse_pos) {
         }
 
         // Try right panel if in split mode
-        if (config->split) {
+        if (config->split && !gui_popout_is_open(ch, 1)) {
             if (try_panel_click(app,
                                 panel_render_channel(config->right_view, ch, config->right_source),
                                 config->right_view, config->right_state,
@@ -496,7 +566,8 @@ static bool try_panel_scroll(panel_view_type_t type, void *state,
 }
 
 bool panel_handle_all_scrolls(gui_app_t *app, float delta) {
-    if (!app || delta == 0.0f) return false;
+    if (!app || app->settings_panel_open || delta == 0.0f) return false;
+    if (gui_popout_fullscreen_scroll(app, delta)) return true;   // full-screen panel
 
     // Process both channels
     for (int ch = 0; ch < 2; ch++) {
@@ -504,14 +575,15 @@ bool panel_handle_all_scrolls(gui_app_t *app, float delta) {
             ? &app->panel_config_a
             : &app->panel_config_b;
 
-        // Try left panel
-        if (try_panel_scroll(config->left_view, config->left_state,
+        // Try left panel (a popped panel scrolls in its own window)
+        if (!gui_popout_is_open(ch, 0) &&
+            try_panel_scroll(config->left_view, config->left_state,
                               config->left_bounds, delta)) {
             return true;
         }
 
         // Try right panel if in split mode
-        if (config->split) {
+        if (config->split && !gui_popout_is_open(ch, 1)) {
             if (try_panel_scroll(config->right_view, config->right_state,
                                   config->right_bounds, delta)) {
                 return true;

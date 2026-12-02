@@ -448,18 +448,6 @@ void *bufmgr_try_write_begin(buffer_manager_t *mgr, buffer_id_t id, size_t bytes
     return rb_write_ptr(&mgr->buffers[id], bytes);
 }
 
-size_t bufmgr_free_space(buffer_manager_t *mgr, buffer_id_t id) {
-    if (!mgr || id >= BUF_COUNT || !mgr->initialized[id]) return 0;
-    /* Direct loads, not an rb_* call: the write-tap harness stubs the
-     * ringbuffer functions and links this file. tail is the caller's own
-     * counter, so reading head second can only under-report free space. */
-    ringbuffer_t *rb = &mgr->buffers[id];
-    size_t tail = atomic_load(&rb->tail);
-    size_t head = atomic_load(&rb->head);
-    size_t fill = tail - head;
-    return fill >= rb->buffer_size ? 0 : rb->buffer_size - fill;
-}
-
 void bufmgr_write_end(buffer_manager_t *mgr, buffer_id_t id, size_t bytes) {
     (void)bufmgr_write_commit(mgr, id, bytes);
 }

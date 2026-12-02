@@ -14,6 +14,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#if defined(_WIN32) && !defined(GUI_AUDIO_CLOCK_US)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#define Rectangle Win32_Rectangle
+#define CloseWindow Win32_CloseWindow
+#define ShowCursor Win32_ShowCursor
+#include <windows.h>
+#undef ShowCursor
+#undef CloseWindow
+#undef Rectangle
+#endif
 #if LIBSOXR_ENABLED
 #include <soxr.h>
 #endif
@@ -42,6 +54,7 @@ typedef struct {
     FILE *f_1ch[4];
 
     uint64_t total_bytes;
+    uint32_t record_rate_hz;
 
     bool convert_1ch;
     bool convert_2ch;
@@ -53,47 +66,18 @@ typedef struct {
 static thrd_t s_audio_thread;
 static bool s_audio_running = false;
 static atomic_bool s_audio_stop = false;
-static audio_ctx_t s_audio_ctx;
-
-/* WAV record lifecycle, upstream's state names (c1dae40). The record path
- * publishes the paths and overwrite mask, then ACTIVE; a stop request moves
- * ACTIVE -> STOPPING; the audio thread flushes the tail, closes every file
- * (checking the header rewrite and the close) and returns to IDLE. The thread
- * never derives recording from app->is_recording, so a record stop no longer
- * stops and restarts it (the monitor keeps playing). */
-enum { AUDIO_RECORD_IDLE = 0, AUDIO_RECORD_ACTIVE, AUDIO_RECORD_STOPPING };
-static atomic_int s_audio_record_state = AUDIO_RECORD_IDLE;
-/* True from thread creation until audio_thread_main returns. The thread ends
- * on its own when the capture stops; s_audio_running stays set until
- * gui_audio_stop joins it, so "running" alone cannot say a thread will see a
- * record state change. */
-static atomic_bool s_audio_thread_alive = false;
-
-static atomic_bool s_audio_record_failed = false;
+static atomic_bool s_audio_thread_active;
+enum { AUDIO_RECORD_IDLE, AUDIO_RECORD_ACTIVE, AUDIO_RECORD_STOPPING };
+static atomic_int s_audio_record_state;
+static atomic_flag s_audio_record_control = ATOMIC_FLAG_INIT;
+static size_t s_audio_record_start_tail;
+static size_t s_audio_record_stop_tail;
+static uint_fast32_t s_audio_record_start_drops;
 static char s_audio_record_paths[GUI_AUDIO_RECORD_OUTPUT_COUNT][GUI_AUDIO_RECORD_PATH_MAX];
-static unsigned s_audio_record_mask = 0;
-
-/* True when the current recording asked for at least one WAV output. */
-static bool audio_record_has_outputs(void)
-{
-    for (int i = 0; i < GUI_AUDIO_RECORD_OUTPUT_COUNT; i++) {
-        if (s_audio_record_paths[i][0]) return true;
-    }
-    return false;
-}
-
-/* End a record state without files: only from the state it was seen in (a
- * compare-and-swap, so a stale end never overwrites a new recording's
- * ACTIVE), and a requested WAV that was never opened is a failed one. */
-static void audio_record_end_unopened(int seen, const char *why)
-{
-    int expected = seen;
-    if (atomic_compare_exchange_strong(&s_audio_record_state, &expected, AUDIO_RECORD_IDLE) &&
-        audio_record_has_outputs()) {
-        atomic_store(&s_audio_record_failed, true);
-        fprintf(stderr, "[AUDIO] WAV recording ended without its files: %s\n", why);
-    }
-}
+static uint32_t s_audio_record_rate_hz;
+static unsigned s_audio_record_overwrite_mask;
+static atomic_bool s_audio_record_failed;
+static audio_ctx_t s_audio_ctx;
 
 // Playback monitoring (audio thread produces into queue; main thread consumes into AudioStream)
 static atomic_bool s_playback_enabled = false;
@@ -102,10 +86,14 @@ static atomic_bool s_playback_enabled = false;
 static atomic_bool s_monitor_session_active = false;
 static AudioStream s_play_stream;
 static bool s_play_stream_inited = false;
+static bool s_ld_mixed_attached;
 static int s_play_stream_chunk_frames;
 static atomic_size_t s_play_stream_epoch;
 static size_t s_play_stream_generation;
 static bool s_audio_device_inited = false;
+// GUI-thread only. A new monitor epoch may be waiting for its first pump,
+// so an old device/stream failure does not rule out output for that epoch.
+static size_t s_unavailable_output_epoch;
 
 // Resampler for source audio rate -> 48kHz conversion
 #if LIBSOXR_ENABLED
@@ -117,10 +105,29 @@ static size_t s_resampler_epoch;
 #endif
 
 // Both inputs share one device stream, but never one producer queue. Queue
-// guards use a single try-lock: monitoring can drop a block, never stall RF or
-// capture. A generation invalidates buffered PCM on source/mute/discontinuity.
+// guards use a single try-lock on realtime paths. An LD worker can retry
+// without blocking the device. A generation invalidates PCM on discontinuity.
 #define PLAY_Q_FRAMES 96000
 #define HIFI_Q_FRAMES 4096 // At most 85 ms at 48 kHz.
+#define HIFI_BURST_Q_FRAMES 16384
+#define HIFI_AC3_FRAME_SAMPLES 1536
+#define LD_PCM_RATE 48000u
+#define LD_RF_RATE 20000000u
+#define LD_PREFILL_FRAMES (LD_PCM_RATE * 120 / 1000)
+#define LD_RATE_QUEUE_LOW (LD_PREFILL_FRAMES * 2 / 3)
+#define LD_RATE_QUEUE_HIGH (HIFI_BURST_Q_FRAMES - LD_PREFILL_FRAMES)
+#define LD_RATE_AC3_RESERVE (2 * HIFI_AC3_FRAME_SAMPLES)
+#define LD_RATE_AC3_GUARD (LD_PCM_RATE * 20 / 1000)
+#define LD_RATE_AC3_CLOCK_SECONDS 4u
+#define LD_RATE_AC3_CLOCK_LEAD_FRAMES (LD_PCM_RATE * 4 / 1000)
+#define LD_PREFILL_AC3_RESERVE (LD_RATE_AC3_RESERVE + LD_PCM_RATE * 20 / 1000)
+#define LD_RATE_MAX_ADJUST 0.002
+#define LD_TIMESTAMP_JITTER_FRAMES 8u
+#define LD_TIMESTAMP_MAX_GAP_FRAMES (2 * HIFI_AC3_FRAME_SAMPLES)
+#define LD_CLOCK_STALE_US 200000u
+#define LD_MIXED_CLOCK_SPANS 32u
+#define LD_EOF_DEVICE_GRACE_US 50000u
+#define LD_EOF_DEVICE_TIMEOUT_US 1000000u
 static int16_t s_play_q[PLAY_Q_FRAMES * 2];
 static size_t s_play_q_head, s_play_q_count, s_play_q_epoch;
 // A sidecar seek invalidates only the legacy input. Keeping this separate
@@ -128,12 +135,64 @@ static size_t s_play_q_head, s_play_q_count, s_play_q_epoch;
 static atomic_size_t s_play_q_generation = 1;
 static size_t s_play_q_applied_generation;
 static atomic_flag s_play_q_guard = ATOMIC_FLAG_INIT;
-static int16_t s_hifi_q[HIFI_Q_FRAMES * 2];
-static size_t s_hifi_q_head, s_hifi_q_count, s_hifi_q_epoch;
+static int16_t s_hifi_q[HIFI_BURST_Q_FRAMES * 2];
+static size_t s_hifi_q_head, s_hifi_q_count;
+static atomic_size_t s_hifi_q_epoch;
+static bool s_hifi_q_primed;
+static uint64_t s_hifi_q_end_after_us, s_hifi_q_end_timeout_us;
+// Keep a completed period's horizon while the mixer starts the next period.
+static atomic_uint_fast64_t s_ld_mixed_pcm_until_us;
+static atomic_size_t s_ld_mixed_pcm_epoch, s_ld_mixed_pcm_inflight_epoch;
+static atomic_uint_fast64_t s_ld_pcm_progress_until_us;
+static atomic_bool s_ld_pcm_queue_remaining;
+/* Protected by s_hifi_q_guard. This remains the next expected position even
+ * when the queue is empty, so small RF timestamp rounding is harmless. */
+static bool s_ld_q_positioned;
+static uint64_t s_ld_q_frame;
+/* The queue stores source frames. The device consumes an independent clock,
+ * so track a bounded fractional read position without changing media stamps. */
+static double s_ld_rate_queue_level, s_ld_rate_fraction;
+static bool s_ld_rate_level_valid, s_ld_rate_ac3_protect;
 static atomic_flag s_hifi_q_guard = ATOMIC_FLAG_INIT;
 static atomic_uintptr_t s_hifi_source = 0;
+static atomic_bool s_hifi_burst_audio = false;
+static atomic_int s_rf_mode = GUI_AUDIO_RF_HIFI;
 static atomic_size_t s_monitor_epoch = 1;
 static atomic_bool s_stream_reset_requested = false;
+typedef struct {
+    uint64_t first;
+    size_t consumed;
+} ld_clock_read_t;
+
+typedef struct {
+    size_t offset, device_frames;
+    ld_clock_read_t media;
+} ld_clock_span_t;
+
+/* Owned by the mixer thread. The requests are in stream (48 kHz) frames,
+ * independent of the hardware's output rate and mixer subdivision. */
+typedef struct {
+    size_t epoch, pending, period;
+    uint64_t start_us, frames;
+    double lead, baseline;
+    bool timed, ac3, fast, has_pcm;
+    size_t span_count;
+    uint64_t hold, next_hold;
+    bool have_hold;
+    ld_clock_span_t spans[LD_MIXED_CLOCK_SPANS];
+} ld_mixed_clock_t;
+static ld_mixed_clock_t s_ld_mixed_clock;
+/* Single writer (device callback). Readers can skip an in-progress snapshot. */
+static atomic_uint s_ld_clock_sequence;
+static atomic_size_t s_ld_clock_epoch;
+static atomic_size_t s_ld_clock_device_frames;
+static atomic_uint_fast64_t s_ld_clock_first_frame, s_ld_clock_wall_us, s_ld_clock_updated_us;
+static atomic_bool s_ld_clock_have_hold;
+static atomic_size_t s_ld_clock_span_count;
+static struct {
+    atomic_size_t offset, device_frames, consumed;
+    atomic_uint_fast64_t first;
+} s_ld_clock_spans[LD_MIXED_CLOCK_SPANS];
 
 static inline int32_t signext24(uint32_t v)
 {
@@ -233,10 +292,25 @@ static size_t play_q_pop_samples(int16_t *out, size_t max_count)
            generation == atomic_load(&s_play_q_generation) ? n : 0;
 }
 
-void gui_audio_set_hifi_source(const void *source)
+void gui_audio_set_rf_source(const void *source, bool burst_audio, gui_audio_rf_mode_t mode)
 {
     uintptr_t next = (uintptr_t)source;
-    if (atomic_exchange(&s_hifi_source, next) != next) monitor_invalidate();
+    burst_audio = source && burst_audio;
+    if (!source) mode = GUI_AUDIO_RF_HIFI;
+    bool source_changed = atomic_exchange(&s_hifi_source, next) != next;
+    bool burst_changed = atomic_exchange(&s_hifi_burst_audio, burst_audio) != burst_audio;
+    bool mode_changed = atomic_exchange(&s_rf_mode, (int)mode) != (int)mode;
+    if (source_changed || burst_changed || mode_changed) monitor_invalidate();
+}
+
+void gui_audio_set_hifi_source_mode(const void *source, bool burst_audio)
+{
+    gui_audio_set_rf_source(source, burst_audio, GUI_AUDIO_RF_HIFI);
+}
+
+void gui_audio_set_hifi_source(const void *source)
+{
+    gui_audio_set_hifi_source_mode(source, false);
 }
 
 const void *gui_audio_get_hifi_source(void)
@@ -263,47 +337,433 @@ static int16_t hifi_float_to_i16(float sample)
     return (int16_t)lrintf(sample * 32767.0f);
 }
 
-void gui_audio_push_hifi(const void *source, const float *stereo_48k, size_t frames)
+static void ld_rate_reset(void)
+{
+    s_ld_rate_level_valid = false;
+    s_ld_rate_ac3_protect = false;
+    s_ld_rate_fraction = 0;
+}
+
+static void hifi_q_set_epoch(size_t epoch)
+{
+    if (atomic_load(&s_hifi_q_epoch) == epoch) return;
+    s_hifi_q_head = s_hifi_q_count = 0;
+    s_hifi_q_primed = false;
+    s_hifi_q_end_after_us = s_hifi_q_end_timeout_us = 0;
+    atomic_store(&s_ld_mixed_pcm_inflight_epoch, 0);
+    atomic_store(&s_ld_pcm_progress_until_us, 0);
+    atomic_store(&s_ld_pcm_queue_remaining, false);
+    s_ld_q_positioned = false;
+    ld_rate_reset();
+    atomic_store(&s_hifi_q_epoch, epoch);
+}
+
+static uint64_t ld_scale_position(uint64_t position, uint32_t from, uint32_t to)
+{
+    return position / from * to + position % from * to / from;
+}
+
+#ifndef GUI_AUDIO_CLOCK_US
+static uint64_t ld_clock_now_us(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER frequency, counter;
+    if (QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&counter)) {
+        uint64_t hz = (uint64_t)frequency.QuadPart, ticks = (uint64_t)counter.QuadPart;
+        return ticks / hz * 1000000u + ticks % hz * 1000000u / hz;
+    }
+#endif
+    return get_time_us();
+}
+#define GUI_AUDIO_CLOCK_US ld_clock_now_us
+#endif
+
+static bool ld_clock_mixed_position(uint64_t advance, uint64_t *frame)
+{
+    bool have_position = atomic_load(&s_ld_clock_have_hold);
+    const size_t count = atomic_load(&s_ld_clock_span_count);
+    for (size_t i = 0; i < count; ++i) {
+        const size_t offset = atomic_load(&s_ld_clock_spans[i].offset);
+        if (advance < offset) break;
+        const size_t device_frames = atomic_load(&s_ld_clock_spans[i].device_frames);
+        const size_t consumed = atomic_load(&s_ld_clock_spans[i].consumed);
+        const uint64_t first = atomic_load(&s_ld_clock_spans[i].first);
+        const uint64_t within = advance - offset;
+        have_position = true;
+        if (within < device_frames) {
+            *frame = first + (uint64_t)((double)within * consumed / device_frames);
+            break;
+        }
+        *frame = first + consumed;
+    }
+    return have_position;
+}
+
+bool gui_audio_get_ld_position(const void *source, uint64_t *sample)
+{
+    const size_t epoch = atomic_load(&s_monitor_epoch);
+    const unsigned sequence = atomic_load(&s_ld_clock_sequence);
+    if (!source || !sample || (sequence & 1u) ||
+        atomic_load(&s_rf_mode) != GUI_AUDIO_RF_LD_TIMED ||
+        !atomic_load(&s_playback_enabled) || !atomic_load(&s_monitor_session_active) ||
+        atomic_load(&s_hifi_source) != (uintptr_t)source ||
+        atomic_load(&s_play_stream_epoch) != epoch || atomic_load(&s_ld_clock_epoch) != epoch)
+        return false;
+    size_t device_frames = atomic_load(&s_ld_clock_device_frames);
+    uint64_t first = atomic_load(&s_ld_clock_first_frame);
+    uint64_t start_us = atomic_load(&s_ld_clock_wall_us);
+    uint64_t updated_us = atomic_load(&s_ld_clock_updated_us);
+    uint64_t now = GUI_AUDIO_CLOCK_US();
+    if (!device_frames || now < updated_us || now < start_us ||
+        now - updated_us > LD_CLOCK_STALE_US) return false;
+    const uint64_t advance = ld_scale_position(now - start_us, 1000000u, LD_PCM_RATE);
+    uint64_t frame = first;
+    if (!ld_clock_mixed_position(advance, &frame) ||
+        sequence != atomic_load(&s_ld_clock_sequence) || epoch != atomic_load(&s_monitor_epoch))
+        return false;
+    *sample = ld_scale_position(frame, LD_PCM_RATE, LD_RF_RATE);
+    return true;
+}
+
+static bool hifi_q_source_current(const void *source, size_t epoch, bool timed)
+{
+    return epoch == atomic_load(&s_monitor_epoch) && atomic_load(&s_playback_enabled) &&
+           atomic_load(&s_monitor_session_active) &&
+           (atomic_load(&s_rf_mode) == GUI_AUDIO_RF_LD_TIMED) == timed &&
+           atomic_load(&s_hifi_source) == (uintptr_t)source;
+}
+
+static void hifi_q_push(const void *source, const float *stereo_48k, size_t frames,
+                        bool timed, uint64_t end_sample, bool (*current)(const void *source),
+                        bool retry_busy)
 {
     const size_t epoch = atomic_load(&s_monitor_epoch);
     if (!source || !stereo_48k || !frames || frames > SIZE_MAX / 2 ||
-        !atomic_load(&s_playback_enabled) || !atomic_load(&s_monitor_session_active) ||
-        atomic_load(&s_hifi_source) != (uintptr_t)source) return;
-    if (atomic_flag_test_and_set(&s_hifi_q_guard)) return;
-    if (epoch != atomic_load(&s_monitor_epoch) ||
-        !atomic_load(&s_monitor_session_active)) {
-        atomic_flag_clear(&s_hifi_q_guard);
-        return;
+        !hifi_q_source_current(source, epoch, timed)) return;
+    int retry_delay_ms = 0;
+    while (atomic_flag_test_and_set(&s_hifi_q_guard)) {
+        if (!retry_busy || !hifi_q_source_current(source, epoch, timed) ||
+            (current && !current(source))) return;
+        // Any LD packet may be the last one before the UI observes EOF.
+        // Yield first so a brief device callback need not cost a timer tick.
+        thrd_sleep_ms(retry_delay_ms);
+        retry_delay_ms = 1;
     }
-    if (s_hifi_q_epoch != epoch) {
+    if (!hifi_q_source_current(source, epoch, timed) || (current && !current(source)))
+        goto unlock;
+    hifi_q_set_epoch(epoch);
+    size_t silence = 0;
+    if (timed) {
+        uint64_t end = ld_scale_position(end_sample, LD_RF_RATE, LD_PCM_RATE);
+        if (end < frames) {
+            /* A decoder can report a filter delay before media sample zero. */
+            stereo_48k += (frames - (size_t)end) * 2;
+            frames = (size_t)end;
+        }
+        if (!frames) goto unlock;
+        uint64_t first = end - frames;
+        uint64_t expected = s_ld_q_frame + s_hifi_q_count;
+        if (!s_ld_q_positioned ||
+            (first > expected && first - expected > LD_TIMESTAMP_MAX_GAP_FRAMES)) {
+            s_hifi_q_head = s_hifi_q_count = 0;
+            s_hifi_q_primed = false;
+            ld_rate_reset();
+            s_ld_q_frame = first;
+            s_ld_q_positioned = true;
+        } else if (first > expected && first - expected > LD_TIMESTAMP_JITTER_FRAMES) {
+            /* A skipped packet or contention must not discard the already
+             * queued reserve. Keep its media interval, filled with silence. */
+            silence = (size_t)(first - expected);
+        } else if (first < expected && expected - first > LD_TIMESTAMP_JITTER_FRAMES) {
+            if (end <= expected) goto unlock;
+            size_t overlap = (size_t)(expected - first);
+            stereo_48k += overlap * 2;
+            frames -= overlap;
+        }
+    }
+    const size_t capacity = timed || atomic_load(&s_hifi_burst_audio)
+        ? HIFI_BURST_Q_FRAMES : HIFI_Q_FRAMES;
+    if (frames > capacity) {
+        size_t skip = frames - capacity;
+        stereo_48k += skip * 2;
+        if (timed) {
+            s_ld_q_frame += s_hifi_q_count + silence + skip;
+            s_hifi_q_head = s_hifi_q_count = 0;
+            silence = 0;
+        }
+        frames = capacity;
+    }
+    if (silence > capacity - frames) {
+        s_ld_q_frame += s_hifi_q_count + silence - (capacity - frames);
         s_hifi_q_head = s_hifi_q_count = 0;
-        s_hifi_q_epoch = epoch;
+        silence = capacity - frames;
     }
-    if (!atomic_load(&s_playback_enabled) || !atomic_load(&s_monitor_session_active) ||
-        atomic_load(&s_hifi_source) != (uintptr_t)source) {
-        atomic_flag_clear(&s_hifi_q_guard);
-        return;
-    }
-    if (frames > HIFI_Q_FRAMES) {
-        stereo_48k += (frames - HIFI_Q_FRAMES) * 2;
-        frames = HIFI_Q_FRAMES;
-    }
-    if (frames > HIFI_Q_FRAMES - s_hifi_q_count) {
-        size_t drop = frames - (HIFI_Q_FRAMES - s_hifi_q_count);
-        s_hifi_q_head = (s_hifi_q_head + drop) % HIFI_Q_FRAMES;
+    if (s_hifi_q_count > capacity - frames - silence) {
+        size_t drop = s_hifi_q_count - (capacity - frames - silence);
+        s_hifi_q_head = (s_hifi_q_head + drop) % HIFI_BURST_Q_FRAMES;
         s_hifi_q_count -= drop;
+        if (timed) s_ld_q_frame += drop;
     }
-    size_t tail = (s_hifi_q_head + s_hifi_q_count) % HIFI_Q_FRAMES;
+    size_t tail = (s_hifi_q_head + s_hifi_q_count) % HIFI_BURST_Q_FRAMES;
+    if (silence) {
+        size_t first = HIFI_BURST_Q_FRAMES - tail;
+        if (first > silence) first = silence;
+        memset(s_hifi_q + tail * 2, 0, first * 2 * sizeof(*s_hifi_q));
+        memset(s_hifi_q, 0, (silence - first) * 2 * sizeof(*s_hifi_q));
+        tail = (tail + silence) % HIFI_BURST_Q_FRAMES;
+    }
     for (size_t i = 0; i < frames; ++i) {
-        size_t dst = ((tail + i) % HIFI_Q_FRAMES) * 2;
+        size_t dst = ((tail + i) % HIFI_BURST_Q_FRAMES) * 2;
         s_hifi_q[dst] = hifi_float_to_i16(stereo_48k[i * 2]);
         s_hifi_q[dst + 1] = hifi_float_to_i16(stereo_48k[i * 2 + 1]);
     }
-    s_hifi_q_count += frames;
+    s_hifi_q_count += silence + frames;
+unlock:
     atomic_flag_clear(&s_hifi_q_guard);
 }
 
-static size_t hifi_q_pop_samples(int16_t *out, size_t max_count, size_t epoch)
+void gui_audio_push_hifi(const void *source, const float *stereo_48k, size_t frames)
+{
+    hifi_q_push(source, stereo_48k, frames, false, 0, NULL, false);
+}
+
+void gui_audio_push_rf(const void *source, const float *stereo_48k, size_t frames,
+                       uint64_t end_sample)
+{
+    gui_audio_push_rf_checked(source, stereo_48k, frames, end_sample, NULL);
+}
+
+void gui_audio_push_rf_checked(const void *source, const float *stereo_48k, size_t frames,
+                              uint64_t end_sample, bool (*current)(const void *source))
+{
+    hifi_q_push(source, stereo_48k, frames, atomic_load(&s_rf_mode) == GUI_AUDIO_RF_LD_TIMED,
+                end_sample, current, false);
+}
+
+void gui_audio_push_ld(const void *source, const float *stereo_48k, size_t frames,
+                       uint64_t end_sample, bool (*current)(const void *source))
+{
+    hifi_q_push(source, stereo_48k, frames, atomic_load(&s_rf_mode) == GUI_AUDIO_RF_LD_TIMED,
+                end_sample, current, true);
+}
+
+bool gui_audio_rf_output_unavailable(void)
+{
+    return s_unavailable_output_epoch == atomic_load(&s_monitor_epoch);
+}
+
+static uint64_t ld_mixed_pcm_until(size_t epoch)
+{
+    return epoch == atomic_load(&s_ld_mixed_pcm_epoch) ?
+           atomic_load(&s_ld_mixed_pcm_until_us) : 0;
+}
+
+bool gui_audio_ld_tail_pending(void)
+{
+    const size_t epoch = atomic_load(&s_monitor_epoch);
+    const uint64_t now = GUI_AUDIO_CLOCK_US();
+    const bool draining = epoch == atomic_load(&s_hifi_q_epoch) &&
+        now < atomic_load(&s_ld_pcm_progress_until_us) &&
+        (atomic_load(&s_ld_pcm_queue_remaining) ||
+         epoch == atomic_load(&s_ld_mixed_pcm_inflight_epoch));
+    return (draining || now < ld_mixed_pcm_until(epoch)) &&
+           epoch == atomic_load(&s_monitor_epoch);
+}
+
+bool gui_audio_finish_rf_source(const void *source)
+{
+    const size_t epoch = atomic_load(&s_monitor_epoch);
+    if (!source || atomic_load(&s_hifi_source) != (uintptr_t)source ||
+        !atomic_load(&s_playback_enabled) || !atomic_load(&s_monitor_session_active) ||
+        s_unavailable_output_epoch == epoch) return true;
+    if (atomic_flag_test_and_set(&s_hifi_q_guard)) return false;
+    if (epoch != atomic_load(&s_monitor_epoch)) {
+        atomic_flag_clear(&s_hifi_q_guard);
+        return true;
+    }
+    hifi_q_set_epoch(epoch);
+    uint64_t now = GUI_AUDIO_CLOCK_US();
+    if (!s_hifi_q_end_timeout_us) {
+        // A mixer callback may already have read the final PCM. Keep its
+        // device buffer alive briefly and bound drain if the device stalls.
+        s_hifi_q_end_after_us = now + LD_EOF_DEVICE_GRACE_US;
+        s_hifi_q_end_timeout_us = now + LD_EOF_DEVICE_TIMEOUT_US;
+        if (epoch == atomic_load(&s_ld_mixed_pcm_inflight_epoch)) {
+            atomic_store(&s_ld_pcm_queue_remaining, s_hifi_q_count != 0);
+            atomic_store(&s_ld_pcm_progress_until_us, s_hifi_q_end_timeout_us);
+        }
+    }
+    const bool stalled = now >= s_hifi_q_end_timeout_us;
+    const bool inflight = epoch == atomic_load(&s_ld_mixed_pcm_inflight_epoch);
+    // Read the horizon after the in-flight flag: its publisher stores the
+    // complete period deadline before clearing that flag.
+    const bool device_drained = now >= s_hifi_q_end_after_us &&
+        now >= ld_mixed_pcm_until(epoch) && (!inflight || stalled);
+    bool done = epoch != atomic_load(&s_monitor_epoch) ||
+        (device_drained && (!s_hifi_q_count || stalled));
+    atomic_flag_clear(&s_hifi_q_guard);
+    return done;
+}
+
+/* Silence creates a hole on the device axis, not on the media axis.
+ * Coalesce contiguous media so a normal period occupies just one span. */
+static void ld_mixed_add_clock_span(ld_mixed_clock_t *clock, size_t offset,
+                                  size_t device_frames, ld_clock_read_t read)
+{
+    clock->next_hold = read.first + read.consumed;
+    if (clock->span_count) {
+        ld_clock_span_t *last = &clock->spans[clock->span_count - 1];
+        if (last->offset + last->device_frames == offset &&
+            last->media.first + last->media.consumed == read.first) {
+            last->device_frames += device_frames;
+            last->media.consumed += read.consumed;
+            return;
+        }
+    }
+    if (clock->span_count < LD_MIXED_CLOCK_SPANS)
+        clock->spans[clock->span_count++] = (ld_clock_span_t){offset, device_frames, read};
+}
+
+static void ld_mixed_publish_clock(ld_mixed_clock_t *clock, size_t requested, uint64_t now)
+{
+    const size_t count = clock->span_count;
+    const uint64_t previous_us = atomic_load(&s_ld_clock_updated_us);
+    const bool have_hold = clock->have_hold && now >= previous_us &&
+                           now - previous_us <= LD_CLOCK_STALE_US;
+    atomic_fetch_add(&s_ld_clock_sequence, 1);
+    atomic_store(&s_ld_clock_epoch, clock->epoch);
+    atomic_store(&s_ld_clock_first_frame, clock->hold);
+    atomic_store(&s_ld_clock_have_hold, have_hold);
+    atomic_store(&s_ld_clock_device_frames, count ? requested : 0);
+    atomic_store(&s_ld_clock_wall_us, now);
+    atomic_store(&s_ld_clock_updated_us, now);
+    for (size_t i = 0; i < count; ++i) {
+        const ld_clock_span_t *span = &clock->spans[i];
+        atomic_store(&s_ld_clock_spans[i].offset, span->offset);
+        atomic_store(&s_ld_clock_spans[i].device_frames, span->device_frames);
+        atomic_store(&s_ld_clock_spans[i].first, span->media.first);
+        atomic_store(&s_ld_clock_spans[i].consumed, span->media.consumed);
+    }
+    atomic_store(&s_ld_clock_span_count, count);
+    atomic_fetch_add(&s_ld_clock_sequence, 1);
+    clock->have_hold = count != 0;
+    clock->hold = clock->next_hold;
+}
+
+/* Raylib can split one device period into several stream requests. Its
+ * mixed processor runs once after those requests, on the same thread.
+ * Observe the actual 48 kHz input total, including requests answered with
+ * silence. The next period uses this total for its queue targets. */
+static void ld_mixed_complete_period(void *buffer, unsigned int native_frames)
+{
+    (void)buffer;
+    (void)native_frames;
+    ld_mixed_clock_t *clock = &s_ld_mixed_clock;
+    const size_t requested = clock->pending;
+    const bool has_pcm = clock->has_pcm;
+    clock->pending = 0;
+    clock->has_pcm = false;
+    if (!requested || clock->epoch != atomic_load(&s_monitor_epoch)) {
+        clock->span_count = 0;
+        return;
+    }
+    const uint64_t now = GUI_AUDIO_CLOCK_US();
+    if (clock->timed) ld_mixed_publish_clock(clock, requested, now);
+    if (has_pcm) {
+        // The final PCM can be in any stream slice. The device owns the
+        // whole mixed period, even if the queue emptied before EOF polling.
+        uint64_t until = now + LD_EOF_DEVICE_GRACE_US +
+                         ld_scale_position(requested, LD_PCM_RATE, 1000000u);
+        const uint64_t prior_until = ld_mixed_pcm_until(clock->epoch);
+        if (until < prior_until) until = prior_until;
+        atomic_store(&s_ld_mixed_pcm_until_us, until);
+        atomic_store(&s_ld_mixed_pcm_epoch, clock->epoch);
+        size_t pending = clock->epoch;
+        atomic_compare_exchange_strong(&s_ld_mixed_pcm_inflight_epoch, &pending, 0);
+    }
+    clock->span_count = 0;
+    clock->period = requested;
+    if (!clock->ac3 || clock->fast) return;
+
+    if (!clock->frames || now < clock->start_us) {
+        clock->start_us = now;
+        clock->frames = 0;
+        clock->lead = clock->baseline = 0;
+    }
+    const uint64_t elapsed = now - clock->start_us;
+    const double lead = (double)clock->frames - (double)elapsed * LD_PCM_RATE / 1000000u;
+    clock->frames += requested;
+    clock->lead += (double)requested / (LD_PCM_RATE * LD_RATE_AC3_CLOCK_SECONDS) *
+                   (lead - clock->lead);
+    if (elapsed < UINT64_C(1000000) * LD_RATE_AC3_CLOCK_SECONDS)
+        clock->baseline = clock->lead;
+    clock->fast = clock->lead - clock->baseline > LD_RATE_AC3_CLOCK_LEAD_FRAMES;
+}
+
+/* Correct sustained clock drift before it can exhaust the playback reserve.
+ * Measure queue level over the callback interval, with one second of
+ * smoothing so the ordinary 40 ms AC-3 bursts don't drive the rate. A
+ * wide deadband keeps the normal path at exactly one source frame per
+ * device frame. The same rate and phase apply to both stereo channels. */
+static bool ld_rate_read(int16_t *out, size_t frames, size_t period,
+                         bool burst_audio, bool device_ahead, size_t *consumed)
+{
+    double level = (double)s_hifi_q_count - 0.5 * frames;
+    if (!s_ld_rate_level_valid) {
+        s_ld_rate_queue_level = level;
+        s_ld_rate_level_valid = true;
+    } else {
+        s_ld_rate_queue_level += (double)frames / LD_PCM_RATE * (level - s_ld_rate_queue_level);
+    }
+    // Callback phase alone can give a low average at exact clock rates.
+    // Raise the target on sustained device lead, before a delayed burst can
+    // jump straight from ample reserve to a short read. Also react immediately
+    // to a small actual reserve. Keep protection for this primed run.
+    double low = LD_RATE_QUEUE_LOW;
+    if (burst_audio) {
+        s_ld_rate_ac3_protect |= device_ahead || s_hifi_q_count - frames < LD_RATE_AC3_GUARD;
+        if (s_ld_rate_ac3_protect && low < 0.5 * period + LD_RATE_AC3_RESERVE)
+            low = fmin(LD_RATE_QUEUE_HIGH, 0.5 * period + LD_RATE_AC3_RESERVE);
+    }
+    double error = 0;
+    if (s_ld_rate_queue_level < low)
+        error = s_ld_rate_queue_level - low;
+    else if (s_ld_rate_queue_level > LD_RATE_QUEUE_HIGH)
+        error = s_ld_rate_queue_level - LD_RATE_QUEUE_HIGH;
+    /* About 2 ppm per frame outside the deadband, limited to +/-0.2%. */
+    double adjust = error / (10 * LD_PCM_RATE);
+    if (adjust > LD_RATE_MAX_ADJUST) adjust = LD_RATE_MAX_ADJUST;
+    if (adjust < -LD_RATE_MAX_ADJUST) adjust = -LD_RATE_MAX_ADJUST;
+    const double phase = s_ld_rate_fraction;
+    if (adjust == 0 && phase == 0) return false;
+
+    const double step = 1 + adjust;
+    const double end = phase + frames * step;
+    const size_t used = (size_t)end;
+    const size_t last = (size_t)(phase + (frames - 1) * step);
+    if (used > s_hifi_q_count || last + 1 >= s_hifi_q_count) {
+        s_ld_rate_fraction = 0;
+        return false;
+    }
+    for (size_t i = 0; i < frames; ++i) {
+        double position = phase + i * step;
+        size_t index = (size_t)position;
+        double fraction = position - index;
+        size_t a = (s_hifi_q_head + index) % HIFI_BURST_Q_FRAMES;
+        size_t b = (a + 1) % HIFI_BURST_Q_FRAMES;
+        for (size_t channel = 0; channel < 2; ++channel) {
+            int left = s_hifi_q[a * 2 + channel];
+            int right = s_hifi_q[b * 2 + channel];
+            out[i * 2 + channel] = (int16_t)lrint(left + (right - left) * fraction);
+        }
+    }
+    s_ld_rate_fraction = end - used;
+    *consumed = used;
+    return true;
+}
+
+static size_t hifi_q_pop_samples(int16_t *out, size_t max_count, size_t epoch,
+                                 size_t period, bool device_ahead, ld_clock_read_t *read)
 {
     if (!out || !max_count || atomic_flag_test_and_set(&s_hifi_q_guard)) return 0;
     // A source/gap may change between the callback's precheck and this lock.
@@ -312,18 +772,64 @@ static size_t hifi_q_pop_samples(int16_t *out, size_t max_count, size_t epoch)
         atomic_flag_clear(&s_hifi_q_guard);
         return 0;
     }
-    if (s_hifi_q_epoch != epoch) {
-        s_hifi_q_head = s_hifi_q_count = 0;
-        s_hifi_q_epoch = epoch;
+    hifi_q_set_epoch(epoch);
+    const size_t wanted = max_count / 2;
+    const int mode = atomic_load(&s_rf_mode);
+    const bool timed = mode == GUI_AUDIO_RF_LD_TIMED;
+    const bool ld_tail = mode != GUI_AUDIO_RF_HIFI;
+    const bool burst_audio = atomic_load(&s_hifi_burst_audio);
+    if (!s_hifi_q_end_timeout_us && (timed || burst_audio) && !s_hifi_q_primed) {
+        /* LD interleaving delivers one or two AC-3 frames together every 40 ms.
+         * Prime the callback with a frame of reserve for that delivery jitter. */
+        size_t prefill = period > HIFI_BURST_Q_FRAMES - HIFI_AC3_FRAME_SAMPLES
+            ? HIFI_BURST_Q_FRAMES : period + HIFI_AC3_FRAME_SAMPLES;
+        if (prefill < 2 * HIFI_AC3_FRAME_SAMPLES) prefill = 2 * HIFI_AC3_FRAME_SAMPLES;
+        if (timed && burst_audio && prefill < HIFI_BURST_Q_FRAMES / 2) {
+            // Start above the correction threshold at normal clock rates.
+            // Leave at least half the ring free for the next producer burst.
+            prefill = period + LD_PREFILL_AC3_RESERVE;
+            if (prefill > HIFI_BURST_Q_FRAMES / 2) prefill = HIFI_BURST_Q_FRAMES / 2;
+        }
+        if (timed && prefill < LD_PREFILL_FRAMES) prefill = LD_PREFILL_FRAMES;
+        if (s_hifi_q_count < prefill) {
+            atomic_flag_clear(&s_hifi_q_guard);
+            return 0;
+        }
+        s_hifi_q_primed = true;
     }
-    size_t frames = s_hifi_q_count < max_count / 2 ? s_hifi_q_count : max_count / 2;
-    for (size_t i = 0; i < frames; ++i) {
-        size_t src = ((s_hifi_q_head + i) % HIFI_Q_FRAMES) * 2;
-        out[i * 2] = s_hifi_q[src];
-        out[i * 2 + 1] = s_hifi_q[src + 1];
+    size_t frames = s_hifi_q_count < wanted ? s_hifi_q_count : wanted;
+    if (frames < wanted) s_hifi_q_primed = false;
+    if (timed && (frames < wanted || s_hifi_q_end_timeout_us)) ld_rate_reset();
+    size_t consumed = frames;
+    if (!timed || s_hifi_q_end_timeout_us || frames != wanted || !frames ||
+        !ld_rate_read(out, frames, period, burst_audio, device_ahead, &consumed)) {
+        for (size_t i = 0; i < frames; ++i) {
+            size_t src = ((s_hifi_q_head + i) % HIFI_BURST_Q_FRAMES) * 2;
+            out[i * 2] = s_hifi_q[src];
+            out[i * 2 + 1] = s_hifi_q[src + 1];
+        }
     }
-    s_hifi_q_head = (s_hifi_q_head + frames) % HIFI_Q_FRAMES;
-    s_hifi_q_count -= frames;
+    s_hifi_q_head = (s_hifi_q_head + consumed) % HIFI_BURST_Q_FRAMES;
+    s_hifi_q_count -= consumed;
+    if (ld_tail && frames)
+        atomic_store(&s_ld_mixed_pcm_inflight_epoch, epoch);
+    if (frames && s_hifi_q_end_timeout_us) {
+        const uint64_t now = GUI_AUDIO_CLOCK_US();
+        // A late device callback made progress. Only a full timeout without
+        // further PCM consumption should abandon the remaining queue.
+        s_hifi_q_end_timeout_us = now + LD_EOF_DEVICE_TIMEOUT_US;
+        if (ld_tail) {
+            atomic_store(&s_ld_pcm_queue_remaining, s_hifi_q_count != 0);
+            atomic_store(&s_ld_pcm_progress_until_us, s_hifi_q_end_timeout_us);
+        } else {
+            s_hifi_q_end_after_us = now + LD_EOF_DEVICE_GRACE_US +
+                                   ld_scale_position(wanted, LD_PCM_RATE, 1000000u);
+        }
+    }
+    if (timed) {
+        if (read) *read = (ld_clock_read_t){s_ld_q_frame, consumed};
+        s_ld_q_frame += consumed;
+    }
     atomic_flag_clear(&s_hifi_q_guard);
     return epoch == atomic_load(&s_monitor_epoch) ? frames * 2 : 0;
 }
@@ -337,17 +843,40 @@ static void hifi_stream_callback(void *buffer, unsigned int frames)
     int16_t *out = buffer;
     const size_t wanted = (size_t)frames * 2;
     const size_t epoch = atomic_load(&s_monitor_epoch);
-    size_t got = 0;
+    const int mode = atomic_load(&s_rf_mode);
+    const bool timed = mode == GUI_AUDIO_RF_LD_TIMED;
+    size_t got = 0, device_offset = 0;
+    ld_clock_read_t read = {0};
+    ld_mixed_clock_t *clock = NULL;
     if (epoch == atomic_load(&s_play_stream_epoch) &&
         atomic_load(&s_playback_enabled) && atomic_load(&s_monitor_session_active) &&
         !monitor_legacy_selected()) {
-        got = hifi_q_pop_samples(out, wanted, epoch);
+        size_t period = frames;
+        bool device_ahead = false;
+        if (mode != GUI_AUDIO_RF_HIFI) {
+            clock = &s_ld_mixed_clock;
+            if (clock->epoch != epoch) {
+                *clock = (ld_mixed_clock_t){.epoch = epoch, .timed = timed,
+                    .ac3 = timed && atomic_load(&s_hifi_burst_audio)};
+            }
+            device_offset = clock->pending;
+            clock->pending += frames;
+            if (clock->ac3) {
+                if (clock->period > period) period = clock->period;
+                device_ahead = clock->fast;
+            }
+        }
+        got = hifi_q_pop_samples(out, wanted, epoch, period, device_ahead, &read);
     }
     // Source/mute/stop changes invalidate a concurrent pop too. The callback
     // never allocates, waits for PCM or calls device/stream lifecycle functions.
     if (epoch != atomic_load(&s_monitor_epoch) || epoch != atomic_load(&s_play_stream_epoch) ||
         !atomic_load(&s_playback_enabled) || !atomic_load(&s_monitor_session_active) ||
         monitor_legacy_selected()) got = 0;
+    if (clock && got) {
+        clock->has_pcm = true;
+        if (timed) ld_mixed_add_clock_span(clock, device_offset, got / 2, read);
+    }
     if (got < wanted) memset(out + got, 0, (wanted - got) * sizeof(*out));
 }
 
@@ -422,16 +951,10 @@ static void audio_update_peaks(gui_app_t *app, const uint8_t *buf, size_t len)
     for (int ch = 0; ch < 4; ch++) {
         atomic_store(&app->audio_peak[ch], peak[ch]);
     }
+    // Device audio is arriving: real CH3/4 for the Hi-Fi takeover rule.
+    atomic_store(&app->audio_rx_ms, get_time_ms());
 }
 
-/* --- F1: record-alignment helpers ---------------------------------------
- *
- * The clockgen capture path writes BUF_CAPTURE_AUDIO in 576 B blocks
- * (48 frames x 12 B = ~1 ms @ 46,875 Hz, matching the ALSA readi period).
- * Reading/discarding at that same granularity reaches the ring's current
- * write position ("now") with at most one producer block of residual.
- */
-#define AUDIO_SYNC_CHUNK_BYTES 576
 
 // Write one already-read audio block to the enabled output files using the
 // same conversion path as the main loop (4ch direct + 1ch/2ch conversions).
@@ -458,38 +981,85 @@ static void audio_write_recorded_block(audio_ctx_t *a, const uint8_t *buf, size_
     a->total_bytes += n;
 }
 
-// Discard all currently-buffered capture audio (up to the ring's write
-// position = "now") so a recording session starts at the transition instant
-// instead of writing up to one full read block (~350 ms) of pre-record audio.
-static uint64_t audio_discard_ring_to_now(audio_ctx_t *a)
+// Serialize publication of the stop cursor with the worker's commitment
+// to a full-block write. No file I/O or ringbuffer waits hold this lock.
+static void audio_record_lock(void)
 {
+    while (atomic_flag_test_and_set(&s_audio_record_control)) thrd_sleep_ms(1);
+}
+
+static void audio_record_unlock(void)
+{
+    atomic_flag_clear(&s_audio_record_control);
+}
+
+// A read acquired while idle may finish after Start, but only if that
+// entire block was published before the start cursor. Ignore cursors the
+// monitor has already crossed. The ring wraps at twice its capacity.
+static size_t audio_record_bytes_to_cursor(const buffer_manager_t *buffers, size_t tail)
+{
+    const ringbuffer_t *ring = &buffers->buffers[BUF_CAPTURE_AUDIO];
+    size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    size_t bytes = tail >= head ? tail - head : ring->buffer_size * 2 - (head - tail);
+    return bytes <= ring->buffer_size ? bytes - bytes % 12 : 0;
+}
+
+static uint64_t audio_discard_ring_to_start(audio_ctx_t *a)
+{
+    size_t remaining = audio_record_bytes_to_cursor(a->bufmgr, s_audio_record_start_tail);
     uint64_t dropped = 0;
-    if (!a || !a->bufmgr) return 0;
-    for (;;) {
-        void *d = bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO,
-                                    AUDIO_SYNC_CHUNK_BYTES, 0);
-        if (!d) break;
-        bufmgr_read_end(a->bufmgr, BUF_CAPTURE_AUDIO, AUDIO_SYNC_CHUNK_BYTES);
-        dropped += AUDIO_SYNC_CHUNK_BYTES;
+    while (remaining > 0) {
+        size_t take = remaining < BUFFER_AUDIO_READ_SIZE ? remaining : BUFFER_AUDIO_READ_SIZE;
+        if (!bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO, take, 0)) {
+            atomic_store(&s_audio_record_failed, true);
+            break;
+        }
+        bufmgr_read_end(a->bufmgr, BUF_CAPTURE_AUDIO, take);
+        dropped += take;
+        remaining -= take;
     }
     return dropped;
 }
 
-// Flush all currently-buffered capture audio (up to "now") to the open
-// output files so a recording session ends at the transition instant instead
-// of losing up to one full read block (~350 ms) of tail audio.
+static size_t audio_record_limit_block(const buffer_manager_t *buffers, size_t bytes)
+{
+    audio_record_lock();
+    int state = atomic_load(&s_audio_record_state);
+    if (state == AUDIO_RECORD_STOPPING) {
+        size_t pending = audio_record_bytes_to_cursor(buffers, s_audio_record_stop_tail);
+        if (bytes > pending) bytes = pending;
+    } else if (state != AUDIO_RECORD_ACTIVE) {
+        bytes = 0;
+    }
+    audio_record_unlock();
+    return bytes;
+}
+
+// Drain only complete PCM frames through the producer position captured at
+// Stop. When the capture itself ends without a record stop, drain what is left.
 static uint64_t audio_flush_ring_to_files(audio_ctx_t *a)
 {
     uint64_t flushed = 0;
     if (!a || !a->bufmgr) return 0;
-    for (;;) {
-        void *d = bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO,
-                                    AUDIO_SYNC_CHUNK_BYTES, 0);
-        if (!d) break;
-        audio_update_peaks(a->app, (const uint8_t *)d, AUDIO_SYNC_CHUNK_BYTES);
-        audio_write_recorded_block(a, (const uint8_t *)d, AUDIO_SYNC_CHUNK_BYTES);
-        bufmgr_read_end(a->bufmgr, BUF_CAPTURE_AUDIO, AUDIO_SYNC_CHUNK_BYTES);
-        flushed += AUDIO_SYNC_CHUNK_BYTES;
+    const size_t frame_bytes = 12;
+    audio_record_lock();
+    size_t remaining = atomic_load(&s_audio_record_state) == AUDIO_RECORD_STOPPING
+        ? audio_record_bytes_to_cursor(a->bufmgr, s_audio_record_stop_tail)
+        : bufmgr_fill_level(a->bufmgr, BUF_CAPTURE_AUDIO);
+    audio_record_unlock();
+    remaining -= remaining % frame_bytes;
+    while (remaining > 0) {
+        size_t take = remaining < BUFFER_AUDIO_READ_SIZE ? remaining : BUFFER_AUDIO_READ_SIZE;
+        void *data = bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO, take, 0);
+        if (!data) {
+            atomic_store(&s_audio_record_failed, true);
+            break;
+        }
+        audio_update_peaks(a->app, (const uint8_t *)data, take);
+        audio_write_recorded_block(a, (const uint8_t *)data, take);
+        bufmgr_read_end(a->bufmgr, BUF_CAPTURE_AUDIO, take);
+        flushed += take;
+        remaining -= take;
     }
     return flushed;
 }
@@ -598,92 +1168,73 @@ static void audio_monitor_captured_pcm(gui_app_t *app, const uint8_t *buf, size_
 }
 #endif
 
-/* Open the latched WAV outputs (quad, 1/2, 3/4, mono 1-4) with a placeholder
- * header. An output whose overwrite bit is clear is created exclusively. Any
- * failure marks the recording failed; the other outputs still open. */
-static void audio_open_record_files(audio_ctx_t *a)
+static bool audio_close_record_file(FILE **file, uint64_t frames, uint32_t rate_hz, int channels)
 {
-    FILE **slot[GUI_AUDIO_RECORD_OUTPUT_COUNT] = {
-        &a->f_4ch, &a->f_2ch[0], &a->f_2ch[1],
-        &a->f_1ch[0], &a->f_1ch[1], &a->f_1ch[2], &a->f_1ch[3]
-    };
-    wave_header_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    for (int i = 0; i < GUI_AUDIO_RECORD_OUTPUT_COUNT; i++) {
-        *slot[i] = NULL;
-        if (!s_audio_record_paths[i][0]) continue;
-        const char *mode = (s_audio_record_mask & (1u << i)) ? "wb" : "wbx";
-        FILE *f = file_open_utf8(s_audio_record_paths[i], mode);
-        if (!f || fwrite(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
-            fprintf(stderr, "[AUDIO] Failed to open WAV output %s: %s\n",
-                    s_audio_record_paths[i], strerror(errno));
-            if (f) fclose(f);
-            atomic_store(&s_audio_record_failed, true);
-            continue;
-        }
-        *slot[i] = f;
-        if (i == 1 || i == 2) a->convert_2ch = true;
-        if (i >= 3) a->convert_1ch = true;
-    }
-    a->total_bytes = 0;
-    if (a->convert_1ch && !a->buffer_1ch[0]) {
-        a->buffer_1ch[0] = aligned_alloc(32, BUFFER_AUDIO_READ_SIZE);
-        if (!a->buffer_1ch[0]) {
-            fprintf(stderr, "[AUDIO] Failed to allocate 1ch buffer\n");
-            for (int i = 0; i < 4; i++) {
-                if (a->f_1ch[i]) { fclose(a->f_1ch[i]); a->f_1ch[i] = NULL; }
-            }
-            a->convert_1ch = false;
-            atomic_store(&s_audio_record_failed, true);
-        } else {
-            for (int i = 1; i < 4; i++) a->buffer_1ch[i] = a->buffer_1ch[0] + (BUFFER_AUDIO_READ_SIZE / 4) * i;
-        }
-    }
-    if (a->convert_2ch && !a->buffer_2ch[0]) {
-        a->buffer_2ch[0] = aligned_alloc(32, BUFFER_AUDIO_READ_SIZE);
-        if (!a->buffer_2ch[0]) {
-            fprintf(stderr, "[AUDIO] Failed to allocate 2ch buffer\n");
-            for (int i = 0; i < 2; i++) {
-                if (a->f_2ch[i]) { fclose(a->f_2ch[i]); a->f_2ch[i] = NULL; }
-            }
-            a->convert_2ch = false;
-            atomic_store(&s_audio_record_failed, true);
-        } else {
-            a->buffer_2ch[1] = a->buffer_2ch[0] + (BUFFER_AUDIO_READ_SIZE / 2);
-        }
-    }
-    fprintf(stderr, "[AUDIO] Recording started, files opened\n");
-}
-
-/* Rewrite one WAV's header and close it; false on any I/O failure. */
-static bool audio_close_one(FILE **f, uint64_t frames, uint32_t rate_hz, int channels)
-{
-    if (!*f) return true;
-    bool ok = true;
-    if (*f != stdout) {
-        wave_header_t h;
-        create_wave_header(&h, frames, rate_hz, channels, 24);
-        ok = !ferror(*f) && fseek(*f, 0, SEEK_SET) == 0 &&
-             fwrite(&h, 1, sizeof(h), *f) == sizeof(h);
-        if (fclose(*f) != 0) ok = false;
-    }
-    *f = NULL;
+    if (!*file || *file == stdout) return true;
+    wave_header_t header;
+    create_wave_header(&header, frames, rate_hz, channels, 24);
+    bool ok = !ferror(*file);
+    if (mls_proxy_seek(*file, 0, SEEK_SET) != 0 ||
+        fwrite(&header, 1, sizeof(header), *file) != sizeof(header)) ok = false;
+    if (fclose(*file) != 0) ok = false;
+    *file = NULL;
     return ok;
 }
 
 static void audio_close_record_files(audio_ctx_t *a)
 {
-    uint32_t rate_hz = gui_audio_capture_rate_hz(a->app);
+    uint32_t rate_hz = a->record_rate_hz;
     uint64_t frames = a->total_bytes / 12;
-    bool ok = audio_close_one(&a->f_4ch, frames, rate_hz, 4);
-    for (int i = 0; i < 2; i++) ok = audio_close_one(&a->f_2ch[i], frames, rate_hz, 2) && ok;
-    for (int i = 0; i < 4; i++) ok = audio_close_one(&a->f_1ch[i], frames, rate_hz, 1) && ok;
+    bool ok = audio_close_record_file(&a->f_4ch, frames, rate_hz, 4);
+    for (int i = 0; i < 2; ++i)
+        ok = audio_close_record_file(&a->f_2ch[i], frames, rate_hz, 2) && ok;
+    for (int i = 0; i < 4; ++i)
+        ok = audio_close_record_file(&a->f_1ch[i], frames, rate_hz, 1) && ok;
     if (!ok) {
         atomic_store(&s_audio_record_failed, true);
         fprintf(stderr, "[AUDIO] Failed to finalize a WAV output\n");
     }
-    fprintf(stderr, "[AUDIO] Recording stopped, files closed\n");
-    // DO NOT reset a->total_bytes here
+}
+
+static void audio_open_record_files(audio_ctx_t *a)
+{
+    FILE **files[GUI_AUDIO_RECORD_OUTPUT_COUNT] = {
+        &a->f_4ch, &a->f_2ch[0], &a->f_2ch[1],
+        &a->f_1ch[0], &a->f_1ch[1], &a->f_1ch[2], &a->f_1ch[3]
+    };
+    wave_header_t placeholder = {0};
+    a->record_rate_hz = s_audio_record_rate_hz;
+    a->total_bytes = 0;
+    a->convert_1ch = a->convert_2ch = false;
+    for (size_t i = 0; i < GUI_AUDIO_RECORD_OUTPUT_COUNT; ++i) {
+        if (!s_audio_record_paths[i][0]) continue;
+        const char *mode = (s_audio_record_overwrite_mask & (1u << i)) ? "wb" : "wbx";
+        *files[i] = file_open_utf8(s_audio_record_paths[i], mode);
+        if (!*files[i] || (*files[i] != stdout &&
+            fwrite(&placeholder, 1, sizeof(placeholder), *files[i]) != sizeof(placeholder)))
+            goto failed;
+    }
+
+    if (a->f_1ch[0] || a->f_1ch[1] || a->f_1ch[2] || a->f_1ch[3]) {
+        if (!a->buffer_1ch[0]) a->buffer_1ch[0] = aligned_alloc(32, BUFFER_AUDIO_READ_SIZE);
+        if (!a->buffer_1ch[0]) goto failed;
+        for (int i = 1; i < 4; ++i)
+            a->buffer_1ch[i] = a->buffer_1ch[0] + (BUFFER_AUDIO_READ_SIZE / 4) * i;
+        a->convert_1ch = true;
+    }
+    if (a->f_2ch[0] || a->f_2ch[1]) {
+        if (!a->buffer_2ch[0]) a->buffer_2ch[0] = aligned_alloc(32, BUFFER_AUDIO_READ_SIZE);
+        if (!a->buffer_2ch[0]) goto failed;
+        a->buffer_2ch[1] = a->buffer_2ch[0] + BUFFER_AUDIO_READ_SIZE / 2;
+        a->convert_2ch = true;
+    }
+    return;
+
+failed:
+    atomic_store(&s_audio_record_failed, true);
+    fprintf(stderr, "[AUDIO] Failed to open WAV output or allocate its buffer\n");
+    audio_close_record_files(a);
+    a->convert_1ch = a->convert_2ch = false;
 }
 
 static int audio_thread_main(void *ctx)
@@ -692,102 +1243,48 @@ static int audio_thread_main(void *ctx)
     size_t len = BUFFER_AUDIO_READ_SIZE;
     void *buf;
     thrd_set_priority(THRD_PRIORITY_CRITICAL);
-    /* Best-effort I/O level 0: this thread writes the WAV record. */
+    /* GDH: best-effort I/O level 0 -- this thread writes the WAV record. */
     thrd_set_io_priority(THRD_IOPRIO(THRD_IOPRIO_CLASS_BE, 0));
-    
+
     fprintf(stderr, "[AUDIO] Audio thread started\n");
-
-    wave_header_t h;
-    memset(&h, 0, sizeof(h));
-
-    a->total_bytes = 0;
-
-    // Write placeholder headers
-    if (a->f_4ch && a->f_4ch != stdout) fwrite(&h, 1, sizeof(h), a->f_4ch);
-    for (int i = 0; i < 2; i++) {
-        if (a->f_2ch[i] && a->f_2ch[i] != stdout) fwrite(&h, 1, sizeof(h), a->f_2ch[i]);
-    }
-    for (int i = 0; i < 4; i++) {
-        if (a->f_1ch[i] && a->f_1ch[i] != stdout) fwrite(&h, 1, sizeof(h), a->f_1ch[i]);
-    }
-
-    // Allocate conversion buffers if needed
-    if (a->convert_1ch) {
-        a->buffer_1ch[0] = aligned_alloc(32, BUFFER_AUDIO_READ_SIZE);
-        if (!a->buffer_1ch[0]) return -1;
-        for (int i = 1; i < 4; i++) a->buffer_1ch[i] = a->buffer_1ch[0] + (BUFFER_AUDIO_READ_SIZE / 4) * i;
-    }
-    if (a->convert_2ch) {
-        a->buffer_2ch[0] = aligned_alloc(32, BUFFER_AUDIO_READ_SIZE);
-        if (!a->buffer_2ch[0]) return -1;
-        a->buffer_2ch[1] = a->buffer_2ch[0] + (BUFFER_AUDIO_READ_SIZE / 2);
-    }
-
     size_t iter_count = 0;
-    // True while this thread has the recording's WAV files open (from the
-    // START transition at the loop top until the STOP transition).
     bool rec_start_aligned = false;
     while (1) {
-        /*
-         * F1 record-alignment transitions, handled at the TOP of every
-         * loop iteration. Each iteration is bounded by the 2 ms read
-         * timeout, so the record button is observed within ~2-4 ms.
-         * Previously the transitions were only observed after a full
-         * BUFFER_AUDIO_READ_SIZE (196,608 B ~= 350 ms of clockgen audio)
-         * block read succeeded, which wrote up to one full block of
-         * pre-record audio at record START (the WAV led the RF files by
-         * 0-350 ms). Now: START discards everything buffered before the
-         * transition (the ring's write position = "now", at the capture
-         * thread's 576 B write granularity = the ~1 ms USB delivery
-         * quantum) so the WAV files begin at the record instant, and the
-         * files are opened right here. At record STOP
-         * (gui_audio_request_record_stop: ACTIVE -> STOPPING) this flushes
-         * the ring to "now", closes the files with their headers checked,
-         * and returns the state to IDLE for gui_audio_wait_recording_idle.
-         * The thread keeps running for the monitor; a capture stop ends it
-         * through the exit drain below instead.
-         */
+        // Apply record transitions before reading, including when no more
+        // audio arrives. Stop leaves the monitor running while this thread
+        // writes the remaining WAV samples and headers.
         int record_state = atomic_load(&s_audio_record_state);
-        {
-            bool rec_now = record_state == AUDIO_RECORD_ACTIVE;
-            bool closed_now = false;
-            if (rec_now && !rec_start_aligned) {
-                rec_start_aligned = true;
-                uint64_t dropped = audio_discard_ring_to_now(a);
-                uint32_t rate_hz = gui_audio_capture_rate_hz(a->app);
-                if (rate_hz == 0) rate_hz = AUDIO_CXADC_DEFAULT_SAMPLE_RATE_HZ;
-                double dropped_ms = (double)dropped / 12.0 / (double)rate_hz * 1000.0;
-                fprintf(stderr,
-                        "[AUDIO] Record start aligned: discarded %llu B (~%.1f ms) of pre-record audio\n",
-                        (unsigned long long)dropped, dropped_ms);
-                audio_open_record_files(a);
-            } else if (!rec_now && rec_start_aligned) {
-                rec_start_aligned = false;
-                uint64_t flushed = audio_flush_ring_to_files(a);
-                uint32_t rate_hz = gui_audio_capture_rate_hz(a->app);
-                if (rate_hz == 0) rate_hz = AUDIO_CXADC_DEFAULT_SAMPLE_RATE_HZ;
-                double flushed_ms = (double)flushed / 12.0 / (double)rate_hz * 1000.0;
-                fprintf(stderr,
-                        "[AUDIO] Record stop aligned: flushed %llu B (~%.1f ms) of tail audio\n",
-                        (unsigned long long)flushed, flushed_ms);
-                audio_close_record_files(a);
-                closed_now = true;
-            }
-            if (record_state == AUDIO_RECORD_STOPPING) {
-                if (closed_now) {
-                    int expected = AUDIO_RECORD_STOPPING;
-                    atomic_compare_exchange_strong(&s_audio_record_state, &expected, AUDIO_RECORD_IDLE);
-                } else {
-                    /* The stop arrived before this loop top ever saw the start. */
-                    audio_record_end_unopened(AUDIO_RECORD_STOPPING, "stopped before the files opened");
-                }
-            }
+        if (record_state != AUDIO_RECORD_IDLE && !rec_start_aligned) {
+            uint64_t dropped = audio_discard_ring_to_start(a);
+            fprintf(stderr, "[AUDIO] Record start aligned: discarded %llu B (~%.1f ms)\n",
+                    (unsigned long long)dropped,
+                    (double)dropped / 12.0 / s_audio_record_rate_hz * 1000.0);
+            audio_open_record_files(a);
+            rec_start_aligned = true;
+        }
+        if (rec_start_aligned && atomic_load(&s_audio_record_state) == AUDIO_RECORD_STOPPING) {
+            uint64_t flushed = audio_flush_ring_to_files(a);
+            fprintf(stderr, "[AUDIO] Record stop aligned: flushed %llu B (~%.1f ms) of tail audio\n",
+                    (unsigned long long)flushed,
+                    (double)flushed / 12.0 / a->record_rate_hz * 1000.0);
+            audio_close_record_files(a);
+            a->convert_1ch = a->convert_2ch = false;
+            rec_start_aligned = false;
+            atomic_store(&s_audio_record_state, AUDIO_RECORD_IDLE);
         }
         // Read from buffer manager with timeout. The 2 ms timeout keeps the
         // loop spinning at ~500 Hz so the record-state transition above is
         // observed within ~2-4 ms of the record button (the old 10 ms timeout
         // bounded it at ~10-20 ms).
         buf = bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO, len, 2);
+        // A Start published during the read can split this block. Leave it
+        // in the ring so the next iteration can align to the exact start.
+        if (!rec_start_aligned) {
+            audio_record_lock();
+            bool start_pending = atomic_load(&s_audio_record_state) != AUDIO_RECORD_IDLE;
+            audio_record_unlock();
+            if (start_pending) continue;
+        }
         if (!buf) {
             if (iter_count < 5) {
                 fprintf(stderr, "[AUDIO] No data in buffer (iter %zu), fill_level=%zu\n", 
@@ -795,26 +1292,7 @@ static int audio_thread_main(void *ctx)
             }
             iter_count++;
             if (atomic_load(&do_exit) || atomic_load(&s_audio_stop) || !a->app || !a->app->is_capturing) {
-                // Drain any remaining data before exiting
-                size_t remaining = bufmgr_fill_level(a->bufmgr, BUF_CAPTURE_AUDIO);
-                while (remaining > 0) {
-                    size_t drain_len = (remaining < len) ? remaining : len;
-                    buf = bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO, drain_len, 0);
-                    if (!buf) break;
-
-                    audio_update_peaks(a->app, (const uint8_t *)buf, drain_len);
-                    if (a->f_4ch) fwrite(buf, 1, drain_len, a->f_4ch);
-                    if (a->convert_1ch) extract_audio_1ch_C((uint8_t *)buf, drain_len, a->buffer_1ch[0], a->buffer_1ch[1], a->buffer_1ch[2], a->buffer_1ch[3]);
-                    if (a->convert_2ch) extract_audio_2ch_C((uint16_t *)buf, drain_len, (uint16_t *)a->buffer_2ch[0], (uint16_t *)a->buffer_2ch[1]);
-
-                    bufmgr_read_end(a->bufmgr, BUF_CAPTURE_AUDIO, drain_len);
-
-                    for (int i = 0; i < 2; i++) if (a->f_2ch[i]) fwrite(a->buffer_2ch[i], 1, drain_len / 2, a->f_2ch[i]);
-                    for (int i = 0; i < 4; i++) if (a->f_1ch[i]) fwrite(a->buffer_1ch[i], 1, drain_len / 4, a->f_1ch[i]);
-
-                    a->total_bytes += drain_len;
-                    remaining = bufmgr_fill_level(a->bufmgr, BUF_CAPTURE_AUDIO);
-                }
+                (void)audio_flush_ring_to_files(a);
                 break;
             }
             continue;
@@ -832,47 +1310,37 @@ static int audio_thread_main(void *ctx)
         audio_monitor_captured_pcm(a->app, (const uint8_t *)buf, len);
 #endif
 
-        // Files are open for this block when the loop top saw ACTIVE and
-        // opened them; a stop requested mid-iteration still writes this
-        // block, and the next loop top flushes the rest and closes.
-        bool is_recording = rec_start_aligned;
-
-        // Write files and extract only if recording active
-        if (is_recording) {
-            if (a->f_4ch) fwrite(buf, 1, len, a->f_4ch);
-            if (a->convert_1ch) extract_audio_1ch_C((uint8_t *)buf, len, a->buffer_1ch[0], a->buffer_1ch[1], a->buffer_1ch[2], a->buffer_1ch[3]);
-            if (a->convert_2ch) extract_audio_2ch_C((uint16_t *)buf, len, (uint16_t *)a->buffer_2ch[0], (uint16_t *)a->buffer_2ch[1]);
+        // A stop may have landed during the blocking ring read or monitor
+        // processing. Only the prefix already published at Stop goes to WAV.
+        size_t record_bytes = rec_start_aligned ? audio_record_limit_block(a->bufmgr, len) : 0;
+        if (record_bytes) {
+            if (a->f_4ch) fwrite(buf, 1, record_bytes, a->f_4ch);
+            if (a->convert_1ch) extract_audio_1ch_C((uint8_t *)buf, record_bytes,
+                a->buffer_1ch[0], a->buffer_1ch[1], a->buffer_1ch[2], a->buffer_1ch[3]);
+            if (a->convert_2ch) extract_audio_2ch_C((uint16_t *)buf, record_bytes,
+                (uint16_t *)a->buffer_2ch[0], (uint16_t *)a->buffer_2ch[1]);
         }
-        
+
         bufmgr_read_end(a->bufmgr, BUF_CAPTURE_AUDIO, len);
 
-        if (is_recording) {
-            for (int i = 0; i < 2; i++) if (a->f_2ch[i]) fwrite(a->buffer_2ch[i], 1, len / 2, a->f_2ch[i]);
-            for (int i = 0; i < 4; i++) if (a->f_1ch[i]) fwrite(a->buffer_1ch[i], 1, len / 4, a->f_1ch[i]);
-            a->total_bytes += len;
+        if (record_bytes) {
+            for (int i = 0; i < 2; i++)
+                if (a->f_2ch[i]) fwrite(a->buffer_2ch[i], 1, record_bytes / 2, a->f_2ch[i]);
+            for (int i = 0; i < 4; i++)
+                if (a->f_1ch[i]) fwrite(a->buffer_1ch[i], 1, record_bytes / 4, a->f_1ch[i]);
+            a->total_bytes += record_bytes;
         }
     }
 
-    // Cleanup at thread exit. The exit drain above already wrote the tail.
-    // A recording still ACTIVE here lost its source (capture stopped under
-    // it): upstream counts that as a failed WAV. A STOPPING one ends normally.
-    bool had_files = rec_start_aligned;
-    if (rec_start_aligned) audio_close_record_files(a);
-    {
-        int expected = AUDIO_RECORD_ACTIVE;
-        if (atomic_compare_exchange_strong(&s_audio_record_state, &expected, AUDIO_RECORD_IDLE)) {
-            atomic_store(&s_audio_record_failed, true);
-            fprintf(stderr, "[AUDIO] Audio thread exited while a WAV recording was active\n");
-        } else if (had_files) {
-            expected = AUDIO_RECORD_STOPPING;
-            atomic_compare_exchange_strong(&s_audio_record_state, &expected, AUDIO_RECORD_IDLE);
-        } else {
-            audio_record_end_unopened(AUDIO_RECORD_STOPPING, "the audio thread exited before the files opened");
-        }
-    }
-
-    if (a->convert_1ch && a->buffer_1ch[0]) aligned_free(a->buffer_1ch[0]);
-    if (a->convert_2ch && a->buffer_2ch[0]) aligned_free(a->buffer_2ch[0]);
+    audio_close_record_files(a);
+    if (a->buffer_1ch[0]) aligned_free(a->buffer_1ch[0]);
+    if (a->buffer_2ch[0]) aligned_free(a->buffer_2ch[0]);
+    audio_record_lock();
+    if (atomic_load(&s_audio_record_state) == AUDIO_RECORD_ACTIVE)
+        atomic_store(&s_audio_record_failed, true);
+    atomic_store(&s_audio_record_state, AUDIO_RECORD_IDLE);
+    atomic_store(&s_audio_thread_active, false);
+    audio_record_unlock();
 
     return 0;
 }
@@ -882,70 +1350,10 @@ bool gui_audio_is_running(void)
     return s_audio_running;
 }
 
-static int audio_thread_entry(void *ctx)
-{
-    int rc = audio_thread_main(ctx);
-    /* Early returns (an allocation failure) skip the thread's own cleanup:
-     * a recording it left behind never got its files. */
-    audio_record_end_unopened(AUDIO_RECORD_ACTIVE, "the audio thread ended early");
-    audio_record_end_unopened(AUDIO_RECORD_STOPPING, "the audio thread ended early");
-    atomic_store(&s_audio_thread_alive, false);
-    return rc;
-}
-
-void gui_audio_begin_recording(const gui_app_t *app,
-    const char paths[GUI_AUDIO_RECORD_OUTPUT_COUNT][GUI_AUDIO_RECORD_PATH_MAX],
-    unsigned overwrite_mask)
-{
-    (void)app;
-    for (int i = 0; i < GUI_AUDIO_RECORD_OUTPUT_COUNT; i++) {
-        snprintf(s_audio_record_paths[i], sizeof(s_audio_record_paths[i]), "%s",
-                 paths ? paths[i] : "");
-    }
-    s_audio_record_mask = overwrite_mask;
-    atomic_store(&s_audio_record_failed, false);
-    atomic_store(&s_audio_record_state, AUDIO_RECORD_ACTIVE);
-}
-
-void gui_audio_request_record_stop(const gui_app_t *app)
-{
-    (void)app;
-    int expected = AUDIO_RECORD_ACTIVE;
-    atomic_compare_exchange_strong(&s_audio_record_state, &expected, AUDIO_RECORD_STOPPING);
-}
-
-bool gui_audio_wait_recording_idle(void)
-{
-    /* Bounded: the thread observes STOPPING within one 2 ms read timeout plus
-     * the tail flush and the closes. With no audio thread there is nobody to
-     * open or close anything, so the stop completes here. */
-    for (int waited_ms = 0; atomic_load(&s_audio_record_state) != AUDIO_RECORD_IDLE; waited_ms += 10) {
-        if (!atomic_load(&s_audio_thread_alive)) {
-            /* No thread to open or close anything (it never started, or it
-             * ended): a requested WAV does not exist. */
-            int seen = atomic_load(&s_audio_record_state);
-            if (seen != AUDIO_RECORD_IDLE) audio_record_end_unopened(seen, "no audio thread");
-            break;
-        }
-        if (waited_ms >= 30000) {
-            fprintf(stderr, "[AUDIO] WAV record stop did not complete within 30 s\n");
-            atomic_store(&s_audio_record_failed, true);
-            break;
-        }
-        thrd_sleep_ms(10);
-    }
-    return !atomic_load(&s_audio_record_failed);
-}
-
 int gui_audio_start(gui_app_t *app, buffer_manager_t *bufmgr)
 {
     if (!app || !bufmgr) return -1;
-    if (s_audio_running) {
-        if (atomic_load(&s_audio_thread_alive)) return 0;
-        /* The thread ended with the last capture and was never joined: reap
-         * it (and its monitor resampler/stream) before starting a new one. */
-        gui_audio_stop(app);
-    }
+    if (s_audio_running) return 0;
 
     atomic_store(&s_playback_enabled, app->settings.audio_monitor_playback);
 
@@ -955,9 +1363,6 @@ int gui_audio_start(gui_app_t *app, buffer_manager_t *bufmgr)
         return -1;
     }
 
-    // WAV outputs are opened by the audio thread itself once the record
-    // path publishes them (gui_audio_begin_recording); the thread starts
-    // monitor-only.
     memset(&s_audio_ctx, 0, sizeof(s_audio_ctx));
     s_audio_ctx.bufmgr = bufmgr;
     s_audio_ctx.app = app;
@@ -966,19 +1371,77 @@ int gui_audio_start(gui_app_t *app, buffer_manager_t *bufmgr)
     for (int i = 0; i < 4; i++) atomic_store(&app->audio_peak[i], 0);
 
     atomic_store(&s_audio_stop, false);
+    atomic_store(&s_audio_thread_active, true);
 
-    atomic_store(&s_audio_thread_alive, true);
     if (thrd_create_with_priority(&s_audio_thread,
-                                  audio_thread_entry,
+                                  audio_thread_main,
                                   &s_audio_ctx,
                                   THRD_PRIORITY_CRITICAL) != thrd_success) {
-        atomic_store(&s_audio_thread_alive, false);
+        atomic_store(&s_audio_thread_active, false);
         gui_app_set_status(app, "Failed to start audio thread");
         return -1;
     }
 
     s_audio_running = true;
     return 0;
+}
+
+static void monitor_stop_play_stream(void)
+{
+    StopAudioStream(s_play_stream);
+    if (s_ld_mixed_attached) {
+        DetachAudioMixedProcessor(ld_mixed_complete_period);
+        s_ld_mixed_attached = false;
+    }
+    UnloadAudioStream(s_play_stream);
+    s_play_stream_inited = false;
+}
+
+void gui_audio_begin_recording(const gui_app_t *app,
+    const char paths[GUI_AUDIO_RECORD_OUTPUT_COUNT][GUI_AUDIO_RECORD_PATH_MAX],
+    unsigned overwrite_mask)
+{
+    audio_record_lock();
+    memcpy(s_audio_record_paths, paths, sizeof(s_audio_record_paths));
+    s_audio_record_overwrite_mask = overwrite_mask;
+    s_audio_record_start_drops = atomic_load(&app->buffers.stats[BUF_CAPTURE_AUDIO].write_drops);
+    s_audio_record_rate_hz = gui_audio_capture_rate_hz(app);
+    if (!s_audio_record_rate_hz) s_audio_record_rate_hz = AUDIO_CXADC_DEFAULT_SAMPLE_RATE_HZ;
+    bool unavailable = !atomic_load(&s_audio_thread_active);
+    bool has_output = false;
+    for (size_t i = 0; i < GUI_AUDIO_RECORD_OUTPUT_COUNT; ++i)
+        has_output |= paths[i][0] != '\0';
+    atomic_store(&s_audio_record_failed, unavailable && has_output);
+    if (has_output && !unavailable) {
+        s_audio_record_start_tail = atomic_load_explicit(
+            &app->buffers.buffers[BUF_CAPTURE_AUDIO].tail, memory_order_acquire);
+        atomic_store(&s_audio_record_state, AUDIO_RECORD_ACTIVE);
+    }
+    audio_record_unlock();
+}
+
+void gui_audio_request_record_stop(const gui_app_t *app)
+{
+    bool overflowed = false;
+    audio_record_lock();
+    if (atomic_load(&s_audio_record_state) == AUDIO_RECORD_ACTIVE) {
+        const buffer_manager_t *buffers = &app->buffers;
+        s_audio_record_stop_tail = atomic_load_explicit(
+            &buffers->buffers[BUF_CAPTURE_AUDIO].tail, memory_order_acquire);
+        overflowed = atomic_load(&buffers->stats[BUF_CAPTURE_AUDIO].write_drops) != s_audio_record_start_drops;
+        if (overflowed) atomic_store(&s_audio_record_failed, true);
+        atomic_store(&s_audio_record_state, AUDIO_RECORD_STOPPING);
+    }
+    audio_record_unlock();
+    if (overflowed) fprintf(stderr, "[AUDIO] Capture buffer overflowed during WAV recording\n");
+}
+
+bool gui_audio_wait_recording_idle(void)
+{
+    while (atomic_load(&s_audio_thread_active) &&
+           atomic_load(&s_audio_record_state) == AUDIO_RECORD_STOPPING)
+        thrd_sleep_ms(1);
+    return !atomic_load(&s_audio_record_failed);
 }
 
 void gui_audio_stop(gui_app_t *app)
@@ -994,9 +1457,7 @@ void gui_audio_stop(gui_app_t *app)
     
     // Cleanup audio stream and resampler - no goat. Honestly.
     if (s_play_stream_inited) {
-        StopAudioStream(s_play_stream);
-        UnloadAudioStream(s_play_stream);
-        s_play_stream_inited = false;
+        monitor_stop_play_stream();
     }
 #if LIBSOXR_ENABLED
     if (s_resampler) {
@@ -1014,9 +1475,7 @@ void gui_audio_set_playback_enabled(gui_app_t *app, bool enabled)
     
     // Stop and cleanup existing stream when disabling
     if (!enabled && s_play_stream_inited) {
-        StopAudioStream(s_play_stream);
-        UnloadAudioStream(s_play_stream);
-        s_play_stream_inited = false;
+        monitor_stop_play_stream();
     }
     
     app->settings.audio_monitor_playback = enabled;
@@ -1034,15 +1493,28 @@ void gui_audio_update_playback(gui_app_t *app)
     // File playback/DDD can run without gui_audio_start. Honor a persisted
     // Audio Mon setting there too, and propagate any settings-only change.
     const bool enabled = app->settings.audio_monitor_playback;
+    static int s_trace = -1;
+    if (s_trace < 0) s_trace = getenv("MISRC_AUDIO_TRACE") != NULL;
+    if (s_trace) {   // diagnostics: MISRC_AUDIO_TRACE=1 prints the pump state on change
+        static char last[256];
+        char now[256];
+        snprintf(now, sizeof(now), "en=%d cap=%d sess=%d dev=%d inited=%d epoch=%zu stream_epoch=%zu src=%p legacy=%d unavail=%zu",
+                 (int)enabled, (int)app->is_capturing, (int)atomic_load(&s_monitor_session_active),
+                 (int)s_audio_device_inited, (int)s_play_stream_inited, (size_t)atomic_load(&s_monitor_epoch),
+                 (size_t)s_play_stream_epoch, (void *)atomic_load(&s_hifi_source),
+                 (int)monitor_legacy_selected(), (size_t)s_unavailable_output_epoch);
+        if (strcmp(now, last) != 0) {
+            fprintf(stderr, "[TRACE] audio pump %s\n", now);
+            memcpy(last, now, sizeof(last));
+        }
+    }
     if (atomic_exchange(&s_playback_enabled, enabled) != enabled) monitor_invalidate();
     if (!app->is_capturing) {
         // DDD/file-playback stops need not run gui_audio_stop(). Observe the
         // capture boundary here as well, before any early return for mute.
         if (atomic_exchange(&s_monitor_session_active, false)) monitor_invalidate();
         if (s_play_stream_inited) {
-            StopAudioStream(s_play_stream);
-            UnloadAudioStream(s_play_stream);
-            s_play_stream_inited = false;
+            monitor_stop_play_stream();
         }
         return;
     }
@@ -1051,17 +1523,13 @@ void gui_audio_update_playback(gui_app_t *app)
         // callbacks populate the new session, including a same-token restart.
         monitor_invalidate();
         if (s_play_stream_inited) {
-            StopAudioStream(s_play_stream);
-            UnloadAudioStream(s_play_stream);
-            s_play_stream_inited = false;
+            monitor_stop_play_stream();
         }
         atomic_store(&s_monitor_session_active, true);
     }
     if (!enabled) {
         if (s_play_stream_inited) {
-            StopAudioStream(s_play_stream);
-            UnloadAudioStream(s_play_stream);
-            s_play_stream_inited = false;
+            monitor_stop_play_stream();
         }
         return;
     }
@@ -1075,15 +1543,16 @@ void gui_audio_update_playback(gui_app_t *app)
     if (s_play_stream_inited && (reset_requested ||
         s_play_stream_epoch != epoch || s_play_stream_chunk_frames != frames_per_chunk ||
         (legacy_input && s_play_stream_generation != legacy_generation))) {
-        StopAudioStream(s_play_stream);
-        UnloadAudioStream(s_play_stream);
-        s_play_stream_inited = false;
+        monitor_stop_play_stream();
     }
 
     if (!s_audio_device_inited) {
         InitAudioDevice();
         s_audio_device_inited = IsAudioDeviceReady();
-        if (!s_audio_device_inited) return;
+        if (!s_audio_device_inited) {
+            s_unavailable_output_epoch = epoch;
+            return;
+        }
     }
 
     if (!s_play_stream_inited) {
@@ -1092,11 +1561,21 @@ void gui_audio_update_playback(gui_app_t *app)
         
         // Stream at 48kHz (resampled audio)
         s_play_stream = LoadAudioStream(48000, 16, 2);
-        if (!IsAudioStreamValid(s_play_stream)) return;
+        if (!IsAudioStreamValid(s_play_stream)) {
+            s_unavailable_output_epoch = epoch;
+            return;
+        }
+        s_unavailable_output_epoch = 0;
         // Publish the epoch before the device can invoke its callback. The old
         // stream must not consume new-source PCM before the main-thread flush.
         atomic_store(&s_play_stream_epoch, epoch);
-        if (!legacy_input) SetAudioStreamCallback(s_play_stream, hifi_stream_callback);
+        if (!legacy_input) {
+            SetAudioStreamCallback(s_play_stream, hifi_stream_callback);
+            if (atomic_load(&s_rf_mode) != GUI_AUDIO_RF_HIFI) {
+                AttachAudioMixedProcessor(ld_mixed_complete_period);
+                s_ld_mixed_attached = true;
+            }
+        }
         PlayAudioStream(s_play_stream);
         s_play_stream_inited = true;
         s_play_stream_chunk_frames = frames_per_chunk;

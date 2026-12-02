@@ -7,6 +7,9 @@
 #include "gui_ui.h"
 #if defined(__ANDROID__)
 #include "../core/gui_android_viewport.h"
+#ifdef ENABLE_RTLSDR
+#include "../input/android_rtlsdr_usb.h"
+#endif
 // Gesture-filtered single taps replace native mouse-press events on Android.
 #define IsMouseButtonPressed(button) gui_android_viewport_click_pressed(button)
 #endif
@@ -23,7 +26,9 @@
 #include "../visualization/gui_panel.h"
 #include "../visualization/gui_oscilloscope.h"
 #include "../visualization/gui_preview_panel.h"
+#include "../visualization/gui_popout.h"
 #include "../input/gui_playback.h"
+#include "../input/gui_cut_markers.h"
 #include "../input/gui_cxadc.h"
 #ifdef ENABLE_DDD
 #include "../input/gui_ddd_clockgen.h"
@@ -42,11 +47,17 @@
 #include "../net/gui_net.h"
 #include "../net/gui_net_queue_limits.h"
 #include "../net/gui_monitor_transport.h"
+#include "../net/gui_monitor_local_save.h"
 #include "../core/gui_updater.h" // Manifest-driven updater: releases page + auto-patch manifest + confirmed self-update
 #include "version.h"
 #include "../visualization/gui_custom_elements.h"
+#include "../core/gui_win32_modal.h"   // app-drawn title bar
+#include "../core/gui_caption_logic.h"  // title-bar click / hit decisions (unit-tested)
 #include "../../common/buffer_manager.h"
 #include "../../common/file_utils.h"
+#ifdef _WIN32
+#include "../../common/flac_writer.h"
+#endif
 #include "../../common/threading.h"
 #include <clay.h>
 #include <stdio.h>
@@ -61,6 +72,7 @@
 #if defined(__ANDROID__)
 extern void android_set_keyboard_visible(int visible);
 extern size_t android_drain_text_input(char *out, size_t out_len);
+extern int android_picker_active(void);
 extern const char *android_get_storage_path(void);
 #include <pthread.h>
 #include <stdatomic.h>
@@ -315,8 +327,48 @@ Vector2 gui_ui_get_render_scale(void)
     return render_scale;
 }
 
+// Pop-out windows (gui_popout.c): while a popped panel handles input or
+// renders, its window's mouse (logical) stands in for the main window's.
+static bool s_mouse_override;
+static Vector2 s_mouse_override_pos;
+static unsigned s_override_down, s_override_pressed;   // bit = raylib MouseButton
+static unsigned s_override_released;                  // (title-bar debug click only)
+void gui_ui_set_mouse_override_released(unsigned released_mask)
+{
+    s_override_released = released_mask;
+}
+
+bool gui_ui_mouse_button_released(int button)
+{
+    if (s_mouse_override) return button >= 0 && button < 8 && ((s_override_released >> button) & 1u);
+    return IsMouseButtonReleased(button);
+}
+void gui_ui_set_mouse_override_buttons(unsigned down_mask, unsigned pressed_mask)
+{
+    s_override_down = down_mask;
+    s_override_pressed = pressed_mask;
+}
+
+bool gui_ui_mouse_button_pressed(int button)
+{
+    if (s_mouse_override) return button >= 0 && button < 8 && ((s_override_pressed >> button) & 1u);
+    return IsMouseButtonPressed(button);
+}
+
+bool gui_ui_mouse_button_down(int button)
+{
+    if (s_mouse_override) return button >= 0 && button < 8 && ((s_override_down >> button) & 1u);
+    return IsMouseButtonDown(button);
+}
+void gui_ui_set_mouse_override(bool active, Vector2 logical_pos)
+{
+    s_mouse_override = active;
+    s_mouse_override_pos = logical_pos;
+}
+
 Vector2 gui_ui_get_mouse_position(void)
 {
+    if (s_mouse_override) return s_mouse_override_pos;
 #if defined(__ANDROID__)
     Vector2 position = gui_android_viewport_pointer();
 #else
@@ -619,6 +671,14 @@ static bool gui_ui_map_cxadc_channel_to_card(const gui_app_t *app, int channel, 
     }
     return true;
 }
+// The Test Gen device ("[Simulated] Test Signal").
+static bool gui_ui_selected_device_is_test_gen(const gui_app_t *app)
+{
+    if (!app) return false;
+    if (app->selected_device < 0 || app->selected_device >= app->device_count) return false;
+    return app->devices[app->selected_device].type == DEVICE_TYPE_SIMULATED;
+}
+
 static bool gui_ui_selected_device_is_playback(const gui_app_t *app)
 {
     if (!app) return false;
@@ -626,16 +686,6 @@ static bool gui_ui_selected_device_is_playback(const gui_app_t *app)
     return app->devices[app->selected_device].type == DEVICE_TYPE_PLAYBACK;
 }
 
-#if defined(__ANDROID__)
-/* Android Test Signal generates its samples in software. It must not open or
- * request permission for a USB device, including when auto-reconnecting. */
-static bool gui_ui_selected_device_is_simulated(const gui_app_t *app)
-{
-    if (!app) return false;
-    if (app->selected_device < 0 || app->selected_device >= app->device_count) return false;
-    return app->devices[app->selected_device].type == DEVICE_TYPE_SIMULATED;
-}
-#endif
 
 #ifdef ENABLE_DDD
 // DdD is single-channel (channel A only); channel B has no signal source.
@@ -755,7 +805,41 @@ static bool gui_ui_selected_device_is_sdr(const gui_app_t *app)
     if (app->selected_device < 0 || app->selected_device >= app->device_count) return false;
     return app->devices[app->selected_device].type == DEVICE_TYPE_RTLSDR;
 }
+
+#ifdef ENABLE_RTLSDR_BLOG_V4_VGA
+static bool gui_ui_rtlsdr_vga_visible(const gui_app_t *app)
+{
+    return gui_ui_selected_device_is_sdr(app) && app->settings.rtlsdr_gain_mode == 1 &&
+           app->devices[app->selected_device].rtlsdr_blog_v4;
+}
 #endif
+
+static bool gui_ui_sdr_hifi_rf_settings_visible(const gui_app_t *app)
+{
+    return gui_ui_selected_device_is_sdr(app) && app->settings.net_mode != GUI_NET_MODE_CLIENT &&
+           app->settings.net_mode != GUI_NET_MODE_MONITOR_CLIENT;
+}
+
+static bool gui_ui_sdr_hifi_rf_available(void)
+{
+#if LIBSOXR_ENABLED == 1
+    return true;
+#else
+    return false;
+#endif
+}
+#endif
+
+static bool gui_ui_sdr_hifi_rf_selected(const gui_app_t *app)
+{
+#ifdef ENABLE_RTLSDR
+    return gui_ui_sdr_hifi_rf_available() && gui_ui_sdr_hifi_rf_settings_visible(app) &&
+           app->settings.rtlsdr_hifi_rf_record;
+#else
+    (void)app;
+    return false;
+#endif
+}
 
 static void gui_ui_trace_capture_mode_state(gui_app_t *app, const char *source, bool force) {
     if (!app) return;
@@ -879,9 +963,44 @@ static double s_active_text_last_click_time = -1.0;
 static Clay_ElementId s_active_text_last_click_element_id = { 0 };
 static double s_active_text_backspace_repeat_at = 0.0;
 
-// RTL-SDR frequency text field mirrors settings.rtlsdr_freq_hz (a uint64).
-// Synced in render_settings_panel: format Hz->str when not editing, parse str->Hz when editing.
-static char s_rtlsdr_freq_str[32] = {0};
+#define DROPDOWN_CUT_MARKERS "CutMarkers"
+
+#ifdef ENABLE_RTLSDR
+#define DROPDOWN_RTLSDR_PRESET "RtlsdrPreset"
+
+typedef struct {
+    uint32_t value;
+    const char *label;
+} sdr_preset_t;
+
+static const sdr_preset_t s_rtlsdr_frequency_presets[] = {
+    {1500000, "1.500 MHz (NTSC Hi-Fi)"},
+    {1600000, "1.600 MHz (PAL Hi-Fi)"},
+    {100000000, "100 MHz (FM example)"},
+    {1090000000, "1090 MHz (ADS-B)"}
+};
+static const sdr_preset_t s_rtlsdr_rate_presets[] = {
+    {250000, "0.250 MSPS"},
+    {1024000, "1.024 MSPS"},
+    {1200000, "1.200 MSPS"},
+    {1536000, "1.536 MSPS"},
+    {2000000, "2.000 MSPS"},
+    {2048000, "2.048 MSPS"},
+    {2400000, "2.400 MSPS"}
+};
+
+static const struct {
+    ui_text_field_t field;
+    const sdr_preset_t *presets;
+    int count;
+} s_rtlsdr_fields[] = {
+    {UI_TEXT_FIELD_RTLSDR_FREQ, s_rtlsdr_frequency_presets,
+     sizeof(s_rtlsdr_frequency_presets) / sizeof(s_rtlsdr_frequency_presets[0])},
+    {UI_TEXT_FIELD_RTLSDR_RATE, s_rtlsdr_rate_presets,
+     sizeof(s_rtlsdr_rate_presets) / sizeof(s_rtlsdr_rate_presets[0])}
+};
+static char s_rtlsdr_draft[32];
+#endif
 
 // Record-limit popup state (toolbar clock button)
 static bool s_record_limit_window_open = false;
@@ -915,8 +1034,19 @@ static int gui_ui_net_mode_cycle_next(int cur) {
 // The synchronous gui_net_apply_mode joins network worker threads that can
 // sit in multi-second socket timeouts - running it inline in the click
 // handler is what made switching to Monitor & Remote stall the UI.
-static void gui_ui_net_mode_apply(gui_app_t *app, int next) {
+void gui_ui_net_mode_apply(gui_app_t *app, int next) {
     if (!app) return;
+#ifdef __ANDROID__
+    if (gui_app_capture_busy() || gui_net_capture_controls_locked(app)) {
+        gui_app_set_status(app, "Wait for the current capture or network change to finish");
+        return;
+    }
+    if (next != app->settings.net_mode &&
+        (app->is_recording || gui_record_is_finalizing())) {
+        gui_app_set_status(app, "Stop recording before changing network mode");
+        return;
+    }
+#endif
     if (gui_playback_is_starting(app)) {
         gui_app_set_status(app, "Network mode is locked while playback prepares");
         return;
@@ -924,6 +1054,15 @@ static void gui_ui_net_mode_apply(gui_app_t *app, int next) {
     gui_record_cancel_capture_confirmation(app);
     int cur = app->settings.net_mode;
     if (cur < GUI_NET_MODE_LOCAL || cur > GUI_NET_MODE_LAST) cur = GUI_NET_MODE_LOCAL;
+    if (next != cur && (gui_monitor_local_save_recording() ||
+        (cur == GUI_NET_MODE_CLIENT && app->is_recording))) {
+        gui_app_set_status(app, "Stop recording before changing network mode");
+        return;
+    }
+#ifdef __ANDROID__
+    if (gui_app_defer_remote_mode(app, next)) return;
+#endif
+    if (next != cur) gui_record_cancel_capture_confirmation(app);
     app->settings.net_mode = next;
     gui_ui_clear_text_edit();
     gui_settings_save(&app->settings);
@@ -941,10 +1080,16 @@ static void gui_ui_net_mode_apply(gui_app_t *app, int next) {
         // Worker unavailable (spawn failure): fall back to the synchronous
         // apply so the mode never ends up half-applied.
         (void)gui_net_apply_mode(app);
+#ifdef __ANDROID__
+        if (reenum) atomic_store(&app->net_reenumerate_pending, true);
+#else
         if (reenum) gui_app_enumerate_devices(app);
+#endif
     }
 }
-/* The metadata panel's open state is gui_capture_meta_panel_is_open(). */
+/* The capture-metadata panel's open state is gui_capture_meta_panel_is_open();
+ * upstream's Ingest metadata window (saved ingest_* settings) is this one. */
+static bool s_metadata_window_open = false;
 static bool s_record_limit_armed = false;
 static bool s_record_limit_timecode_edit = false;
 static double s_record_limit_backspace_repeat_at = 0.0;
@@ -1417,7 +1562,7 @@ static bool gui_ui_playback_channel_timeline_info(gui_app_t *app, int channel_in
 
     playback_file_info_t info = {0};
     // Live playback info while running; otherwise the file selected in
-    // settings (validated + cached per path) so timecodes show at idle too.
+    // settings if it has already been loaded, so timecodes can show after Stop.
     (void)gui_playback_get_selected_file_info(app, channel_index, &info);
 
     if (!info.valid) return false;
@@ -1651,16 +1796,14 @@ static void gui_ui_playback_file_basename(gui_app_t *app, int channel,
 {
     if (!dst || dst_len == 0) return;
     dst[0] = '\0';
-    playback_file_info_t info = {0};
-    (void)gui_playback_get_selected_file_info(app, channel, &info);
-    if (info.filepath[0] == '\0') return;
-    const char *slash = strrchr(info.filepath, '/');
+    const char *path = channel == 0 ? app->settings.playback_file_a : app->settings.playback_file_b;
+    const char *slash = strrchr(path, '/');
     const char *sep = slash;
 #ifdef _WIN32
-    const char *bslash = strrchr(info.filepath, '\\');
+    const char *bslash = strrchr(path, '\\');
     if (bslash && (!sep || bslash > sep)) sep = bslash;
 #endif
-    const char *base = sep ? (sep + 1) : info.filepath;
+    const char *base = sep ? (sep + 1) : path;
     gui_ui_copy_text_prefix(dst, dst_len, base);
 }
 static bool gui_ui_seek_playback_from_track(gui_app_t *app, int track_index, float mouse_x)
@@ -2156,7 +2299,9 @@ static uint64_t gui_ui_recording_output_total_bytes(const gui_app_t *app)
     /* Must match gui_record_get_effective_output_total_bytes exactly, or the
      * status bar's runway disagrees with the guard that actually stops. */
     uint64_t video_total = gui_video_record_output_bytes();
-    if (!app->settings.use_flac) {
+    bool use_flac = app->settings.use_flac;
+    (void)gui_record_get_rtlsdr_hifi_output(&use_flac);
+    if (!use_flac) {
         return raw_total + video_total;
     }
     uint64_t encoded_total = atomic_load(&app->recording_compressed_a) + atomic_load(&app->recording_compressed_b);
@@ -2612,7 +2757,9 @@ static bool gui_ui_set_ddd_v1_output_rate(gui_app_t *app,
 #endif
 
 static bool gui_ui_flac_affinity_supported(void) {
-#if defined(__linux__)
+#if defined(_WIN32)
+    return flac_writer_affinity_supported();
+#elif defined(__linux__)
     return true;
 #else
     return false;
@@ -2638,6 +2785,15 @@ bool gui_ui_primary_mod_down(void)
 bool gui_ui_is_text_field_active(ui_text_field_t field)
 {
     return s_active_text_field == field;
+}
+
+// True while the keyboard belongs to an editor (a focused text field, the
+// record-limit timecode, or the metadata / record-limit / version windows):
+// global key bindings (the playback field-step arrows) stand down.
+bool gui_ui_keyboard_captured(void)
+{
+    return s_active_text_field != UI_TEXT_FIELD_NONE || s_record_limit_timecode_edit ||
+           s_metadata_window_open || s_record_limit_window_open || s_version_info_window_open;
 }
 
 static void gui_ui_clear_text_edit(void)
@@ -2669,6 +2825,9 @@ bool gui_ui_settings_locked(const gui_app_t *app)
     return app->is_recording ||
            (app->settings.net_mode == GUI_NET_MODE_MONITOR_CLIENT &&
             gui_monitor_client_peer_state() == 2) ||
+#ifdef __ANDROID__
+           gui_app_capture_busy() ||
+#endif
            gui_playback_is_starting((gui_app_t *)app);
 }
 
@@ -2676,6 +2835,20 @@ bool gui_ui_text_edit_active(void)
 {
     return s_active_text_field != UI_TEXT_FIELD_NONE;
 }
+
+#if defined(ENABLE_DDD) && defined(ENABLE_DDD_WINUSB)
+static bool gui_ui_ddd_usb_backend_visible(const gui_app_t *app)
+{
+    return gui_ui_selected_device_is_ddd_v1(app) &&
+        app->settings.net_mode != GUI_NET_MODE_CLIENT &&
+        app->settings.net_mode != GUI_NET_MODE_MONITOR_CLIENT;
+}
+
+static bool gui_ui_ddd_usb_backend_locked(const gui_app_t *app)
+{
+    return app->is_capturing || app->is_recording || gui_record_is_finalizing();
+}
+#endif
 
 // One-time per-session low-rate warning: pops a dismissible info dialog
 // only when the resample cycle lands on the 14.3 MSPS stock 10-bit CXADC
@@ -2752,6 +2925,10 @@ static bool gui_ui_text_field_get_buffer(gui_app_t *app, ui_text_field_t field, 
             *dst = app->settings.usbref_cc_tag;
             *cap = sizeof(app->settings.usbref_cc_tag);
             return true;
+        case UI_TEXT_FIELD_RTLSDR_HIFI_RF_TAG:
+            *dst = app->settings.rtlsdr_hifi_rf_tag;
+            *cap = sizeof(app->settings.rtlsdr_hifi_rf_tag);
+            return true;
         case UI_TEXT_FIELD_AUDIO_TAG_4CH:
             *dst = app->settings.audio_output_tags[0];
             *cap = sizeof(app->settings.audio_output_tags[0]);
@@ -2788,6 +2965,49 @@ static bool gui_ui_text_field_get_buffer(gui_app_t *app, ui_text_field_t field, 
             *dst = app->settings.level_autostop_duration_str;
             *cap = sizeof(app->settings.level_autostop_duration_str);
             return true;
+        case UI_TEXT_FIELD_INGEST_PROJECT:
+            *dst = app->settings.ingest_project;
+            *cap = sizeof(app->settings.ingest_project);
+            return true;
+        case UI_TEXT_FIELD_INGEST_TAPE_ID:
+            *dst = app->settings.ingest_tape_id;
+            *cap = sizeof(app->settings.ingest_tape_id);
+            return true;
+        case UI_TEXT_FIELD_INGEST_TAPE_FORMAT:
+            *dst = app->settings.ingest_tape_format;
+            *cap = sizeof(app->settings.ingest_tape_format);
+            return true;
+        case UI_TEXT_FIELD_INGEST_TAPE_SIZE:
+            *dst = app->settings.ingest_tape_size;
+            *cap = sizeof(app->settings.ingest_tape_size);
+            return true;
+        case UI_TEXT_FIELD_INGEST_TAPE_SPEED:
+            *dst = app->settings.ingest_tape_speed;
+            *cap = sizeof(app->settings.ingest_tape_speed);
+            return true;
+        case UI_TEXT_FIELD_INGEST_TAPE_CONDITION:
+            *dst = app->settings.ingest_tape_condition;
+            *cap = sizeof(app->settings.ingest_tape_condition);
+            return true;
+        case UI_TEXT_FIELD_INGEST_OPERATOR:
+            *dst = app->settings.ingest_operator;
+            *cap = sizeof(app->settings.ingest_operator);
+            return true;
+        case UI_TEXT_FIELD_INGEST_LOCATION:
+            *dst = app->settings.ingest_location;
+            *cap = sizeof(app->settings.ingest_location);
+            return true;
+        case UI_TEXT_FIELD_INGEST_NOTES:
+            *dst = app->settings.ingest_notes;
+            *cap = sizeof(app->settings.ingest_notes);
+            return true;
+#ifdef ENABLE_RTLSDR
+        case UI_TEXT_FIELD_RTLSDR_FREQ:
+        case UI_TEXT_FIELD_RTLSDR_RATE:
+            *dst = s_rtlsdr_draft;
+            *cap = sizeof(s_rtlsdr_draft);
+            return true;
+#endif
         case UI_TEXT_FIELD_NET_SERVER_PORT:
             *dst = app->settings.net_server_port_str;
             *cap = sizeof(app->settings.net_server_port_str);
@@ -2814,6 +3034,17 @@ static bool gui_ui_text_field_can_edit(gui_app_t *app, ui_text_field_t field)
     if (field == UI_TEXT_FIELD_LEVEL_AUTOSTOP_LEVEL ||
         field == UI_TEXT_FIELD_LEVEL_AUTOSTOP_DURATION) {
         return s_record_limit_window_open && app->settings.level_autostop_enabled;
+    }
+    if (field == UI_TEXT_FIELD_INGEST_PROJECT ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_ID ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_FORMAT ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_SIZE ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_SPEED ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_CONDITION ||
+        field == UI_TEXT_FIELD_INGEST_OPERATOR ||
+        field == UI_TEXT_FIELD_INGEST_LOCATION ||
+        field == UI_TEXT_FIELD_INGEST_NOTES) {
+        return s_metadata_window_open;
     }
     if (gui_ui_is_meta_field(field)) {
         return gui_capture_meta_panel_can_edit(app) &&
@@ -2849,7 +3080,7 @@ static bool gui_ui_text_field_can_edit(gui_app_t *app, ui_text_field_t field)
     if (!app->settings_panel_open || gui_ui_settings_locked(app)) return false;
     switch (field) {
         case UI_TEXT_FIELD_OUTPUT_BASE_NAME:
-            return app->settings.auto_names_enabled;
+            return app->settings.auto_names_enabled || gui_ui_sdr_hifi_rf_selected(app);
         case UI_TEXT_FIELD_OUTPUT_PATH:
             /* Server Output path is authoritative in M-Client. Use browser. */
             return app->settings.net_mode!=GUI_NET_MODE_MONITOR_CLIENT;
@@ -2860,10 +3091,14 @@ static bool gui_ui_text_field_can_edit(gui_app_t *app, ui_text_field_t field)
         case UI_TEXT_FIELD_FLAC_AFFINITY:
             return app->settings.show_core_pinning_in_settings &&
                    app->settings.use_flac &&
+                   (!gui_ui_sdr_hifi_rf_selected(app) || LIBFLAC_ENABLED == 1) &&
                    app->settings.flac_affinity_enabled &&
                    gui_ui_flac_affinity_supported();
         case UI_TEXT_FIELD_RF_TAG_A:
         case UI_TEXT_FIELD_RF_TAG_B:
+            return app->settings.auto_names_enabled && !gui_ui_sdr_hifi_rf_selected(app);
+        case UI_TEXT_FIELD_RTLSDR_HIFI_RF_TAG:
+            return gui_ui_sdr_hifi_rf_selected(app);
         case UI_TEXT_FIELD_VIDEO_TAG:
         case UI_TEXT_FIELD_CC_TAG:
         case UI_TEXT_FIELD_AUDIO_TAG_4CH:
@@ -2874,7 +3109,8 @@ static bool gui_ui_text_field_can_edit(gui_app_t *app, ui_text_field_t field)
         case UI_TEXT_FIELD_AUDIO_LABEL_3:
         case UI_TEXT_FIELD_AUDIO_LABEL_4:
             return app->settings.auto_names_enabled;
-        case UI_TEXT_FIELD_RTLSDR_FREQ: {
+        case UI_TEXT_FIELD_RTLSDR_FREQ:
+        case UI_TEXT_FIELD_RTLSDR_RATE: {
 #ifdef ENABLE_RTLSDR
             return gui_ui_selected_device_is_sdr(app);
 #else
@@ -3010,6 +3246,18 @@ static bool gui_ui_text_field_char_allowed(ui_text_field_t field, int ch)
         // Decimal seconds: digits and a single '.' (allow typing; parse clamps).
         return (ch >= '0' && ch <= '9') || ch == '.';
     }
+    if (field == UI_TEXT_FIELD_INGEST_PROJECT ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_ID ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_FORMAT ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_SIZE ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_SPEED ||
+        field == UI_TEXT_FIELD_INGEST_TAPE_CONDITION ||
+        field == UI_TEXT_FIELD_INGEST_OPERATOR ||
+        field == UI_TEXT_FIELD_INGEST_LOCATION ||
+        field == UI_TEXT_FIELD_INGEST_NOTES) {
+        // Keep these permissive for ingest entry, but still block JSON-breaking quote chars.
+        return (ch >= 32 && ch < 127 && ch != '\"');
+    }
     if (gui_ui_is_meta_field(field)) {
         // Capture metadata: the index is digits only; everything else is
         // printable ASCII (the sidecar JSON-escapes, so a quote is fine).
@@ -3018,13 +3266,8 @@ static bool gui_ui_text_field_char_allowed(ui_text_field_t field, int ch)
         if (mf->type == GUI_META_INDEX) return (ch >= '0' && ch <= '9');
         return (ch >= 32 && ch < 127);
     }
-    if (field == UI_TEXT_FIELD_RTLSDR_FREQ) {
-        // Frequency in Hz: digits only (parsed to uint64 on commit).
-        return (ch >= '0' && ch <= '9');
-    }
-    if (field == UI_TEXT_FIELD_NET_SERVER_PORT ||
-        field == UI_TEXT_FIELD_NET_CLIENT_PORT) {
-        // TCP port: digits only.
+    if (field == UI_TEXT_FIELD_RTLSDR_FREQ || field == UI_TEXT_FIELD_RTLSDR_RATE ||
+        field == UI_TEXT_FIELD_NET_SERVER_PORT || field == UI_TEXT_FIELD_NET_CLIENT_PORT) {
         return (ch >= '0' && ch <= '9');
     }
     if (field == UI_TEXT_FIELD_NET_CLIENT_HOST) {
@@ -3055,6 +3298,7 @@ static void gui_ui_text_field_font(ui_text_field_t field, int *font_size, int *f
             break;
         case UI_TEXT_FIELD_RF_TAG_A:
         case UI_TEXT_FIELD_RF_TAG_B:
+        case UI_TEXT_FIELD_RTLSDR_HIFI_RF_TAG:
         case UI_TEXT_FIELD_AUDIO_TAG_4CH:
         case UI_TEXT_FIELD_AUDIO_TAG_12:
         case UI_TEXT_FIELD_AUDIO_TAG_34:
@@ -3070,6 +3314,16 @@ static void gui_ui_text_field_font(ui_text_field_t field, int *font_size, int *f
         case UI_TEXT_FIELD_NET_SERVER_PORT:
         case UI_TEXT_FIELD_NET_CLIENT_HOST:
         case UI_TEXT_FIELD_NET_CLIENT_PORT:
+        case UI_TEXT_FIELD_RTLSDR_RATE:
+        case UI_TEXT_FIELD_INGEST_PROJECT:
+        case UI_TEXT_FIELD_INGEST_TAPE_ID:
+        case UI_TEXT_FIELD_INGEST_TAPE_FORMAT:
+        case UI_TEXT_FIELD_INGEST_TAPE_SIZE:
+        case UI_TEXT_FIELD_INGEST_TAPE_SPEED:
+        case UI_TEXT_FIELD_INGEST_TAPE_CONDITION:
+        case UI_TEXT_FIELD_INGEST_OPERATOR:
+        case UI_TEXT_FIELD_INGEST_LOCATION:
+        case UI_TEXT_FIELD_INGEST_NOTES:
             size = FONT_SIZE_STATS;
             id = 1;
             break;
@@ -3231,11 +3485,12 @@ static bool gui_ui_text_insert_filtered(ui_text_field_t field, char *dst, size_t
     if (!filtered) return false;
     size_t count = 0;
     bool valid = true;
-    bool path_field = field == UI_TEXT_FIELD_OUTPUT_BASE_NAME ||
-                      field == UI_TEXT_FIELD_OUTPUT_PATH ||
-                      field == UI_TEXT_FIELD_MONITOR_LOCAL_SAVE_PATH ||
-                      field == UI_TEXT_FIELD_MONITOR_SERVER_BROWSER_PATH ||
-                      (field >= UI_TEXT_FIELD_RF_TAG_A && field <= UI_TEXT_FIELD_AUDIO_LABEL_4);
+    bool strict_paste = field == UI_TEXT_FIELD_OUTPUT_BASE_NAME ||
+                        field == UI_TEXT_FIELD_OUTPUT_PATH ||
+                        field == UI_TEXT_FIELD_MONITOR_LOCAL_SAVE_PATH ||
+                        field == UI_TEXT_FIELD_MONITOR_SERVER_BROWSER_PATH ||
+                        (field >= UI_TEXT_FIELD_RF_TAG_A && field <= UI_TEXT_FIELD_AUDIO_LABEL_4) ||
+                        field == UI_TEXT_FIELD_RTLSDR_FREQ || field == UI_TEXT_FIELD_RTLSDR_RATE;
     for (const char *p = src; *p; ) {
         int size = 0;
         int ch = GetCodepointNext(p, &size);
@@ -3246,7 +3501,7 @@ static bool gui_ui_text_insert_filtered(ui_text_field_t field, char *dst, size_t
             break;
         }
         if (!gui_ui_text_field_char_allowed(field, ch)) {
-            if (path_field) { valid = false; break; }
+            if (strict_paste) { valid = false; break; }
             p += size;
             continue;
         }
@@ -3403,6 +3658,48 @@ void gui_ui_render_active_text(ui_text_field_t field,
     }
 }
 
+static void gui_ui_render_rf_bits_box(Clay_ElementId id, Clay_String label, Color bg, Color fg)
+{
+    CLAY(id, {
+        .layout = {
+            .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) },
+            .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+        },
+        .backgroundColor = to_clay_color(bg),
+        .cornerRadius = CLAY_CORNER_RADIUS(4)
+    }) {
+        CLAY_TEXT(label, CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(fg) }));
+    }
+}
+
+static void gui_ui_render_rf_tag(Clay_ElementId id, ui_text_field_t field, const char *value, bool enabled)
+{
+    Color bg = (Color){25,25,30,255};
+    Color fg = COLOR_TEXT;
+    if (!enabled) {
+        bg = ui_disabled_color(bg);
+        fg = ui_disabled_color(fg);
+    }
+    const char *text = value[0] ? value : "(tag)";
+    CLAY(id, {
+        .layout = {
+            .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(28) },
+            .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+            .padding = { 6, 6, 0, 0 }
+        },
+        .backgroundColor = to_clay_color(bg),
+        .cornerRadius = CLAY_CORNER_RADIUS(4)
+    }) {
+        if (enabled && gui_ui_is_text_field_active(field)) {
+            gui_ui_render_active_text(field, text, FONT_SIZE_STATS, 1, fg);
+        } else {
+            CLAY_TEXT(make_string(text), CLAY_TEXT_CONFIG({
+                .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(fg)
+            }));
+        }
+    }
+}
+
 void gui_ui_begin_text_edit(gui_app_t *app, ui_text_field_t field, Clay_ElementId element_id, float left_padding, float right_padding)
 {
     char *dst = NULL;
@@ -3474,6 +3771,33 @@ static void gui_ui_commit_text_edit(gui_app_t *app, bool changed)
     }
     gui_settings_save(&app->settings);
 }
+#ifdef ENABLE_RTLSDR
+static void gui_ui_apply_rtlsdr_value(gui_app_t *app, ui_text_field_t field, uint32_t value)
+{
+    if (field == UI_TEXT_FIELD_RTLSDR_FREQ) app->settings.rtlsdr_freq_hz = value;
+    else app->settings.rtlsdr_sample_rate_hz = value;
+    gui_settings_save(&app->settings);
+    if (app->is_capturing)
+        gui_app_set_status(app, "SDR setting saved. Reconnect to apply.");
+}
+
+static bool gui_ui_commit_rtlsdr_value(gui_app_t *app, ui_text_field_t field, const char *draft)
+{
+    const bool rate = field == UI_TEXT_FIELD_RTLSDR_RATE;
+    const bool digits_only = draft[0] && !draft[strspn(draft, "0123456789")];
+    unsigned long long value = digits_only ? strtoull(draft, NULL, 10) : 0;
+    const bool rate_supported = (value >= 225001 && value <= 300000) ||
+                                (value >= 900001 && value <= 3200000);
+    if (value == 0 || value > UINT32_MAX || (rate && !rate_supported)) {
+        gui_app_set_status(app, rate
+            ? "Enter a sample rate in S/s (225001-300000 or 900001-3200000)"
+            : "Enter a frequency in Hz (1-4294967295)");
+        return false;
+    }
+    gui_ui_apply_rtlsdr_value(app, field, (uint32_t)value);
+    return true;
+}
+#endif
 
 static void gui_ui_handle_active_text_edit(gui_app_t *app)
 {
@@ -3488,13 +3812,12 @@ static void gui_ui_handle_active_text_edit(gui_app_t *app)
     }
     gui_ui_text_clamp_state(dst);
 
-    // RTL-SDR frequency text field mirrors settings.rtlsdr_freq_hz (a uint64).
-    // Sync string -> uint64 here so every gui_settings_save() below commits the
-    // current value (including on Enter/Esc). Non-digits parse to 0 and are ignored.
-    if (s_active_text_field == UI_TEXT_FIELD_RTLSDR_FREQ && s_rtlsdr_freq_str[0]) {
-        unsigned long long parsed = strtoull(s_rtlsdr_freq_str, NULL, 10);
-        if (parsed > 0) app->settings.rtlsdr_freq_hz = (uint64_t)parsed;
-    }
+#ifdef ENABLE_RTLSDR
+    const bool sdr_edit = s_active_text_field == UI_TEXT_FIELD_RTLSDR_FREQ ||
+                          s_active_text_field == UI_TEXT_FIELD_RTLSDR_RATE;
+#else
+    const bool sdr_edit = false;
+#endif
     // Level-autostop level text field: clamp the edited 0.X into 0.1-0.8 on commit.
     // The live string is allowed to be partial while typing; final clamping happens
     // here so the saved value is always in range.
@@ -3579,6 +3902,13 @@ static void gui_ui_handle_active_text_edit(gui_app_t *app)
         }
         if (finish_edit_requested) {
             gui_ui_text_clamp_state(dst);
+#ifdef ENABLE_RTLSDR
+            if (sdr_edit) {
+                if (gui_ui_commit_rtlsdr_value(app, s_active_text_field, dst))
+                    gui_ui_clear_text_edit();
+                return;
+            }
+#endif
             gui_ui_commit_text_edit(app, changed);
             gui_ui_clear_text_edit();
             return;
@@ -3638,11 +3968,18 @@ static void gui_ui_handle_active_text_edit(gui_app_t *app)
     /* upstream v1.2.7: the M-Client server-folder address is navigation, not
      * a setting -- it never saves; Enter browses to it. */
     bool browser_path = (s_active_text_field == UI_TEXT_FIELD_MONITOR_SERVER_BROWSER_PATH);
-    if (changed && !browser_path) {
+    if (changed && !sdr_edit && !browser_path) {
         gui_ui_commit_text_edit(app, true);
     }
 
     if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_ESCAPE)) {
+#ifdef ENABLE_RTLSDR
+        if (sdr_edit) {
+            if (IsKeyPressed(KEY_ESCAPE) || gui_ui_commit_rtlsdr_value(app, s_active_text_field, dst))
+                gui_ui_clear_text_edit();
+            return;
+        }
+#endif
         if (browser_path) {
             if (!IsKeyPressed(KEY_ESCAPE)) {
                 s_monitor_folder_page = 0;
@@ -3661,12 +3998,291 @@ static CustomLayoutElement s_osc_b_element;
 static CustomLayoutElement s_vu_a_element;
 static CustomLayoutElement s_vu_b_element;
 static CustomLayoutElement s_settings_icon_element;
+// App-drawn Windows title bar (gui_win32_modal.c, gui_ui_render_caption).
+static CustomLayoutElement s_caption_min_element = { .type = CUSTOM_LAYOUT_ELEMENT_TYPE_CAPTION_MIN };
+static CustomLayoutElement s_caption_max_element = { .type = CUSTOM_LAYOUT_ELEMENT_TYPE_CAPTION_MAX };
+static CustomLayoutElement s_caption_restore_element = { .type = CUSTOM_LAYOUT_ELEMENT_TYPE_CAPTION_RESTORE };
+static CustomLayoutElement s_caption_close_element = { .type = CUSTOM_LAYOUT_ELEMENT_TYPE_CAPTION_CLOSE };
+static char s_caption_title[128];
+static Texture2D s_caption_icon;
+
+void gui_ui_set_window_caption(const char *title, Texture2D icon)
+{
+    snprintf(s_caption_title, sizeof(s_caption_title), "%s", title ? title : "");
+    s_caption_icon = icon;
+}
+
+// Title bar strip: icon + title, drag area, min / max / close. Same height
+// and layout as the Windows caption, one uniform colour a touch darker
+// than the top bar's COLOR_TOOLBAR_BG (50,50,58) (harrypm 2026-11-30: "add
+// a slight ... offset darker", "unbiform colour I ment").
+#define GUI_CAPTION_BG (Color){ 40, 40, 47, 255 }
+#define GUI_CAPTION_HEIGHT 30
+#define GUI_CAPTION_BUTTON_W 46
+static void gui_ui_render_caption(void)
+{
+    if (!gui_win32_caption_active()) return;
+    const bool maximized = gui_win32_caption_is_maximized();
+    CLAY(CLAY_ID("TitleBar"), {
+        .layout = {
+            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(GUI_CAPTION_HEIGHT) },
+            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+            .padding = { .left = 8 },
+            .childGap = 8
+        },
+        .backgroundColor = to_clay_color(GUI_CAPTION_BG)
+    }) {
+        if (s_caption_icon.id) {
+            CLAY(CLAY_ID("TitleBarIcon"), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(16), CLAY_SIZING_FIXED(16) } },
+                .image = { .imageData = &s_caption_icon }
+            }) {}
+        }
+        Clay_String title = { .length = (int32_t)strlen(s_caption_title), .chars = s_caption_title };
+        CLAY_TEXT(title, CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
+        CLAY(CLAY_ID("TitleBarSpacer"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } } }) {}
+        CLAY(CLAY_ID("TitleBarButtons"), {
+            .layout = { .sizing = { CLAY_SIZING_FIT(0), CLAY_SIZING_GROW(0) }, .layoutDirection = CLAY_LEFT_TO_RIGHT }
+        }) {
+            CLAY(CLAY_ID("TitleBarMin"), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(GUI_CAPTION_BUTTON_W), CLAY_SIZING_GROW(0) } },
+                .backgroundColor = to_clay_color(Clay_Hovered() ? COLOR_BUTTON_HOVER : (Color){ 0, 0, 0, 0 })
+            }) {
+                CLAY(CLAY_ID("TitleBarMinGlyph"), {
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } },
+                    .custom = { .customData = &s_caption_min_element }
+                }) {}
+            }
+            CLAY(CLAY_ID("TitleBarMax"), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(GUI_CAPTION_BUTTON_W), CLAY_SIZING_GROW(0) } },
+                .backgroundColor = to_clay_color(Clay_Hovered() ? COLOR_BUTTON_HOVER : (Color){ 0, 0, 0, 0 })
+            }) {
+                CLAY(CLAY_ID("TitleBarMaxGlyph"), {
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } },
+                    .custom = { .customData = maximized ? &s_caption_restore_element : &s_caption_max_element }
+                }) {}
+            }
+            CLAY(CLAY_ID("TitleBarClose"), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(GUI_CAPTION_BUTTON_W), CLAY_SIZING_GROW(0) } },
+                .backgroundColor = to_clay_color(Clay_Hovered() ? (Color){ 196, 43, 28, 255 } : (Color){ 0, 0, 0, 0 })
+            }) {
+                CLAY(CLAY_ID("TitleBarCloseGlyph"), {
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } },
+                    .custom = { .customData = &s_caption_close_element }
+                }) {}
+            }
+        }
+    }
+}
+
+// Diagnostics / tests: MISRC_DEBUG_CAPTION_CLICK=<min|max|close>@<seconds>
+// clicks (press frame, then release frame) that title-bar button once
+// through the normal click path (the
+// pop-out mouse override: logical position + pressed mask), with no OS
+// input. begin() runs before the pointer update, end() after the
+// interactions.
+static int s_caption_debug_state;   // 0 unparsed, 1 armed, 2 pressed, 4 release next, 5 releasing, 3 done
+static Vector2 s_caption_debug_pos;
+void gui_ui_debug_caption_click_begin(void)
+{
+    static int button = -1;
+    static double at = 0.0;
+    if (s_caption_debug_state == 0) {
+        const char *env = getenv("MISRC_DEBUG_CAPTION_CLICK");
+        const char *amp = env ? strchr(env, '@') : NULL;
+        s_caption_debug_state = 3;
+        if (!amp) return;
+        const size_t n = (size_t)(amp - env);
+        button = n == 3 && !strncmp(env, "min", 3) ? 0 : n == 3 && !strncmp(env, "max", 3) ? 1
+               : n == 5 && !strncmp(env, "close", 5) ? 2 : -1;
+        if (button < 0) { fprintf(stderr, "[CAPTION] MISRC_DEBUG_CAPTION_CLICK: use min|max|close@<s>\n"); return; }
+        at = GetTime() + atof(amp + 1);
+        s_caption_debug_state = 1;
+    }
+    if (s_caption_debug_state == 4) {   // second frame: release over the same spot
+        gui_ui_set_mouse_override(true, s_caption_debug_pos);
+        gui_ui_set_mouse_override_buttons(0u, 0u);
+        gui_ui_set_mouse_override_released(1u);
+        s_caption_debug_state = 5;
+        return;
+    }
+    if (s_caption_debug_state != 1 || GetTime() < at) return;
+    static const char *ids[3] = { "TitleBarMin", "TitleBarMax", "TitleBarClose" };
+    Clay_ElementData e = Clay_GetElementData(Clay_GetElementId((Clay_String){ .length = (int32_t)strlen(ids[button]), .chars = ids[button] }));
+    if (!e.found) { fprintf(stderr, "[CAPTION] debug: %s not on screen\n", ids[button]); s_caption_debug_state = 3; return; }
+    const Vector2 at_pos = { e.boundingBox.x + e.boundingBox.width * 0.5f, e.boundingBox.y + e.boundingBox.height * 0.5f };
+    fprintf(stderr, "[CAPTION] debug press %s at %.0f,%.0f\n", ids[button], at_pos.x, at_pos.y);
+    s_caption_debug_pos = at_pos;
+    gui_ui_set_mouse_override(true, at_pos);
+    gui_ui_set_mouse_override_buttons(1u, 1u);
+    gui_ui_set_mouse_override_released(0u);
+    s_caption_debug_state = 2;
+}
+
+void gui_ui_debug_caption_click_end(void)
+{
+    if (s_caption_debug_state != 2 && s_caption_debug_state != 5) return;
+    gui_ui_set_mouse_override_buttons(0u, 0u);
+    gui_ui_set_mouse_override_released(0u);
+    gui_ui_set_mouse_override(false, (Vector2){ 0 });
+    s_caption_debug_state = s_caption_debug_state == 2 ? 4 : 3;
+}
+
+// After Clay_EndLayout: hand the drawn strip to the window's hit test.
+void gui_ui_publish_caption_layout(void)
+{
+    if (!gui_win32_caption_active()) { gui_win32_caption_set_layout(0, 0); return; }
+    const float scale = gui_ui_get_scale_factor();
+    Clay_ElementData bar = Clay_GetElementData(CLAY_ID("TitleBar"));
+    Clay_ElementData btn = Clay_GetElementData(CLAY_ID("TitleBarButtons"));
+    if (!bar.found || !btn.found) { gui_win32_caption_set_layout(0, 0); return; }
+    gui_win32_caption_set_layout((int)lroundf((bar.boundingBox.y + bar.boundingBox.height) * scale),
+                                 (int)lroundf(btn.boundingBox.x * scale));
+}
 static CustomLayoutElement s_record_limit_icon_element;
 static CustomLayoutElement s_version_icon_element;
 static CustomLayoutElement s_metadata_icon_element;
 // Shared by both channels' gear buttons: the icon element carries no
 // per-instance data, so one static serves every gear on screen.
 static CustomLayoutElement s_channel_gear_icon_element;
+
+#ifdef ENABLE_RTLSDR
+static Clay_ElementDeclaration gui_ui_channel_menu(Clay_ElementId button_id, int width, int option_count);
+
+static uint64_t gui_ui_rtlsdr_value(const gui_app_t *app, ui_text_field_t field)
+{
+    return field == UI_TEXT_FIELD_RTLSDR_FREQ ? app->settings.rtlsdr_freq_hz
+                                            : app->settings.rtlsdr_sample_rate_hz;
+}
+
+static void render_rtlsdr_setting(const gui_app_t *app, int index)
+{
+    const ui_text_field_t field = s_rtlsdr_fields[index].field;
+    const bool frequency = field == UI_TEXT_FIELD_RTLSDR_FREQ;
+    const bool editing = gui_ui_is_text_field_active(field);
+    const bool menu_open = gui_dropdown_is_open(DROPDOWN_RTLSDR_PRESET, index);
+    const sdr_preset_t *presets = s_rtlsdr_fields[index].presets;
+    const int count = s_rtlsdr_fields[index].count;
+    const uint64_t value = gui_ui_rtlsdr_value(app, field);
+    const Clay_ElementId button_id = CLAY_IDI("RtlsdrSettingValue", index);
+    static char display[2][32];
+
+    const char *label = frequency ? "Frequency (Hz)" : editing ? "Sample rate (S/s)" : "Sample rate";
+    const char *value_text = display[index];
+    snprintf(display[index], sizeof(display[index]), frequency ? "%" PRIu64 : "%" PRIu64 " S/s", value);
+    if (!frequency) {
+        for (int i = 0; i < count; ++i)
+            if (presets[i].value == value) value_text = presets[i].label;
+    }
+
+    CLAY(CLAY_IDI("RtlsdrSettingRow", index), {
+        .layout = {
+            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+            .childGap = 10
+        }
+    }) {
+        CLAY_TEXT(make_string(label), CLAY_TEXT_CONFIG({
+            .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT)
+        }));
+        CLAY(button_id, {
+            .layout = {
+                .sizing = { CLAY_SIZING_FIXED(136), CLAY_SIZING_FIXED(28) },
+                .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                .padding = { 8, 8, 0, 0 },
+                .childGap = 6
+            },
+            .backgroundColor = to_clay_color(editing || menu_open ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON),
+            .cornerRadius = CLAY_CORNER_RADIUS(4)
+        }) {
+            if (editing) {
+                gui_ui_render_active_text(field, s_rtlsdr_draft, FONT_SIZE_STATS, 1, COLOR_TEXT);
+            } else {
+                CLAY_TEXT(make_string(value_text), CLAY_TEXT_CONFIG({
+                    .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(COLOR_TEXT)
+                }));
+                CLAY_TEXT(CLAY_STRING("v"), CLAY_TEXT_CONFIG({
+                    .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM)
+                }));
+            }
+        }
+    }
+
+    if (menu_open) {
+        Clay_ElementDeclaration menu = gui_ui_channel_menu(button_id, 224, count + 1);
+        menu.floating.zIndex = 1;
+        CLAY(CLAY_ID("RtlsdrPresetOptions"), menu) {
+            for (int i = 0; i <= count; ++i) {
+                const Clay_ElementId id = CLAY_IDI("RtlsdrPresetOption", i);
+                const bool selected = i < count && presets[i].value == value;
+                CLAY(id, {
+                    .layout = {
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(20) },
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                        .padding = { 8, 8, 0, 0 }
+                    },
+                    .backgroundColor = to_clay_color(gui_dropdown_option_color(selected, Clay_PointerOver(id)))
+                }) {
+                    CLAY_TEXT(make_string(i < count ? presets[i].label : "Custom..."), CLAY_TEXT_CONFIG({
+                        .fontSize = FONT_SIZE_DROPDOWN_OPT, .textColor = to_clay_color(COLOR_TEXT)
+                    }));
+                }
+            }
+        }
+    }
+}
+
+static bool gui_ui_handle_rtlsdr_setting_click(gui_app_t *app)
+{
+    if (!app->settings_panel_open || gui_ui_settings_locked(app) || !gui_ui_selected_device_is_sdr(app))
+        return false;
+
+    const bool editing = s_active_text_field == UI_TEXT_FIELD_RTLSDR_FREQ ||
+                         s_active_text_field == UI_TEXT_FIELD_RTLSDR_RATE;
+    if (editing && !Clay_PointerOver(s_active_text_element_id)) {
+        if (!gui_ui_commit_rtlsdr_value(app, s_active_text_field, s_rtlsdr_draft))
+            return true;
+        gui_ui_clear_text_edit();
+    }
+
+    for (int index = 0; index < 2; ++index) {
+        const Clay_ElementId id = CLAY_IDI("RtlsdrSettingValue", index);
+        const ui_text_field_t field = s_rtlsdr_fields[index].field;
+        if (gui_dropdown_is_open(DROPDOWN_RTLSDR_PRESET, index)) {
+            const int count = s_rtlsdr_fields[index].count;
+            for (int i = 0; i <= count; ++i) {
+                if (!Clay_PointerOver(CLAY_IDI("RtlsdrPresetOption", i))) continue;
+                gui_dropdown_close_all();
+                if (i == count) {
+                    snprintf(s_rtlsdr_draft, sizeof(s_rtlsdr_draft), "%" PRIu64,
+                             gui_ui_rtlsdr_value(app, field));
+                    gui_ui_begin_text_edit(app, field, id, 8.0f, 8.0f);
+                    s_active_text_selection_anchor = 0;
+                    s_active_text_cursor = (int)strlen(s_rtlsdr_draft);
+                    s_active_text_drag_selecting = false;
+                } else {
+                    gui_ui_apply_rtlsdr_value(app, field, s_rtlsdr_fields[index].presets[i].value);
+                }
+                return true;
+            }
+        }
+        if (Clay_PointerOver(id)) {
+            if (gui_ui_is_text_field_active(field)) {
+                gui_ui_begin_text_edit(app, field, id, 8.0f, 8.0f);
+            } else {
+                gui_ui_clear_text_edit();
+                gui_dropdown_toggle(DROPDOWN_RTLSDR_PRESET, index);
+            }
+            return true;
+        }
+    }
+    if (gui_dropdown_is_open(DROPDOWN_RTLSDR_PRESET, 0) ||
+        gui_dropdown_is_open(DROPDOWN_RTLSDR_PRESET, 1))
+        gui_dropdown_close_all();
+    return false;
+}
+#endif
 
 // Render settings panel (floating modal)
 static void render_settings_panel(gui_app_t *app) {
@@ -3677,6 +4293,7 @@ static void render_settings_panel(gui_app_t *app) {
             snprintf(app->settings.output_path,sizeof(app->settings.output_path),"%s",server_path);
     }
     if (!app->settings_panel_open) return;
+    const bool hifi_rf_record = gui_ui_sdr_hifi_rf_selected(app);
     int settings_max_width = gui_ui_modal_max_extent(gui_ui_get_layout_width(), 1080);
     int settings_max_height = gui_ui_modal_max_extent(gui_ui_get_layout_height(), 780);
     int settings_min_width = gui_ui_clamp_int(settings_max_width, 1, 620);
@@ -3741,17 +4358,27 @@ static void render_settings_panel(gui_app_t *app) {
                 .childGap = 8
             }
         }) {
-            /* On a net client these are the SERVER's settings: the title says
-             * whose, and a line under it says why they are locked, or what
-             * the server last refused. */
+            // Title centred over the panel (harrypm 2026-11-30: "Move settings
+            // to center of top ... rename to Capture Settings"): a 28 px
+            // placeholder balances the close button on the right.
+            CLAY(CLAY_ID("SettingsHeaderBalance"), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(28), CLAY_SIZING_FIXED(28) } }
+            }) {}
+            CLAY(CLAY_ID("SettingsHeaderSpacerL"), {
+                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } }
+            }) {}
+
+            /* GDH net server: on a legacy client these are the SERVER's
+             * settings; the title says whose, and a line under it says why
+             * they are locked, or what the server last refused. */
             bool settings_is_client = gui_net_is_client(app);
             static char settings_title[200];
-            if (settings_is_client) {
-                snprintf(settings_title, sizeof(settings_title), "Settings (server %s:%u)",
+            if (settings_is_client && app->settings.net_mode == GUI_NET_MODE_CLIENT) {
+                snprintf(settings_title, sizeof(settings_title), "Capture Settings (server %s:%u)",
                          app->settings.net_client_host[0] ? app->settings.net_client_host : "?",
                          (unsigned)app->settings.net_client_port);
             } else {
-                snprintf(settings_title, sizeof(settings_title), "Settings");
+                snprintf(settings_title, sizeof(settings_title), "Capture Settings");
             }
             CLAY_TEXT(make_string(settings_title),
                 CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_TITLE, .textColor = to_clay_color(COLOR_TEXT) }));
@@ -3828,16 +4455,17 @@ static void render_settings_panel(gui_app_t *app) {
         CLAY(CLAY_ID("BaseNameRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
             CLAY_TEXT(CLAY_STRING("Capture Name:"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
 
+            const bool capture_name_enabled = app->settings.auto_names_enabled || hifi_rf_record;
             Color base_box_bg = (Color){25,25,30,255};
             Color base_box_fg = COLOR_TEXT;
-            if (!app->settings.auto_names_enabled) {
+            if (!capture_name_enabled) {
                 base_box_bg = ui_disabled_color(base_box_bg);
                 base_box_fg = ui_disabled_color(base_box_fg);
             }
 
             CLAY(CLAY_ID("OutputBaseNameField"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER }, .padding = { 8, 8, 0, 0 } }, .backgroundColor = to_clay_color(base_box_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
                 const char *base = app->settings.output_base_name[0] ? app->settings.output_base_name : "capture";
-                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_OUTPUT_BASE_NAME) && app->settings.auto_names_enabled) {
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_OUTPUT_BASE_NAME) && capture_name_enabled) {
                     gui_ui_render_active_text(UI_TEXT_FIELD_OUTPUT_BASE_NAME, base, FONT_SIZE_NORMAL, 0, base_box_fg);
                 } else {
                     CLAY_TEXT(make_string(base), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(base_box_fg) }));
@@ -4010,42 +4638,10 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                     // helper-like rows
 #ifdef ENABLE_RTLSDR
                     if (gui_ui_selected_device_is_sdr(app)) {
-                        // Display sync: when not editing, format uint64 -> string.
-                        if (s_active_text_field != UI_TEXT_FIELD_RTLSDR_FREQ) {
-                            snprintf(s_rtlsdr_freq_str, sizeof(s_rtlsdr_freq_str), "%llu",
-                                     (unsigned long long)app->settings.rtlsdr_freq_hz);
-                        }
-
                         CLAY_TEXT(CLAY_STRING("SDR:"),
                             CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
-
-                        // Frequency (Hz) row
-                        CLAY(CLAY_ID("RtlsdrFreqRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                            CLAY_TEXT(CLAY_STRING("Frequency (Hz):"),
-                                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
-                            CLAY(CLAY_ID("RtlsdrFreqField"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER }, .padding = { 8, 8, 0, 0 } }, .backgroundColor = to_clay_color((Color){25,25,30,255}), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_RTLSDR_FREQ)) {
-                                    gui_ui_render_active_text(UI_TEXT_FIELD_RTLSDR_FREQ, s_rtlsdr_freq_str, FONT_SIZE_STATS, 1, COLOR_TEXT);
-                                } else {
-                                    CLAY_TEXT(make_string(s_rtlsdr_freq_str), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(COLOR_TEXT) }));
-                                }
-                            }
-                            CLAY(CLAY_ID("RtlsdrFreqHint"), { .layout = { .sizing = { CLAY_SIZING_FIXED(90), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER } } }) {
-                                CLAY_TEXT(CLAY_STRING("(click to edit)"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
-                            }
-                        }
-
-                        // Sample rate row (cycle box)
-                        CLAY(CLAY_ID("RtlsdrSampleRateRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                            CLAY_TEXT(CLAY_STRING("Sample rate:"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
-                            // Clay reads this back after Clay_EndLayout, so it
-                            // cannot be a stack buffer -- see stat_cx_level.
-                            static char sr_buf[24];
-                            snprintf(sr_buf, sizeof(sr_buf), "%.2f MSPS", (double)app->settings.rtlsdr_sample_rate_hz / 1.0e6);
-                            CLAY(CLAY_ID("RtlsdrSampleRateBox"), { .layout = { .sizing = { CLAY_SIZING_FIXED(110), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                                CLAY_TEXT(make_string(sr_buf), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
-                            }
-                        }
+                        render_rtlsdr_setting(app, 0);
+                        render_rtlsdr_setting(app, 1);
 
                         // Gain mode toggle row
                         CLAY(CLAY_ID("RtlsdrGainModeRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
@@ -4056,14 +4652,98 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                             CLAY_TEXT(CLAY_STRING("Gain mode"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
                         }
 
+                        static char gain_buf[24];
+                        snprintf(gain_buf, sizeof(gain_buf), "Gain: %.1f dB",
+                                 (double)app->settings.rtlsdr_gain_tenths_db / 10.0);
+                        const int gain_value_padding = 8;
+                        // Reserve room for the longest labels so the step buttons stay aligned.
+                        float gain_value_text_width = fmaxf(
+                            gui_ui_measure_text_width(app, gain_buf, FONT_SIZE_NORMAL, 0),
+                            gui_ui_measure_text_width(app, "Gain: 60.0 dB", FONT_SIZE_NORMAL, 0));
+#ifdef ENABLE_RTLSDR_BLOG_V4_VGA
+                        const bool show_vga = gui_ui_rtlsdr_vga_visible(app);
+                        static const char vga_default_label[] = "VGA: 0x08 (default)";
+                        if (show_vga) {
+                            gain_value_text_width = fmaxf(gain_value_text_width,
+                                gui_ui_measure_text_width(app, vga_default_label, FONT_SIZE_STATS, 0));
+                        }
+#endif
+                        const float sdr_gain_value_width = gain_value_text_width + 2 * gain_value_padding;
+
                         // Gain stepper row
                         CLAY(CLAY_ID("RtlsdrGainRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
                             CLAY(CLAY_ID("RtlsdrGainMinus"), { .layout = { .sizing = { CLAY_SIZING_FIXED(28), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) { CLAY_TEXT(CLAY_STRING("-"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) })); }
-                            static char gain_buf[24];  // outlives the layout pass; see sr_buf
-                            snprintf(gain_buf, sizeof(gain_buf), "Gain: %.1f dB", (double)app->settings.rtlsdr_gain_tenths_db / 10.0);
-                            CLAY(CLAY_ID("RtlsdrGainValue"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER }, .padding = { 8, 8, 0, 0 } }, .backgroundColor = to_clay_color((Color){25,25,30,255}), .cornerRadius = CLAY_CORNER_RADIUS(4) }) { CLAY_TEXT(make_string(gain_buf), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) })); }
+                            CLAY(CLAY_ID("RtlsdrGainValue"), {
+                                .layout = {
+                                    .sizing = { CLAY_SIZING_FIXED(sdr_gain_value_width), CLAY_SIZING_FIXED(28) },
+                                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER },
+                                    .padding = { gain_value_padding, gain_value_padding, 0, 0 }
+                                },
+                                .backgroundColor = to_clay_color((Color){25,25,30,255}),
+                                .cornerRadius = CLAY_CORNER_RADIUS(4)
+                            }) {
+                                CLAY_TEXT(make_string(gain_buf), CLAY_TEXT_CONFIG({
+                                    .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT)
+                                }));
+                            }
                             CLAY(CLAY_ID("RtlsdrGainPlus"), { .layout = { .sizing = { CLAY_SIZING_FIXED(28), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) { CLAY_TEXT(CLAY_STRING("+"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) })); }
                         }
+
+#ifdef ENABLE_RTLSDR_BLOG_V4_VGA
+                        if (show_vga) {
+                            const int index = app->settings.rtlsdr_vga_index;
+                            const Color minus_bg = index > 0 ? COLOR_BUTTON : ui_disabled_color(COLOR_BUTTON);
+                            const Color plus_bg = index < 8 ? COLOR_BUTTON : ui_disabled_color(COLOR_BUTTON);
+                            static char vga_label[24];
+                            snprintf(vga_label, sizeof(vga_label), "VGA: 0x%02X", (unsigned)index);
+                            CLAY(CLAY_ID("RtlsdrVgaRow"), {
+                                .layout = {
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                    .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                    .childGap = 10
+                                }
+                            }) {
+                                CLAY(CLAY_ID("RtlsdrVgaMinus"), {
+                                    .layout = {
+                                        .sizing = { CLAY_SIZING_FIXED(28), CLAY_SIZING_FIXED(28) },
+                                        .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                                    },
+                                    .backgroundColor = to_clay_color(minus_bg),
+                                    .cornerRadius = CLAY_CORNER_RADIUS(4)
+                                }) {
+                                    CLAY_TEXT(CLAY_STRING("-"), CLAY_TEXT_CONFIG({
+                                        .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT)
+                                    }));
+                                }
+                                CLAY(CLAY_ID("RtlsdrVgaValue"), {
+                                    .layout = {
+                                        .sizing = { CLAY_SIZING_FIXED(sdr_gain_value_width), CLAY_SIZING_FIXED(28) },
+                                        .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER },
+                                        .padding = { gain_value_padding, gain_value_padding, 0, 0 }
+                                    },
+                                    .backgroundColor = to_clay_color((Color){25,25,30,255}),
+                                    .cornerRadius = CLAY_CORNER_RADIUS(4)
+                                }) {
+                                    CLAY_TEXT(make_string(index == 8 ? vga_default_label : vga_label), CLAY_TEXT_CONFIG({
+                                        .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT)
+                                    }));
+                                }
+                                CLAY(CLAY_ID("RtlsdrVgaPlus"), {
+                                    .layout = {
+                                        .sizing = { CLAY_SIZING_FIXED(28), CLAY_SIZING_FIXED(28) },
+                                        .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                                    },
+                                    .backgroundColor = to_clay_color(plus_bg),
+                                    .cornerRadius = CLAY_CORNER_RADIUS(4)
+                                }) {
+                                    CLAY_TEXT(CLAY_STRING("+"), CLAY_TEXT_CONFIG({
+                                        .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT)
+                                    }));
+                                }
+                            }
+                        }
+#endif
 
                         // AGC toggle row
                         CLAY(CLAY_ID("RtlsdrAgcRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
@@ -4087,59 +4767,91 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                     CLAY_TEXT(CLAY_STRING("Capture:"),
                         CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
 
-                    CLAY(CLAY_ID("ToggleRowCaptureA"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                        CLAY(CLAY_ID("ToggleCaptureA"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.capture_a ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(app->settings.capture_a ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
-                        }
-                        CLAY_TEXT(CLAY_STRING("RF A"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
-
-                        // RF bit depth selector (moved up into Capture segment)
-                        CLAY(CLAY_ID("CaptureRowSpacerA"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
-                        snprintf(settings_rf_bits_a_display, sizeof(settings_rf_bits_a_display), "%s-bit", rf_bits_label(app->settings.rf_bits_a));
-                        Color rf_bits_a_bg = COLOR_BUTTON;
-                        Color rf_bits_a_fg = COLOR_TEXT;
-                        CLAY(CLAY_ID("RfBitsABox"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(rf_bits_a_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(make_string(settings_rf_bits_a_display), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(rf_bits_a_fg) }));
-                        }
-                        Color rf_tag_a_bg = app->settings.auto_names_enabled ? (Color){25,25,30,255} : ui_disabled_color((Color){25,25,30,255});
-                        Color rf_tag_a_fg = app->settings.auto_names_enabled ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
-                        CLAY(CLAY_ID("RfTagAField"), { .layout = { .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 6, 0, 0 } }, .backgroundColor = to_clay_color(rf_tag_a_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            const char *rf_tag_a = app->settings.rf_channel_tags[0][0] ? app->settings.rf_channel_tags[0] : "(tag)";
-                            if (gui_ui_is_text_field_active(UI_TEXT_FIELD_RF_TAG_A) && app->settings.auto_names_enabled) {
-                                gui_ui_render_active_text(UI_TEXT_FIELD_RF_TAG_A, rf_tag_a, FONT_SIZE_STATS, 1, rf_tag_a_fg);
-                            } else {
-                                CLAY_TEXT(make_string(rf_tag_a), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(rf_tag_a_fg) }));
+#ifdef ENABLE_RTLSDR
+                    if (gui_ui_sdr_hifi_rf_settings_visible(app) &&
+                        (gui_ui_sdr_hifi_rf_available() || app->settings.rtlsdr_hifi_rf_record)) {
+                        CLAY(CLAY_ID("RtlsdrRecordModeRow"), {
+                            .layout = {
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                .childGap = 10
                             }
+                        }) {
+                            CLAY(CLAY_ID("RtlsdrRecordMode"), {
+                                .layout = {
+                                    .sizing = { CLAY_SIZING_FIXED(110), CLAY_SIZING_FIXED(28) },
+                                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                                },
+                                .backgroundColor = to_clay_color(hifi_rf_record ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON),
+                                .cornerRadius = CLAY_CORNER_RADIUS(4)
+                            }) {
+                                CLAY_TEXT(app->settings.rtlsdr_hifi_rf_record ? CLAY_STRING("Hi-Fi RF") : CLAY_STRING("Native I/Q"),
+                                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                            }
+                            const char *format = "Recording mode";
+                            if (hifi_rf_record) {
+                                format = app->settings.use_flac ? "8 MSPS mono RF FLAC" : "8 MSPS mono RF .s16";
+                            } else if (!gui_ui_sdr_hifi_rf_available()) {
+                                format = "Requires SoXR";
+                            }
+                            CLAY_TEXT(make_string(format), CLAY_TEXT_CONFIG({
+                                .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT)
+                            }));
                         }
                     }
-
-                    CLAY(CLAY_ID("ToggleRowCaptureB"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                        bool cap_b_toggle_disabled = settings_b_disabled;
-                        Color cap_b_toggle_bg = cap_b_toggle_disabled ? ui_disabled_color(app->settings.capture_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON) : (app->settings.capture_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON);
-                        Color cap_b_toggle_fg = cap_b_toggle_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
-                        CLAY(CLAY_ID("ToggleCaptureB"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(cap_b_toggle_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(app->settings.capture_b ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(cap_b_toggle_fg) }));
-                        }
-                        Color rf_b_label_fg = settings_b_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
-                        CLAY_TEXT(CLAY_STRING("RF B"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(rf_b_label_fg) }));
-
-                        CLAY(CLAY_ID("CaptureRowSpacerB"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
-                        snprintf(settings_rf_bits_b_display, sizeof(settings_rf_bits_b_display), "%s-bit", rf_bits_label(app->settings.rf_bits_b));
-                        Color rf_bits_b_bg = settings_b_disabled ? ui_disabled_color(COLOR_BUTTON) : COLOR_BUTTON;
-                        Color rf_bits_b_fg = settings_b_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
-                        CLAY(CLAY_ID("RfBitsBBox"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(rf_bits_b_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(make_string(settings_rf_bits_b_display), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(rf_bits_b_fg) }));
-                        }
-                        Color rf_tag_b_bg = (app->settings.auto_names_enabled && !settings_b_controls_disabled) ? (Color){25,25,30,255} : ui_disabled_color((Color){25,25,30,255});
-                        Color rf_tag_b_fg = (app->settings.auto_names_enabled && !settings_b_controls_disabled) ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
-                        CLAY(CLAY_ID("RfTagBField"), { .layout = { .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 6, 0, 0 } }, .backgroundColor = to_clay_color(rf_tag_b_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            const char *rf_tag_b = app->settings.rf_channel_tags[1][0] ? app->settings.rf_channel_tags[1] : "(tag)";
-                            if (gui_ui_is_text_field_active(UI_TEXT_FIELD_RF_TAG_B) && app->settings.auto_names_enabled && !settings_b_controls_disabled) {
-                                gui_ui_render_active_text(UI_TEXT_FIELD_RF_TAG_B, rf_tag_b, FONT_SIZE_STATS, 1, rf_tag_b_fg);
-                            } else {
-                                CLAY_TEXT(make_string(rf_tag_b), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(rf_tag_b_fg) }));
+#endif
+                    if (hifi_rf_record) {
+                        CLAY(CLAY_ID("RtlsdrHifiRfOutputRow"), {
+                            .layout = {
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                .childGap = 10
                             }
+                        }) {
+                            gui_ui_render_rf_bits_box(CLAY_ID("RtlsdrHifiRfBitsBox"), CLAY_STRING("16-bit"),
+                                                      ui_disabled_color(COLOR_BUTTON), COLOR_TEXT);
+                            gui_ui_render_rf_tag(CLAY_ID("RtlsdrHifiRfTagField"), UI_TEXT_FIELD_RTLSDR_HIFI_RF_TAG,
+                                                 app->settings.rtlsdr_hifi_rf_tag, true);
                         }
+                    } else {
+                        CLAY(CLAY_ID("ToggleRowCaptureA"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
+                            CLAY(CLAY_ID("ToggleCaptureA"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.capture_a ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                                CLAY_TEXT(app->settings.capture_a ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                            }
+                            CLAY_TEXT(CLAY_STRING("RF A"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+
+                            // RF bit depth selector (moved up into Capture segment)
+                            CLAY(CLAY_ID("CaptureRowSpacerA"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
+                            snprintf(settings_rf_bits_a_display, sizeof(settings_rf_bits_a_display), "%s-bit", rf_bits_label(app->settings.rf_bits_a));
+                            gui_ui_render_rf_bits_box(CLAY_ID("RfBitsABox"), make_string(settings_rf_bits_a_display),
+                                                      COLOR_BUTTON, COLOR_TEXT);
+                            gui_ui_render_rf_tag(CLAY_ID("RfTagAField"), UI_TEXT_FIELD_RF_TAG_A,
+                                                 app->settings.rf_channel_tags[0],
+                                                 app->settings.auto_names_enabled);
+                        }
+
+                        CLAY(CLAY_ID("ToggleRowCaptureB"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
+                            Color cap_b_toggle_bg = settings_b_disabled ? ui_disabled_color(app->settings.capture_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON) : (app->settings.capture_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON);
+                            Color cap_b_toggle_fg = settings_b_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
+                            CLAY(CLAY_ID("ToggleCaptureB"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(cap_b_toggle_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                                CLAY_TEXT(app->settings.capture_b ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(cap_b_toggle_fg) }));
+                            }
+                            Color rf_b_label_fg = settings_b_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
+                            CLAY_TEXT(CLAY_STRING("RF B"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(rf_b_label_fg) }));
+
+                            CLAY(CLAY_ID("CaptureRowSpacerB"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
+                            snprintf(settings_rf_bits_b_display, sizeof(settings_rf_bits_b_display), "%s-bit", rf_bits_label(app->settings.rf_bits_b));
+                            Color rf_bits_b_bg = settings_b_disabled ? ui_disabled_color(COLOR_BUTTON) : COLOR_BUTTON;
+                            Color rf_bits_b_fg = settings_b_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
+                            gui_ui_render_rf_bits_box(CLAY_ID("RfBitsBBox"), make_string(settings_rf_bits_b_display),
+                                                      rf_bits_b_bg, rf_bits_b_fg);
+                            gui_ui_render_rf_tag(CLAY_ID("RfTagBField"), UI_TEXT_FIELD_RF_TAG_B,
+                                                 app->settings.rf_channel_tags[1],
+                                                 app->settings.auto_names_enabled && !settings_b_controls_disabled);
+                        }
+
+
                     }
 
 
@@ -4189,14 +4901,17 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                     gui_usbref_settings_render_captions_row(app);
 
 
+                    const bool flac_unavailable = hifi_rf_record && LIBFLAC_ENABLED != 1;
+                    const bool flac_toggle_disabled = flac_unavailable && !app->settings.use_flac;
+                    Color flac_toggle_bg = app->settings.use_flac ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON;
+                    if (flac_toggle_disabled) flac_toggle_bg = ui_disabled_color(flac_toggle_bg);
                     CLAY(CLAY_ID("ToggleRowFlac"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                        CLAY(CLAY_ID("ToggleUseFlac"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.use_flac ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                        CLAY(CLAY_ID("ToggleUseFlac"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(flac_toggle_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
                             CLAY_TEXT(app->settings.use_flac ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
                         }
-                        CLAY_TEXT(CLAY_STRING("RF FLAC compression"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                        CLAY_TEXT(flac_unavailable ? CLAY_STRING("RF FLAC unavailable") : CLAY_STRING("RF FLAC compression"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
                     }
 
-                    // FLAC verify toggle (moved directly under enable)
                     CLAY(CLAY_ID("ToggleRowFlacVerify"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
                         CLAY(CLAY_ID("ToggleFlacVerify"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.flac_verification ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
                             CLAY_TEXT(app->settings.flac_verification ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
@@ -4231,16 +4946,30 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                     }
 
                     if (app->settings.show_core_pinning_in_settings) {
-#if defined(__linux__)
-                        bool flac_affinity_supported = true;
+#ifdef _WIN32
+                        const char *affinity_reason = flac_writer_affinity_unavailable_reason();
+                        const bool flac_affinity_supported = affinity_reason == NULL;
+                        const bool affinity_on = app->settings.flac_affinity_enabled;
+                        const bool affinity_can_toggle = affinity_on ||
+                            (app->settings.use_flac && flac_affinity_supported);
+                        const Clay_String affinity_label = CLAY_STRING("FLAC core pinning (Windows)");
+                        const Clay_String affinity_hint = affinity_reason ? make_string(affinity_reason) :
+                            CLAY_STRING("e.g. 10-17,20");
 #else
-                        bool flac_affinity_supported = false;
+                        const bool flac_affinity_supported = gui_ui_flac_affinity_supported();
+                        const bool affinity_on = flac_affinity_supported && app->settings.flac_affinity_enabled;
+                        const bool affinity_can_toggle = app->settings.use_flac && flac_affinity_supported;
+                        const Clay_String affinity_label = flac_affinity_supported ?
+                            CLAY_STRING("FLAC core pinning (Linux)") : CLAY_STRING("FLAC core pinning");
+                        const Clay_String affinity_hint = flac_affinity_supported ?
+                            CLAY_STRING("e.g. 10-17,20") : CLAY_STRING("Linux/Windows only");
 #endif
-                        bool flac_affinity_editable = app->settings.use_flac && app->settings.flac_affinity_enabled && flac_affinity_supported;
-                        Color affinity_toggle_bg = (app->settings.use_flac && flac_affinity_supported)
+                        const bool flac_affinity_editable = app->settings.use_flac &&
+                            flac_affinity_supported && app->settings.flac_affinity_enabled;
+                        Color affinity_toggle_bg = affinity_can_toggle
                             ? (app->settings.flac_affinity_enabled ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON)
                             : ui_disabled_color(COLOR_BUTTON);
-                        Color affinity_toggle_fg = (app->settings.use_flac && flac_affinity_supported)
+                        Color affinity_toggle_fg = affinity_can_toggle
                             ? COLOR_TEXT
                             : ui_disabled_color(COLOR_TEXT);
                         Color affinity_list_bg = flac_affinity_editable
@@ -4250,9 +4979,9 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
 
                         CLAY(CLAY_ID("FlacAffinityToggleRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
                             CLAY(CLAY_ID("ToggleFlacAffinity"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(affinity_toggle_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                                CLAY_TEXT((app->settings.flac_affinity_enabled && flac_affinity_supported) ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(affinity_toggle_fg) }));
+                                CLAY_TEXT(affinity_on ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(affinity_toggle_fg) }));
                             }
-                            CLAY_TEXT(CLAY_STRING("FLAC core pinning (Linux)"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(affinity_toggle_fg) }));
+                            CLAY_TEXT(affinity_label, CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(affinity_toggle_fg) }));
                         }
 
                         CLAY(CLAY_ID("FlacAffinityListRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
@@ -4265,7 +4994,7 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                                     CLAY_TEXT(make_string(cpu_list), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(affinity_list_fg) }));
                                 }
                             }
-                            CLAY_TEXT(flac_affinity_supported ? CLAY_STRING("e.g. 10-17,20") : CLAY_STRING("Linux only"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+                            CLAY_TEXT(affinity_hint, CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
                         }
                     }
 
@@ -4302,7 +5031,7 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                             CLAY_TEXT(rate_plan.software_resample ? CLAY_STRING("from 20 MSPS HW") : CLAY_STRING("hardware"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(ddd_path_fg) }));
                         }
 #endif
-                    } else {
+                    } else if (!hifi_rf_record) {
                         CLAY_TEXT(CLAY_STRING("Resample (RF):"),
                             CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
 
@@ -4330,27 +5059,72 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                         }
                     }
 
-                    CLAY(CLAY_ID("ToggleRowResampleB"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                        Color resample_b_toggle_bg = settings_b_controls_disabled
-                            ? ui_disabled_color(COLOR_BUTTON)
-                            : (app->settings.enable_resample_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON);
-                        Color resample_b_toggle_fg = settings_b_controls_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
-                        CLAY(CLAY_ID("ToggleResampleB"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(resample_b_toggle_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(app->settings.enable_resample_b ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(resample_b_toggle_fg) }));
+#if defined(ENABLE_DDD) && defined(ENABLE_DDD_WINUSB)
+                    if (gui_ui_ddd_usb_backend_visible(app)) {
+                        bool locked = gui_ui_ddd_usb_backend_locked(app);
+                        Color button_bg = locked ? ui_disabled_color(COLOR_BUTTON) : COLOR_BUTTON;
+                        Color text_fg = locked ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
+                        CLAY(CLAY_ID("DddUsbBackendRow"), {
+                            .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 }
+                        }) {
+                            CLAY(CLAY_ID("DddUsbBackendToggle"), {
+                                .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) },
+                                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
+                                .backgroundColor = to_clay_color(button_bg), .cornerRadius = CLAY_CORNER_RADIUS(4)
+                            }) {
+                                CLAY_TEXT(app->settings.ddd_use_winusb ? CLAY_STRING("WinUSB") : CLAY_STRING("libusb"),
+                                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(text_fg) }));
+                            }
+                            CLAY_TEXT(CLAY_STRING("DdD USB backend"),
+                                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(text_fg) }));
                         }
-                        CLAY_TEXT(settings_ddd_v1_mode ? CLAY_STRING("RF ChB") : CLAY_STRING("Resample B"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(resample_b_toggle_fg) }));
+                        if (!app->settings.ddd_use_winusb) {
+                            Color raw_io_bg = locked ? button_bg :
+                                (app->settings.ddd_libusb_raw_io ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON);
+                            CLAY(CLAY_ID("DddLibusbRawIoRow"), {
+                                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                    .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 }
+                            }) {
+                                CLAY(CLAY_ID("DddLibusbRawIoToggle"), {
+                                    .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) },
+                                        .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
+                                    .backgroundColor = to_clay_color(raw_io_bg), .cornerRadius = CLAY_CORNER_RADIUS(4)
+                                }) {
+                                    CLAY_TEXT(app->settings.ddd_libusb_raw_io ? CLAY_STRING("ON") : CLAY_STRING("OFF"),
+                                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(text_fg) }));
+                                }
+                                CLAY_TEXT(CLAY_STRING("libusb RAW_IO"),
+                                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(text_fg) }));
+                            }
+                        }
+                    } else
+#endif
+                    if (!hifi_rf_record) {
+                        CLAY(CLAY_ID("ToggleRowResampleB"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
+                            Color resample_b_toggle_bg = settings_b_controls_disabled
+                                ? ui_disabled_color(COLOR_BUTTON)
+                                : (app->settings.enable_resample_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON);
+                            Color resample_b_toggle_fg = settings_b_controls_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
+                            CLAY(CLAY_ID("ToggleResampleB"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(resample_b_toggle_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                                CLAY_TEXT(app->settings.enable_resample_b ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(resample_b_toggle_fg) }));
+                            }
+                            CLAY_TEXT(settings_ddd_v1_mode ? CLAY_STRING("RF ChB") : CLAY_STRING("Resample B"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(resample_b_toggle_fg) }));
 
-                        bool cxadc_hw_b = (settings_cxadc_mode && !settings_b_controls_disabled) && !app->settings.enable_resample_b;
-                        if (cxadc_hw_b) {
-                            format_cxadc_hw_label(settings_resample_b_display,
-                                sizeof(settings_resample_b_display), app->settings.resample_rate_b);
-                        } else {
-                            format_msps_label(settings_resample_b_display, sizeof(settings_resample_b_display), app->settings.resample_rate_b);
-                        }
-                        Color rate_bg = (settings_b_controls_disabled || !(settings_cxadc_mode || app->settings.enable_resample_b)) ? ui_disabled_color(COLOR_BUTTON) : COLOR_BUTTON;
-                        Color rate_fg = (settings_b_controls_disabled || !(settings_cxadc_mode || app->settings.enable_resample_b)) ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
-                        CLAY(CLAY_ID("ResampleRateBBox"), { .layout = { .sizing = { CLAY_SIZING_FIXED(110), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(rate_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(make_string(settings_resample_b_display), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(rate_fg) }));
+                            bool cxadc_hw_b = (settings_cxadc_mode && !settings_b_controls_disabled) && !app->settings.enable_resample_b;
+                            if (cxadc_hw_b) {
+                                format_cxadc_hw_label(settings_resample_b_display,
+                                    sizeof(settings_resample_b_display), app->settings.resample_rate_b);
+                            } else {
+                                format_msps_label(settings_resample_b_display, sizeof(settings_resample_b_display), app->settings.resample_rate_b);
+                            }
+                            Color rate_bg = (settings_b_controls_disabled || !(settings_cxadc_mode || app->settings.enable_resample_b)) ? ui_disabled_color(COLOR_BUTTON) : COLOR_BUTTON;
+                            Color rate_fg = (settings_b_controls_disabled || !(settings_cxadc_mode || app->settings.enable_resample_b)) ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
+                            CLAY(CLAY_ID("ResampleRateBBox"), { .layout = { .sizing = { CLAY_SIZING_FIXED(110), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(rate_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                                CLAY_TEXT(make_string(settings_resample_b_display), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(rate_fg) }));
+                            }
                         }
                     }
 
@@ -4473,21 +5247,8 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                     }
 
                     // Playback files section
-                    CLAY_TEXT(CLAY_STRING("Playback files (FLAC / drop onto a channel panel):"),
+                    CLAY_TEXT(CLAY_STRING("Playback files (RF / audio; drag and drop):"),
                         CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
-
-                    // Player link mode: Synced = one shared transport (legacy
-                    // behaviour); Separate = per-file Play/Pause + Loop on the
-                    // rows below. Only rendered for the Playback device.
-                    if (gui_ui_selected_device_is_playback(app)) {
-                        bool link_sep = gui_playback_get_link_separate(app);
-                        CLAY(CLAY_ID("PlaybackLinkRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 6 } }) {
-                            CLAY(CLAY_ID("PlaybackLinkToggle"), { .layout = { .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(link_sep ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                                CLAY_TEXT(link_sep ? CLAY_STRING("Link: Separate") : CLAY_STRING("Link: Synced"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
-                            }
-                            CLAY_TEXT(make_string(link_sep ? "per-file transport" : "shared transport"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
-                        }
-                    }
 
                     // Channel A playback file
                     CLAY(CLAY_ID("PlaybackFileARow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 6 } }) {
@@ -4616,7 +5377,17 @@ static void render_record_limit_window(gui_app_t *app)
                 .childGap = 8
             }
         }) {
-            CLAY_TEXT(CLAY_STRING("Record time limit"),
+            // Title centred over the window (harrypm 2026-11-30: "\"Record
+            // Control\" - Rename the menu top text and center it also"); a
+            // 28 px placeholder balances the close button on the right.
+            CLAY(CLAY_ID("RecordLimitHeaderBalance"), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(28), CLAY_SIZING_FIXED(28) } }
+            }) {}
+            CLAY(CLAY_ID("RecordLimitHeaderSpacerL"), {
+                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } }
+            }) {}
+
+            CLAY_TEXT(CLAY_STRING("Record Control"),
                 CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_TITLE, .textColor = to_clay_color(COLOR_TEXT) }));
 
             CLAY(CLAY_ID("RecordLimitHeaderSpacer"), {
@@ -4702,12 +5473,27 @@ static void render_record_limit_window(gui_app_t *app)
             .layout = {
                 .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
                 .layoutDirection = CLAY_LEFT_TO_RIGHT,
-                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }
+                .childAlignment = { .y = CLAY_ALIGN_Y_TOP }
             }
         }) {
             CLAY(CLAY_ID("RecordLimitTimecodeCenterSpacerLeft"), {
                 .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } }
             }) {}
+
+            // "Timer" label left of the timecode (harrypm 2026-11-30: "Add
+            // \"Timer\" infront of Timecode text line to the left"), centred on
+            // the field's height; a same-width blank on the right keeps the
+            // timecode itself centred in the window.
+            CLAY(CLAY_ID("RecordLimitTimerLabel"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_FIXED(64), CLAY_SIZING_FIXED(record_limit_timecode_height) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_RIGHT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 0, 10, 0, 0 }
+                }
+            }) {
+                CLAY_TEXT(CLAY_STRING("Timer"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_HEADING, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
 
             CLAY(CLAY_ID("RecordLimitTimecodeBlock"), {
                 .layout = {
@@ -4774,6 +5560,9 @@ static void render_record_limit_window(gui_app_t *app)
                 }
             }
 
+            CLAY(CLAY_ID("RecordLimitTimerBalance"), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(64), CLAY_SIZING_FIXED(1) } }
+            }) {}
             CLAY(CLAY_ID("RecordLimitTimecodeCenterSpacerRight"), {
                 .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } }
             }) {}
@@ -4829,6 +5618,18 @@ static void render_record_limit_window(gui_app_t *app)
                 .childGap = 6
             }
         }) {
+            // Trigger channel: small A/B box on the left (click toggles).
+            CLAY(CLAY_ID("LevelAutostopChannel"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_FIXED(32), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                },
+                .backgroundColor = to_clay_color(las_enabled ? COLOR_BUTTON_ACTIVE : ui_disabled_color(COLOR_BUTTON)),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                CLAY_TEXT(app->settings.level_autostop_channel == 1 ? CLAY_STRING("B") : CLAY_STRING("A"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(las_box_fg) }));
+            }
             CLAY(CLAY_ID("LevelAutostopBoxesPadLeft"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
             CLAY_TEXT(CLAY_STRING("Trigger Level:"),
                 CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
@@ -5635,33 +6436,6 @@ static void render_version_info_window(gui_app_t *app)
                         CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
                 }
             }
-            // Where Record records while connected: on the server (default) or
-            // on this machine, from the RF and audio the server streams.
-            CLAY(CLAY_ID("VersionInfoNetClientRecordRow"), {
-                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 }
-            }) {
-                CLAY(CLAY_ID("VersionInfoNetClientRecordLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(110), CLAY_SIZING_FIT(0) } } }) {
-                    CLAY_TEXT(CLAY_STRING("Record on:"),
-                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
-                }
-                bool record_local = app->settings.net_client_record_local;
-                bool record_locked = gui_app_effective_recording(app);
-                CLAY(CLAY_ID("VersionInfoNetClientRecordButton"), {
-                    .layout = {
-                        .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(28) },
-                        .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
-                    },
-                    .backgroundColor = to_clay_color(record_locked ? ui_disabled_color(COLOR_BUTTON) : COLOR_BUTTON),
-                    .cornerRadius = CLAY_CORNER_RADIUS(4)
-                }) {
-                    CLAY_TEXT(make_string(record_local ? "This machine" : "Server"),
-                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(record_locked ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT) }));
-                }
-                CLAY_TEXT(make_string(record_local
-                        ? "this machine's output folder, from the network feed: gaps possible"
-                        : "Record drives the server's recording"),
-                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(record_local ? COLOR_METER_YELLOW : COLOR_TEXT_DIM) }));
-            }
         }
 
         // Network status line.
@@ -5791,6 +6565,8 @@ static const char *toolbar_audio_channel_label(const gui_app_t *app,
 #else
     (void)cxadc_mode;
 #endif
+    if (app->settings.audio_monitor_ch34 && atomic_load(&app->hifi34_owns_ch34))
+        return compact ? "HiFi" : "Hi-Fi";   // CH3/4 = decoded Hi-Fi (gui_hifi34.c)
     return app->settings.audio_monitor_ch34
         ? (compact ? "3/4" : "CH3/4")
         : (compact ? "1/2" : "CH1/2");
@@ -5861,8 +6637,16 @@ static void render_toolbar_audio_group(gui_app_t *app,
             .backgroundColor = to_clay_color((Color){25,25,30,255}),
             .cornerRadius = CLAY_CORNER_RADIUS(4)
         }) {
+            const bool hifi34 = atomic_load(&app->hifi34_owns_ch34);
+            // Radio audio (recent) shows on CH3/4 like the Hi-Fi decoder.
+            const bool radio34 = !hifi34 &&
+                (uint64_t)(GetTime() * 1000.0) - atomic_load(&app->radio_peak_ms) < 300u;
             for (int i = 0; i < 4; i++) {
-                uint32_t p = atomic_load(&app->audio_peak[i]);
+                // CH3/4 = decoded Hi-Fi L / R when the device has no real
+                // CH3/4 audio (processing/gui_hifi34.c).
+                uint32_t p = (hifi34 && i >= 2) ? (uint32_t)atomic_load(&app->hifi34_peak[i - 2])
+                           : (radio34 && i >= 2) ? (uint32_t)atomic_load(&app->radio_peak)
+                                                : (uint32_t)atomic_load(&app->audio_peak[i]);
                 float frac = (p > 0) ? (float)p / 8388607.0f : 0.0f;
                 if (frac > 1.0f) frac = 1.0f;
                 int fill_w = (int)(frac * (float)audio_meter_width);
@@ -5880,6 +6664,8 @@ static void render_toolbar_audio_group(gui_app_t *app,
                     }
                 }) {
                     if (show_audio_meter_labels) {
+                        // Meter names stay CH1..CH4, also while CH3/4 carries
+                        // decoded Hi-Fi (harrypm 2026-11-25).
                         snprintf(audio_ch_label[i], sizeof(audio_ch_label[i]), "CH%d", i + 1);
                         CLAY(CLAY_IDI("AudioChLabel", i), { .layout = { .sizing = { CLAY_SIZING_FIT(0), CLAY_SIZING_FIT(0) } } }) {
                             CLAY_TEXT(make_string(audio_ch_label[i]),
@@ -5926,7 +6712,10 @@ static void render_toolbar_connection_group(bool control_capturing,
                                             int mode_toggle_width,
                                             Color mode_bg,
                                             Color mode_fg,
-                                            const char *mode_label)
+                                            const char *mode_label,
+                                            int link_width,
+                                            bool link_separate,
+                                            const char *link_label)
 {
     CLAY(CLAY_ID("ToolbarConnectionGroup"), {
         .layout = {
@@ -5969,6 +6758,26 @@ static void render_toolbar_connection_group(bool control_capturing,
                     .textColor = to_clay_color(control_starting ? COLOR_TEXT_DIM : mode_fg),
                     .wrapMode = CLAY_TEXT_WRAP_NONE
                 }));
+        }
+
+        // Player mode: file Link (Synced = shared transport, Separate =
+        // per-file transport), moved here from the Settings panel.
+        if (link_width > 0) {
+            CLAY(CLAY_ID("PlaybackLinkToggle"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_FIXED(link_width), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                },
+                .backgroundColor = to_clay_color(link_separate ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                CLAY_TEXT(make_string(link_label),
+                    CLAY_TEXT_CONFIG({
+                        .fontSize = toolbar_text_size,
+                        .textColor = to_clay_color(COLOR_TEXT),
+                        .wrapMode = CLAY_TEXT_WRAP_NONE
+                    }));
+            }
         }
     }
 }
@@ -6136,8 +6945,23 @@ static const char *gui_ui_toolbar_mode_label(bool mode_misrc,
                                              bool fx3_mode,
                                              bool ddd_mode,
                                              bool ddd_clockgen_mode,
-                                             int tier)
+                                             int tier,
+                                             bool player,
+                                             bool sdr,
+                                             bool test_gen)
 {
+    // An RTL-SDR has a fixed I/Q mapping (CH1 = I, CH2 = Q); the MISRC /
+    // HSDAOH A/B swap does not apply (harrypm 2026-11-27: "MODE should say
+    // RTLSDR").
+    if (sdr) return tier >= GUI_UI_TOOLBAR_TIER_TINY ? "RTL"
+                  : tier >= GUI_UI_TOOLBAR_TIER_VERY_NARROW ? "RTL-SDR" : "Mode: RTL-SDR";
+    // The playback device is a player, not a capture mode (harrypm
+    // 2026-11-19: "mode selector should say Player ... in player mode").
+    if (player) return tier >= GUI_UI_TOOLBAR_TIER_TINY ? "Play" : "Player";
+    // The Test Gen device is its own mode, not a MISRC / HSDAOH capture
+    // (harrypm 2026-11-30: "stock capture mode sould be mode MISRC and mode
+    // Should be Test Gen in test mode").
+    if (test_gen) return tier >= GUI_UI_TOOLBAR_TIER_TINY ? "Gen" : "Test Gen";
     if (tier >= GUI_UI_TOOLBAR_TIER_TINY) {
         if (cxadc_mode) {
             return cxadc_clockgen_mode
@@ -6173,6 +6997,24 @@ static const char *gui_ui_toolbar_mode_label(bool mode_misrc,
         return ddd_clockgen_mode ? "Mode: DdD Clockgen" : "Mode: DdD";
     }
     return mode_misrc ? "Mode: MISRC" : "Mode: HSDAOH";
+}
+
+// Player Link toggle in the toolbar (harrypm 2026-11-30: "Put file link
+// control in the top bar in player mode not in the setting tab"). The
+// width is the wider of both states so toggling never re-tiers the bar.
+static const char *gui_ui_player_link_label(bool separate, int tier)
+{
+    if (tier >= GUI_UI_TOOLBAR_TIER_TINY) return separate ? "Sep" : "Sync";
+    if (tier >= GUI_UI_TOOLBAR_TIER_VERY_NARROW) return separate ? "Separate" : "Synced";
+    return separate ? "Link: Separate" : "Link: Synced";
+}
+
+static int gui_ui_player_link_width(gui_app_t *app, int tier, int text_size)
+{
+    if (!gui_ui_selected_device_is_playback(app)) return 0;
+    int a = gui_ui_measure_button_width(app, gui_ui_player_link_label(true, tier), text_size, 6, 16, 0, 400);
+    int b = gui_ui_measure_button_width(app, gui_ui_player_link_label(false, tier), text_size, 6, 16, 0, 400);
+    return a > b ? a : b;
 }
 
 static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
@@ -6221,7 +7063,8 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
     bool mode_source_runtime = app->is_recording;
     bool mode_misrc = mode_source_runtime ? app->capture_mode_runtime_misrc
                                           : app->user_capture_mode_misrc;
-    if (cxadc_mode || fx3_mode || ddd_mode) {
+    const bool sdr_mode = gui_ui_selected_device_is_sdr(app);
+    if (cxadc_mode || fx3_mode || ddd_mode || sdr_mode) {
         mode_misrc = false;
     }
     gui_ui_trace_capture_mode_render(app, mode_misrc, mode_source_runtime);
@@ -6234,7 +7077,9 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
                                !cxadc_mode &&
                                !fx3_mode &&
                                !ddd_mode &&
-                               (!gui_ui_legacy_client(app) || gui_net_client_peer_settings_valid(app));
+                               !sdr_mode &&
+                               (!gui_net_is_client(app) ||
+                                (gui_ui_legacy_client(app) && gui_net_client_peer_settings_valid(app)));
     Color mode_bg = mode_misrc ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON;
     if (!mode_change_allowed) {
         mode_bg = ui_disabled_color(mode_bg);
@@ -6285,7 +7130,10 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
                                                                fx3_mode,
                                                                ddd_mode,
                                                                ddd_clockgen_mode,
-                                                               tier);
+                                                               tier,
+            gui_ui_selected_device_is_playback(app),
+            gui_ui_selected_device_is_sdr(app),
+            gui_ui_selected_device_is_test_gen(app));
             int mode_w = gui_ui_measure_button_width(app,
                                                      tier_label,
                                                      p.text_size,
@@ -6296,8 +7144,9 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
             int dev_label_w = p.show_device_label
                 ? gui_ui_measure_button_width(app, "Device:", p.text_size, 0, 0, 0, 200)
                 : 0;
+            const int link_w = gui_ui_player_link_width(app, tier, p.text_size);
             int tier_required = gui_ui_toolbar_required_width(&p, dev_label_w,
-                p.dd_min_width, mode_w, toolbar_compact);
+                p.dd_min_width, mode_w + (link_w > 0 ? link_w + p.gap : 0), toolbar_compact);
             if (toolbar_compact && tier_required > toolbar_width) {
                 int min_connect_width = gui_ui_toolbar_connection_width(app, true,
                     control_capturing, p.text_size);
@@ -6401,7 +7250,10 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
                                                        fx3_mode,
                                                        ddd_mode,
                                                        ddd_clockgen_mode,
-                                                       chosen_tier);
+                                                       chosen_tier,
+            gui_ui_selected_device_is_playback(app),
+            gui_ui_selected_device_is_sdr(app),
+            gui_ui_selected_device_is_test_gen(app));
     int mode_toggle_width = gui_ui_measure_button_width(app,
                                                         mode_label,
                                                         toolbar_text_size,
@@ -6409,10 +7261,13 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
                                                         16,
                                                         mode_toggle_min_width,
                                                         mode_toggle_max_width);
+    const int link_toggle_width = gui_ui_player_link_width(app, chosen_tier, toolbar_text_size);
+    const bool link_separate = link_toggle_width > 0 && gui_playback_get_link_separate(app);
+    const char *link_label = gui_ui_player_link_label(link_separate, chosen_tier);
     if (toolbar_two_rows && toolbar_tiny) {
-        int secondary_gaps = toolbar_gap * (mode_toggle_width > 0 ? 5 : 4);
+        int secondary_gaps = toolbar_gap * ((mode_toggle_width > 0 ? 5 : 4) + (link_toggle_width > 0 ? 1 : 0));
         int secondary_width = toolbar_padding_h * 2 + secondary_gaps +
-            connect_button_width + mode_toggle_width +
+            connect_button_width + mode_toggle_width + link_toggle_width +
             audio_mon_width + audio_ch_width + audio_bars_panel_width;
         if (secondary_width > toolbar_width) {
             // At the minimum viewport, give the complete connection caption
@@ -6427,7 +7282,8 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
                 toolbar_audio_channel_label(app, cxadc_mode, true),
                 toolbar_text_size, 4, 0, 32, audio_ch_width);
             int meter_space = toolbar_width - toolbar_padding_h * 2 - secondary_gaps -
-                connect_button_width - mode_toggle_width - audio_mon_width - audio_ch_width;
+                connect_button_width - mode_toggle_width - link_toggle_width -
+                audio_mon_width - audio_ch_width;
             audio_meter_col_width = gui_ui_clamp_int(
                 (meter_space - 8 - audio_meter_gap * 3) / 4, 8, audio_meter_col_width);
             audio_meter_width = audio_meter_col_width - 4;
@@ -6469,6 +7325,24 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
             }
         }
         if (show_metadata_icon) {
+            // upstream's Ingest metadata window (saved fields; Reece's call,
+            // 2026-12-01: two buttons, two windows).
+            CLAY(CLAY_ID("IngestButton"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_FIT(0), CLAY_SIZING_FIXED(toolbar_icon_button_size) },
+                    .padding = { 6, 6, 0, 0 },
+                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                },
+                .backgroundColor = to_clay_color(s_metadata_window_open ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                CLAY_TEXT(CLAY_STRING("Ingest"), CLAY_TEXT_CONFIG({
+                    .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT)
+                }));
+            }
+            CLAY(CLAY_ID("IngestButtonGap"), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(4), CLAY_SIZING_GROW(0) } }
+            }) {}
             CLAY(CLAY_ID("MetadataIconButton"), {
                 .layout = {
                     .sizing = { CLAY_SIZING_FIXED(toolbar_icon_button_size), CLAY_SIZING_FIXED(toolbar_icon_button_size) },
@@ -6526,7 +7400,10 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
                                             mode_toggle_width,
                                             mode_bg,
                                             mode_fg,
-                                            mode_label);
+                                            mode_label,
+                                            link_toggle_width,
+                                            link_separate,
+                                            link_label);
         }
 
         // Spacer
@@ -6560,20 +7437,15 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
             : PLAYBACK_STATE_STOPPED;
         bool playback_paused = (playback_state == PLAYBACK_STATE_PAUSED);
 
-        // Record button (capture) / Play-Pause button (playback mode). On a
-        // net client every state here is the server's: the client never
-        // records locally, and its is_capturing only means the ingest is up.
+        // Record button (capture) / Play-Pause button (playback mode). A
+        // legacy net client records on THIS machine (upstream's model since
+        // the v1.2.8 sync), so its recording and finalize state are local;
+        // the capture state is still the server's (control_capturing, above).
         // An M-Client (upstream v1.2.7) reports no finalize/pending state.
-        bool is_client = gui_net_is_client(app);
         bool monitor_client = app->settings.net_mode == GUI_NET_MODE_MONITOR_CLIENT;
         bool rec = gui_app_effective_recording(app);
-        bool control_capturing = gui_app_control_capturing(app);
-        bool record_finalizing = monitor_client ? false
-                               : is_client ? gui_net_client_peer_record_finalizing(app)
-                                           : gui_record_is_finalizing();
-        bool record_pending = monitor_client ? false
-                            : is_client ? gui_net_client_peer_record_pending(app)
-                                        : gui_record_is_pending();
+        bool record_finalizing = monitor_client ? false : gui_record_is_finalizing();
+        bool record_pending = monitor_client ? false : gui_record_is_pending();
         // A start is refused until finalize completes, so the idle button
         // reads as busy ("Saving...", orange, dimmed text) rather than as an
         // action; it once said "Finalize", which invited the very click that
@@ -6592,7 +7464,7 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
         // is active (e.g. file locked by another app) so the user knows the
         // recording had write issues. Blink at ~1 Hz between the finalize
         // orange and clip red.
-        if (!is_client && record_finalizing && !rec && gui_record_has_write_error()) {
+        if (!monitor_client && record_finalizing && !rec && gui_record_has_write_error()) {
             bool blink_on = (fmod(GetTime(), 1.0) < 0.5);
             record_color = blink_on ? COLOR_CLIP_RED : (Color){184, 118, 20, 255};
         }
@@ -6692,7 +7564,10 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
                                                 mode_toggle_width,
                                                 mode_bg,
                                                 mode_fg,
-                                                mode_label);
+                                                mode_label,
+                                                link_toggle_width,
+                                                link_separate,
+                                                link_label);
 
                 CLAY(CLAY_ID("ToolbarSecondarySpacer"), {
                     .layout = {
@@ -7077,9 +7952,12 @@ static void render_channel_stats(gui_app_t *app, int channel,
             bool remote_recording=m_record && gui_monitor_client_peer_state()==2;
             bool remote_active=m_record && gui_monitor_client_peer_state()>0;
             bool remote_ch_enabled=!m_record || (channel==0?m_record->capture_a:m_record->capture_b);
+            bool use_flac = app->settings.use_flac;
+            bool local_hifi = !m_record && gui_record_get_rtlsdr_hifi_output(&use_flac);
             bool show_record_stats = remote_active
                 ? (remote_ch_enabled && (remote_recording || raw_bytes>0 || comp_bytes>0 || m_record->elapsed_ms>0))
-                : (app->is_capturing && (app->is_recording || raw_bytes > 0 || comp_bytes > 0 || app->last_recording_duration_s > 0.0));
+                : ((!local_hifi || channel == 0) && app->is_capturing &&
+                   (app->is_recording || raw_bytes > 0 || comp_bytes > 0 || app->last_recording_duration_s > 0.0));
             if (show_record_stats) {
                 double shown_duration = m_record ? (double)m_record->elapsed_ms/1000.0
                     : (app->is_recording ? (GetTime() - app->recording_start_time) : app->last_recording_duration_s);
@@ -7098,7 +7976,7 @@ static void render_channel_stats(gui_app_t *app, int channel,
                     double raw_mb = (double)raw_bytes / 1000000.0;
                     snprintf(buf_rec_raw, 32, "RAW: %.2f MB", raw_mb);
                 }
-                if (comp_bytes > 0 || (m_record ? m_record->use_flac : app->settings.use_flac)) {
+                if (comp_bytes > 0 || (m_record ? m_record->use_flac : use_flac)) {
                     double ratio = (comp_bytes > 0) ? ((double)raw_bytes / (double)comp_bytes) : 0.0;
                     if (comp_bytes >= 1000000000ULL) {
                         double comp_gb = (double)comp_bytes / 1000000000.0;
@@ -7238,12 +8116,13 @@ static void render_channel_stats(gui_app_t *app, int channel,
         if (gui_dropdown_is_open(DROPDOWN_LEFT_VIEW, channel)) {
             CLAY(CLAY_IDI("LeftViewOpts", channel),
                  gui_ui_channel_menu(CLAY_IDI("LeftViewBtn", channel), view_width, view_count)) {
-                for (int vt = 0; vt < PANEL_VIEW_COUNT; vt++) {
+                for (int vi = 0; vi < PANEL_VIEW_COUNT; vi++) {
+                    const int vt = (int)panel_view_menu_order(vi);   // HiFi under Video
                     if (!panel_view_type_available((panel_view_type_t)vt)) continue;
-                    // Use channel * 10 + vt to create unique IDs per channel
-                    bool opt_hover = Clay_PointerOver(CLAY_IDI("LeftViewOpt", channel * 10 + vt));
+                    // channel * 32 + vt: unique per channel (view ids exceed 9)
+                    bool opt_hover = Clay_PointerOver(CLAY_IDI("LeftViewOpt", channel * 32 + vt));
                     Color opt_color = gui_dropdown_option_color(left_view == vt, opt_hover);
-                    CLAY(CLAY_IDI("LeftViewOpt", channel * 10 + vt), {
+                    CLAY(CLAY_IDI("LeftViewOpt", channel * 32 + vt), {
                         .layout = {
                             .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(20) },
                             .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
@@ -7284,12 +8163,13 @@ static void render_channel_stats(gui_app_t *app, int channel,
             if (gui_dropdown_is_open(DROPDOWN_RIGHT_VIEW, channel)) {
                 CLAY(CLAY_IDI("RightViewOpts", channel),
                      gui_ui_channel_menu(CLAY_IDI("RightViewBtn", channel), view_width, view_count)) {
-                    for (int vt = 0; vt < PANEL_VIEW_COUNT; vt++) {
+                    for (int vi = 0; vi < PANEL_VIEW_COUNT; vi++) {
+                        const int vt = (int)panel_view_menu_order(vi);   // HiFi under Video
                         if (!panel_view_type_available((panel_view_type_t)vt)) continue;
-                        // Use channel * 10 + vt to create unique IDs per channel
-                        bool opt_hover = Clay_PointerOver(CLAY_IDI("RightViewOpt", channel * 10 + vt));
+                        // channel * 32 + vt: unique per channel (view ids exceed 9)
+                        bool opt_hover = Clay_PointerOver(CLAY_IDI("RightViewOpt", channel * 32 + vt));
                         Color opt_color = gui_dropdown_option_color(right_view == vt, opt_hover);
-                        CLAY(CLAY_IDI("RightViewOpt", channel * 10 + vt), {
+                        CLAY(CLAY_IDI("RightViewOpt", channel * 32 + vt), {
                             .layout = {
                                 .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(20) },
                                 .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
@@ -7307,6 +8187,176 @@ static void render_channel_stats(gui_app_t *app, int channel,
     }
 }
 
+// Playback cut markers (harrypm 2026-11-19: "add a marker option icon next
+// to the play/loop icon for cutting"). IN / OUT per channel in real RF
+// samples (the playhead's units; while paused that is the exact cue, see
+// gui_playback_get_position_samples_channel), handed to FLAC-Chop as
+// flac-chop --gui <file> --in N --out N --units samples.
+static const char *gui_ui_playback_path(const gui_app_t *app, int channel) {
+    return channel == 1 ? app->settings.playback_file_b : app->settings.playback_file_a;
+}
+
+static void gui_ui_format_cut_time(char *buf, size_t size, uint64_t samples, double rate_hz) {
+    if (!(rate_hz > 0.0)) {
+        snprintf(buf, size, "sample %" PRIu64, samples);
+        return;
+    }
+    const double t = (double)samples / rate_hz;
+    const uint64_t ms = (uint64_t)(t * 1000.0 + 0.5);
+    snprintf(buf, size, "%" PRIu64 ":%02u:%02u.%03u", ms / 3600000u, (unsigned)(ms / 60000u % 60u),
+             (unsigned)(ms / 1000u % 60u), (unsigned)(ms % 1000u));
+}
+
+bool gui_ui_cut_marker_action(gui_app_t *app, int channel, gui_cut_action_t action) {
+    if (!app) return false;
+    const int ch = channel == 1 ? 1 : 0;
+    const char *cn = ch ? "CH B" : "CH A";
+    const char *path = gui_ui_playback_path(app, ch);
+    static char msg[1280];
+    if (!path[0] || !app->is_capturing || !gui_playback_is_running(app)) {
+        snprintf(msg, sizeof(msg), "Cut markers: no playback file running on %s", cn);
+        gui_app_set_status(app, msg);
+        return false;
+    }
+    playback_file_info_t info = {0};
+    (void)gui_playback_get_selected_file_info(app, ch, &info);
+    const double rate = info.real_sample_rate_hz;
+    gui_cut_marks_t m = gui_cut_marks_get(ch, path);
+    char tb[32];
+    bool ok = true;
+    switch (action) {
+    case GUI_CUT_ACTION_SET_IN:
+    case GUI_CUT_ACTION_SET_OUT: {
+        const bool out = action == GUI_CUT_ACTION_SET_OUT;
+        const uint64_t pos = gui_playback_get_cue_samples_channel(app, ch);
+        const gui_cut_set_result_t r = gui_cut_marks_set(ch, path, out, pos);
+        gui_ui_format_cut_time(tb, sizeof(tb), pos, rate);
+        snprintf(msg, sizeof(msg), "%s %s at %s (sample %" PRIu64 ")%s", cn, out ? "OUT" : "IN", tb, pos,
+                 r == GUI_CUT_SET_DROPPED_OTHER ? (out ? " - IN was not before it, cleared"
+                                                       : " - OUT was not after it, cleared")
+                                                : "");
+        break;
+    }
+    case GUI_CUT_ACTION_GOTO_IN:
+    case GUI_CUT_ACTION_GOTO_OUT: {
+        const bool out = action == GUI_CUT_ACTION_GOTO_OUT;
+        if (out ? !m.has_out : !m.has_in) {
+            snprintf(msg, sizeof(msg), "%s has no %s mark", cn, out ? "OUT" : "IN");
+            ok = false;
+            break;
+        }
+        const uint64_t pos = out ? m.out : m.in;
+        gui_playback_seek_sample_channel(app, ch, pos);
+        gui_ui_format_cut_time(tb, sizeof(tb), pos, rate);
+        snprintf(msg, sizeof(msg), "%s at %s %s", cn, out ? "OUT" : "IN", tb);
+        break;
+    }
+    case GUI_CUT_ACTION_CLEAR:
+        if (!m.has_in && !m.has_out) {
+            snprintf(msg, sizeof(msg), "%s has no cut marks", cn);
+            ok = false;
+            break;
+        }
+        gui_cut_marks_clear(ch);
+        snprintf(msg, sizeof(msg), "%s cut marks cleared", cn);
+        break;
+    case GUI_CUT_ACTION_COPY_COMMAND: {
+        char cmd[1200];
+        if (!gui_cut_marks_flac_chop_command(&m, path, cmd, sizeof(cmd))) {
+            snprintf(msg, sizeof(msg), "%s: FLAC-Chop command too long for the clipboard buffer", cn);
+            ok = false;
+            break;
+        }
+        SetClipboardText(cmd);
+        snprintf(msg, sizeof(msg), "Copied: %s", cmd);
+        fprintf(stderr, "[CUT] %s FLAC-Chop command: %s\n", cn, cmd);
+        break;
+    }
+    default:
+        return false;
+    }
+    gui_app_set_status(app, msg);
+    return ok;
+}
+
+void gui_ui_open_cut_marker_menu(int channel) {
+    gui_dropdown_open(DROPDOWN_CUT_MARKERS, (uint32_t)(channel == 1 ? 1 : 0));
+}
+
+#define CUT_MENU_WIDTH 236
+
+// The marker menu: floating at the root, under (or over, near the bottom
+// edge) the channel's marker button.
+static void render_cut_marker_menu(gui_app_t *app, int ch, const gui_cut_marks_t *marks) {
+    static char text[2][GUI_CUT_ACTION_COUNT][64];
+    playback_file_info_t info = {0};
+    (void)gui_playback_get_selected_file_info(app, ch, &info);
+    char tb[32];
+    snprintf(text[ch][GUI_CUT_ACTION_SET_IN], 64, "Set IN at playhead   (I)");
+    snprintf(text[ch][GUI_CUT_ACTION_SET_OUT], 64, "Set OUT at playhead  (O)");
+    if (marks->has_in) gui_ui_format_cut_time(tb, sizeof(tb), marks->in, info.real_sample_rate_hz);
+    snprintf(text[ch][GUI_CUT_ACTION_GOTO_IN], 64, "Go to IN   %s", marks->has_in ? tb : "(not set)");
+    if (marks->has_out) gui_ui_format_cut_time(tb, sizeof(tb), marks->out, info.real_sample_rate_hz);
+    snprintf(text[ch][GUI_CUT_ACTION_GOTO_OUT], 64, "Go to OUT  %s", marks->has_out ? tb : "(not set)");
+    snprintf(text[ch][GUI_CUT_ACTION_CLEAR], 64, "Clear IN / OUT");
+    snprintf(text[ch][GUI_CUT_ACTION_COPY_COMMAND], 64, "Copy FLAC-Chop command");
+    Clay_ElementDeclaration menu = gui_ui_channel_menu(CLAY_IDI("PlaybackMarkerBtn", ch), CUT_MENU_WIDTH,
+                                                       GUI_CUT_ACTION_COUNT);
+    menu.floating.zIndex = 1;
+    CLAY(CLAY_IDI("CutMarkerMenu", ch), menu) {
+        for (int i = 0; i < GUI_CUT_ACTION_COUNT; i++) {
+            const Clay_ElementId id = CLAY_IDI("CutMarkerOpt", ch * 8 + i);
+            const bool live = (i == GUI_CUT_ACTION_GOTO_IN) ? marks->has_in
+                            : (i == GUI_CUT_ACTION_GOTO_OUT) ? marks->has_out
+                            : (i == GUI_CUT_ACTION_CLEAR) ? (marks->has_in || marks->has_out)
+                            : true;
+            Color tc = !live ? COLOR_TEXT_DIM
+                     : (i == GUI_CUT_ACTION_SET_IN || i == GUI_CUT_ACTION_GOTO_IN) ? COLOR_CUT_IN
+                     : (i == GUI_CUT_ACTION_SET_OUT || i == GUI_CUT_ACTION_GOTO_OUT) ? COLOR_CUT_OUT
+                     : COLOR_TEXT;
+            CLAY(id, {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(20) },
+                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color(gui_dropdown_option_color(false, live && Clay_PointerOver(id)))
+            }) {
+                CLAY_TEXT(make_string(text[ch][i]), CLAY_TEXT_CONFIG({
+                    .fontSize = FONT_SIZE_DROPDOWN_OPT, .textColor = to_clay_color(tc),
+                    .wrapMode = CLAY_TEXT_WRAP_NONE
+                }));
+            }
+        }
+    }
+}
+
+// Marker button / menu clicks. Runs before the scrub-track hit test so a
+// menu floating over a timeline track never falls through into a seek.
+static bool gui_ui_cut_marker_handle_click(gui_app_t *app) {
+    for (int ch = 0; ch < 2; ch++) {
+        if (!gui_dropdown_is_open(DROPDOWN_CUT_MARKERS, (uint32_t)ch)) continue;
+        for (int i = 0; i < GUI_CUT_ACTION_COUNT; i++) {
+            if (!Clay_PointerOver(CLAY_IDI("CutMarkerOpt", ch * 8 + i))) continue;
+            gui_dropdown_close_all();
+            (void)gui_ui_cut_marker_action(app, ch, (gui_cut_action_t)i);
+            return true;
+        }
+        if (Clay_PointerOver(CLAY_IDI("CutMarkerMenu", ch))) return true;   // menu padding
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        if (!Clay_PointerOver(CLAY_IDI("PlaybackMarkerBtn", ch))) continue;
+        if (app->is_capturing && gui_playback_is_running(app) && gui_ui_playback_path(app, ch)[0]) {
+            gui_ui_clear_text_edit();
+            gui_dropdown_toggle(DROPDOWN_CUT_MARKERS, (uint32_t)ch);
+        } else {
+            gui_app_set_status(app, "Playback is not running");
+        }
+        return true;
+    }
+    return false;
+}
+
 // Per-channel transport icon buttons (Play/Pause + Loop) beside the scrub
 // slider on each playback timeline row (user request 2026-11-03: icons, not
 // text labels).
@@ -7321,10 +8371,18 @@ static void render_channel_stats(gui_app_t *app, int channel,
 // handlers keep working unchanged. Non-stacked rows call this from inside
 // the timeline (directly after the scrub track); stacked narrow rows call it
 // as a row-level group at the right end (see render_playback_timeline_row).
-static void render_playback_transport_buttons(int channel_index, bool pb_active,
+static void render_playback_transport_buttons(gui_app_t *app, int channel_index, bool pb_active,
                                                bool pb_paused, bool pb_loop) {
     static CustomLayoutElement s_pause_icon[2];
     static CustomLayoutElement s_loop_icon[2];
+    static CustomLayoutElement s_marker_icon[2];
+    const gui_cut_marks_t marks = gui_cut_marks_get(channel_index, gui_ui_playback_path(app, channel_index));
+    const bool marker_menu_open = gui_dropdown_is_open(DROPDOWN_CUT_MARKERS, (uint32_t)channel_index);
+    s_marker_icon[channel_index].type = CUSTOM_LAYOUT_ELEMENT_TYPE_CUT_MARKER_ICON;
+    s_marker_icon[channel_index].customData.cut_marker_icon.has_in = marks.has_in;
+    s_marker_icon[channel_index].customData.cut_marker_icon.has_out = marks.has_out;
+    Color marker_bg = !pb_active ? ui_disabled_color(COLOR_BUTTON)
+        : (marker_menu_open ? COLOR_BUTTON_HOVER : COLOR_BUTTON);
     // Toolbar RecordButton convention: the Play glyph shows when paused or
     // not running; the Pause glyph only while actually playing.
     bool playing = pb_active && !pb_paused;
@@ -7370,6 +8428,22 @@ static void render_playback_transport_buttons(int channel_index, bool pb_active,
                 .custom = { .customData = &s_loop_icon[channel_index] }
             }) {}
         }
+        CLAY(CLAY_IDI("PlaybackMarkerBtn", channel_index), {
+            .layout = {
+                .sizing = { CLAY_SIZING_FIXED(PLAYBACK_TRANSPORT_BTN_W), CLAY_SIZING_FIXED(PLAYBACK_TRANSPORT_BTN_H) },
+                .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+            },
+            .backgroundColor = to_clay_color(marker_bg),
+            .cornerRadius = CLAY_CORNER_RADIUS(4)
+        }) {
+            CLAY(CLAY_IDI("PlaybackMarkerIcon", channel_index), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(PLAYBACK_TRANSPORT_ICON_SIZE), CLAY_SIZING_FIXED(PLAYBACK_TRANSPORT_ICON_SIZE) } },
+                .custom = { .customData = &s_marker_icon[channel_index] }
+            }) {}
+        }
+    }
+    if (marker_menu_open) {
+        render_cut_marker_menu(app, channel_index, &marks);
     }
 }
 
@@ -7403,7 +8477,7 @@ static gui_playback_timeline_layout_t gui_ui_playback_timeline_layout(gui_app_t 
     // track and info tiers adapt instead of overflowing.
     {
         int transport_gap = spacing.horizontal_gap > 8 ? spacing.horizontal_gap : 8;
-        available -= PLAYBACK_TRANSPORT_BTN_W * 2 + 4 + transport_gap;
+        available -= PLAYBACK_TRANSPORT_BTN_W * 3 + 4 * 2 + transport_gap;   // Play, Loop, Markers
     }
     if (available < 1) available = 1;
     int track_width = screen_width < 900 ? 180 : (screen_width < 1150 ? 240 : 300);
@@ -7540,6 +8614,12 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
     bool pb_loop = loaded && gui_playback_get_channel_loop(app, channel_index);
     bool show_length_status = loaded && (provisional || verification_failed);
     char *index_text = playback_index_display[channel_index == 1 ? 1 : 0];
+    // Cut markers on the scrub track: IN / OUT ticks and the span between.
+    const gui_cut_marks_t cut = gui_cut_marks_get(channel_index, gui_ui_playback_path(app, channel_index));
+    uint64_t cut_total = 0;
+    if (seekable && (cut.has_in || cut.has_out)) {
+        (void)gui_ui_playback_channel_timeline_info(app, channel_index, &cut_total, NULL, NULL, NULL);
+    }
     if (show_length_status) {
         if (verification_failed) {
             snprintf(index_text, sizeof(playback_index_display[0]), "Length unavailable");
@@ -7604,6 +8684,35 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
                     .backgroundColor = to_clay_color(timeline_track_color),
                     .cornerRadius = CLAY_CORNER_RADIUS(5)
                 }) {
+                    if (cut_total > 0) {
+                        const float tw = (float)layout->track_width;
+                        const float x_in = cut.has_in ? tw * (float)((double)cut.in / (double)cut_total) : 0.0f;
+                        const float x_out = cut.has_out ? tw * (float)((double)cut.out / (double)cut_total) : tw;
+                        if (cut.has_in && cut.has_out && x_out - x_in >= 1.0f) {
+                            CLAY(CLAY_IDI("CutSpan", channel_index), {
+                                .layout = { .sizing = { CLAY_SIZING_FIXED(x_out - x_in), CLAY_SIZING_FIXED(2) } },
+                                .floating = { .attachTo = CLAY_ATTACH_TO_PARENT, .offset = { x_in, 11 },
+                                              .pointerCaptureMode = CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH },
+                                .backgroundColor = to_clay_color(COLOR_TEXT)
+                            }) {}
+                        }
+                        for (int k = 0; k < 2; k++) {
+                            if (k == 0 ? !cut.has_in : !cut.has_out) continue;
+                            const float x = k == 0 ? x_in : x_out;
+                            CLAY(CLAY_IDI("CutTick", channel_index * 2 + k), {
+                                .layout = { .sizing = { CLAY_SIZING_FIXED(4), CLAY_SIZING_FIXED(16) },
+                                            .padding = { 1, 1, 1, 1 } },
+                                .floating = { .attachTo = CLAY_ATTACH_TO_PARENT, .offset = { x - 2.0f, -3 },
+                                              .pointerCaptureMode = CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH },
+                                .backgroundColor = { 10, 10, 12, 230 }
+                            }) {
+                                CLAY(CLAY_IDI("CutTickInner", channel_index * 2 + k), {
+                                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } },
+                                    .backgroundColor = to_clay_color(k == 0 ? COLOR_CUT_IN : COLOR_CUT_OUT)
+                                }) {}
+                            }
+                        }
+                    }
                     if (fill_w > 0) {
                         CLAY(CLAY_IDI("PlaybackTimelineFill", channel_index), {
                             .layout = { .sizing = { CLAY_SIZING_FIXED(fill_w), CLAY_SIZING_GROW(0) } },
@@ -7627,7 +8736,7 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
             // 2026-11-03). Stacked narrow rows render them at the row's right
             // end instead — the vertical timeline would overflow the row.
             if (!layout->stacked) {
-                render_playback_transport_buttons(channel_index, pb_active, pb_paused, pb_loop);
+                render_playback_transport_buttons(app, channel_index, pb_active, pb_paused, pb_loop);
             }
 
             // Right-side file info line: [basename][bit-depth + rate][RAW/FLAC]
@@ -7690,7 +8799,7 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
         // transport icons render here at the row's right end instead of
         // inside it (normal rows put them next to the scrub slider).
         if (layout->stacked) {
-            render_playback_transport_buttons(channel_index, pb_active, pb_paused, pb_loop);
+            render_playback_transport_buttons(app, channel_index, pb_active, pb_paused, pb_loop);
         }
 
         CLAY(CLAY_IDI("PlaybackTimelineRightPad", channel_index), {
@@ -8170,7 +9279,9 @@ static void render_channels_panel(gui_app_t *app, gui_ui_channel_spacing_t spaci
             s_live_file_size_last_update_s = 0.0;
         }
         if (app->is_recording) {
-            if (app->settings.use_flac) {
+            bool use_flac = app->settings.use_flac;
+            (void)gui_record_get_rtlsdr_hifi_output(&use_flac);
+            if (use_flac) {
                 // FLAC mode: "FLAC:" readout = on-disk compressed file;
                 // "RAW:" readout stays the uncompressed input atomic (for ratio).
                 if (s_live_file_size[0] > 0) stats[0].compressed_bytes = s_live_file_size[0];
@@ -8238,8 +9349,8 @@ static void render_channels_panel(gui_app_t *app, gui_ui_channel_spacing_t spaci
         snprintf(playback_timeline_display_a, sizeof(playback_timeline_display_a), "--:--:--/--:--:--");
         snprintf(playback_timeline_display_b, sizeof(playback_timeline_display_b), "--:--:--/--:--:--");
         if (playback_mode) {
-            uint64_t current_sample_a = gui_playback_get_position_samples_channel(app, 0);
-            uint64_t current_sample_b = gui_playback_get_position_samples_channel(app, 1);
+            uint64_t current_sample_a = gui_playback_get_cue_samples_channel(app, 0);
+            uint64_t current_sample_b = gui_playback_get_cue_samples_channel(app, 1);
             uint64_t total_samples_a = 0;
             uint64_t total_samples_b = 0;
             double duration_seconds_a = 0.0;
@@ -8374,10 +9485,10 @@ static bool render_main_panels(gui_app_t *app) {
      * anything this client has said. The capture/record path stays the only
      * writer of the bar on either machine; this is its reader picking the
      * machine. The client's own ingest health keeps the buffer readouts. */
-    /* The exception is a client recording the server's feed on this machine
-     * (net_client_record_local): the bar then describes THIS machine's
-     * recording and carries a standing warning that the file is only as
-     * complete as the network feed. */
+    /* The exception is a legacy client recording the server's feed on this
+     * machine (always, since the v1.2.8 sync): the bar then describes THIS
+     * machine's recording and carries a standing warning that the file is
+     * only as complete as the network feed. */
     bool status_local_client_rec = gui_net_is_client(app) && !status_m_client && app->is_recording;
     bool status_is_client = gui_net_is_client(app) && !status_m_client && !status_local_client_rec;
     bool status_recording = gui_app_effective_recording(app) || m_recording;
@@ -9720,6 +10831,359 @@ static void render_monitor_folder_picker(gui_app_t *app){
 
 
 // Main layout function
+/* upstream's Ingest metadata window (v1.2.8 sync: back beside the fork's
+ * capture-metadata panel; the two are independent). */
+// Metadata popup (opened by clicking the toolbar scroll badge)
+static void render_metadata_window(gui_app_t *app)
+{
+    if (!s_metadata_window_open) return;
+
+    int metadata_max_width = gui_ui_modal_max_extent(gui_ui_get_layout_width(), 840);
+    int metadata_min_width = gui_ui_clamp_int(metadata_max_width, 1, 640);
+    int metadata_max_height = gui_ui_modal_max_extent(gui_ui_get_layout_height(), 780);
+
+    CLAY(CLAY_ID("MetadataBackdrop"), {
+        .layout = {
+            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) }
+        },
+        .floating = {
+            .attachTo = CLAY_ATTACH_TO_ROOT,
+            .attachPoints = { .element = CLAY_ATTACH_POINT_LEFT_TOP, .parent = CLAY_ATTACH_POINT_LEFT_TOP }
+        },
+        .backgroundColor = (Clay_Color){0, 0, 0, 140}
+    }) {}
+
+    CLAY(CLAY_ID("MetadataWindow"), {
+        .layout = {
+            .sizing = {
+                CLAY_SIZING_FIT(.min = metadata_min_width, .max = metadata_max_width),
+                CLAY_SIZING_FIT(.max = metadata_max_height)
+            },
+            .layoutDirection = CLAY_TOP_TO_BOTTOM,
+            .padding = { 16, 16, 16, 16 },
+            .childGap = 10
+        },
+        .floating = {
+            .attachTo = CLAY_ATTACH_TO_ROOT,
+            .attachPoints = { .element = CLAY_ATTACH_POINT_CENTER_CENTER, .parent = CLAY_ATTACH_POINT_CENTER_CENTER }
+        },
+        .clip = {
+            .horizontal = true,
+            .vertical = true,
+            .childOffset = Clay_GetScrollOffset()
+        },
+        .backgroundColor = to_clay_color(COLOR_PANEL_BG),
+        .cornerRadius = CLAY_CORNER_RADIUS(8)
+    }) {
+        CLAY(CLAY_ID("MetadataHeader"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 8
+            }
+        }) {
+            CLAY_TEXT(CLAY_STRING("Capture Ingest Metadata"),
+                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_TITLE, .textColor = to_clay_color(COLOR_TEXT) }));
+            CLAY(CLAY_ID("MetadataHeaderSpacer"), {
+                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } }
+            }) {}
+            CLAY(CLAY_ID("MetadataCloseButton"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_FIXED(28), CLAY_SIZING_FIXED(28) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                },
+                .backgroundColor = to_clay_color(COLOR_BUTTON),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                CLAY_TEXT(CLAY_STRING("X"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+            }
+        }
+
+        CLAY_TEXT(CLAY_STRING("These fields are saved to settings and written to the capture log at recording start."),
+            CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+
+        CLAY(CLAY_ID("MetadataProjectRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataProjectLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Project:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataProjectField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_project;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_PROJECT)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_PROJECT, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+
+        CLAY(CLAY_ID("MetadataTapeIdRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataTapeIdLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Tape ID:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataTapeIdField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_tape_id;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_TAPE_ID)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_TAPE_ID, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+
+        CLAY(CLAY_ID("MetadataTapeFormatRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataTapeFormatLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Tape Format:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataTapeFormatField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_tape_format;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_TAPE_FORMAT)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_TAPE_FORMAT, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+
+        CLAY(CLAY_ID("MetadataTapeSizeRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataTapeSizeLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Tape Size:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataTapeSizeField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_tape_size;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_TAPE_SIZE)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_TAPE_SIZE, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+
+        CLAY(CLAY_ID("MetadataTapeSpeedRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataTapeSpeedLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Tape Speed:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataTapeSpeedField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_tape_speed;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_TAPE_SPEED)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_TAPE_SPEED, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+
+        CLAY(CLAY_ID("MetadataTapeConditionRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataTapeConditionLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Tape Condition:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataTapeConditionField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_tape_condition;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_TAPE_CONDITION)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_TAPE_CONDITION, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+        CLAY(CLAY_ID("MetadataOperatorRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataOperatorLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Operator:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataOperatorField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_operator;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_OPERATOR)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_OPERATOR, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+
+        CLAY(CLAY_ID("MetadataLocationRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataLocationLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Location:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataLocationField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_location;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_LOCATION)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_LOCATION, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+
+        CLAY(CLAY_ID("MetadataNotesRow"), {
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                .childGap = 10
+            }
+        }) {
+            CLAY(CLAY_ID("MetadataNotesLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(140), CLAY_SIZING_FIT(0) } } }) {
+                CLAY_TEXT(CLAY_STRING("Notes:"),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+            }
+            CLAY(CLAY_ID("MetadataNotesField"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER },
+                    .padding = { 8, 8, 0, 0 }
+                },
+                .backgroundColor = to_clay_color((Color){25, 25, 30, 255}),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                const char *v = app->settings.ingest_notes;
+                if (gui_ui_is_text_field_active(UI_TEXT_FIELD_INGEST_NOTES)) {
+                    gui_ui_render_active_text(UI_TEXT_FIELD_INGEST_NOTES, v, FONT_SIZE_STATS, 1, COLOR_TEXT);
+                } else {
+                    CLAY_TEXT(v[0] ? make_string(v) : CLAY_STRING("(empty)"),
+                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .fontId = 1, .textColor = to_clay_color(v[0] ? COLOR_TEXT : COLOR_TEXT_DIM) }));
+                }
+            }
+        }
+    }
+}
+
 void gui_render_layout(gui_app_t *app) {
     gui_ui_sync_capture_mode_state(app);
     bool ddd_compact_labels = false;
@@ -9730,6 +11194,7 @@ void gui_render_layout(gui_app_t *app) {
             .layoutDirection = CLAY_TOP_TO_BOTTOM
         }
     }) {
+        gui_ui_render_caption();   // Windows app-drawn title bar (else nothing)
         // Apply cached hsdaoh status/errors at a low rate (2s)
         gui_capture_poll_hsdaoh_status(app);
 
@@ -9749,6 +11214,7 @@ void gui_render_layout(gui_app_t *app) {
     // Version info popup overlay (if open)
     render_version_info_window(app);
     // Metadata popup overlay (if open)
+    render_metadata_window(app);
     gui_capture_meta_panel_render(app);
     // LAN confirmation, above everything including the settings panel it is
     // launched from.
@@ -9854,9 +11320,6 @@ void gui_render_layout(gui_app_t *app) {
 static void gui_ui_poll_android_results(gui_app_t *app)
 {
     extern int android_poll_picker_result(int *out_kind, int *out_ok, char *out_path, size_t out_path_len);
-    extern int android_poll_usb_permission_result(int *out_granted);
-    extern int android_permission_pending(void);
-    extern int android_usb_has_fd(void);
     extern int android_usb_device_present(void);
 
     /* Re-enumerate the device list whenever the Java-reported physical USB
@@ -9866,37 +11329,59 @@ static void gui_ui_poll_android_results(gui_app_t *app)
      * capturing or while a start/stop worker is in flight. */
     static int s_last_usb_present = -1;
     int usb_present_now = android_usb_device_present();
-    if (usb_present_now != s_last_usb_present) {
-        if (!app->is_capturing && !gui_app_capture_busy() && !gui_playback_is_starting(app)) {
+    bool usb_devices_changed = usb_present_now != s_last_usb_present;
+#ifdef ENABLE_RTLSDR
+    static unsigned s_last_rtl_revision;
+    unsigned rtl_revision = android_rtlsdr_device_revision();
+    usb_devices_changed |= rtl_revision != s_last_rtl_revision;
+#endif
+    if (usb_devices_changed &&
+        app->settings.net_mode != GUI_NET_MODE_CLIENT &&
+        app->settings.net_mode != GUI_NET_MODE_MONITOR_CLIENT) {
+        if (!app->is_capturing && !gui_app_capture_busy() &&
+            !gui_net_transition_busy() && !gui_playback_is_starting(app)) {
             int prev_selected_type = -1;
+#ifdef ENABLE_RTLSDR
+            int prev_selected_rtl_id = -1;
+#endif
             if (app->selected_device >= 0 && app->selected_device < app->device_count) {
                 prev_selected_type = (int)app->devices[app->selected_device].type;
+#ifdef ENABLE_RTLSDR
+                if (prev_selected_type == DEVICE_TYPE_RTLSDR) {
+                    prev_selected_rtl_id = app->devices[app->selected_device].index;
+                }
+#endif
             }
             gui_app_enumerate_devices(app);
             /* Keep the user's selection on the same device type if possible
              * (e.g. stay on Test Signal when the MS2130 appears). */
             if (prev_selected_type >= 0) {
                 for (int i = 0; i < app->device_count; i++) {
-                    if ((int)app->devices[i].type == prev_selected_type) {
-                        app->selected_device = i;
-                        break;
-                    }
+                    if ((int)app->devices[i].type != prev_selected_type) continue;
+#ifdef ENABLE_RTLSDR
+                    if (prev_selected_type == DEVICE_TYPE_RTLSDR &&
+                        app->devices[i].index != prev_selected_rtl_id) continue;
+#endif
+                    app->selected_device = i;
+                    break;
                 }
             }
             s_last_usb_present = usb_present_now;
+#ifdef ENABLE_RTLSDR
+            s_last_rtl_revision = rtl_revision;
+#endif
         }
         /* else: retry on a later frame once capture/start/stop settles */
     }
 
-    /* Picker results -> apply to settings. */
+    /* Leave a completed picker result queued until file settings can change. */
     int pkind = 0, pok = 0;
     char ppath[FILE_PATH_MAX];
-    if (android_poll_picker_result(&pkind, &pok, ppath, sizeof(ppath))) {
+    if (!gui_playback_is_starting(app) &&
+        android_poll_picker_result(&pkind, &pok, ppath, sizeof(ppath))) {
         fprintf(stderr, "[GUI] Android picker result: kind=%d ok=%d path='%s'\n",
                 pkind, pok, ppath);
-        if (gui_playback_is_starting(app)) {
-            gui_app_set_status(app, "File settings are locked while playback prepares");
-        } else if (pkind == 1) { /* ANDROID_PICKER_KIND_OUTPUT_DIR */
+        if (pkind == 1) { /* ANDROID_PICKER_KIND_OUTPUT_DIR */
             if (pok && ppath[0]) {
                 snprintf(app->settings.output_path, sizeof(app->settings.output_path), "%s", ppath);
                 gui_settings_save(&app->settings);
@@ -9930,29 +11415,7 @@ static void gui_ui_poll_android_results(gui_app_t *app)
         }
     }
 
-    /* USB permission result -> complete the connect that the Connect button
-     * (or auto-reconnect) launched asynchronously. Run the (potentially slow)
-     * capture startup on a worker thread so the render loop stays alive. */
-    if (android_permission_pending()) {
-        int granted = 0;
-        if (android_poll_usb_permission_result(&granted)) {
-            if (gui_playback_is_starting(app) ||
-                gui_ui_selected_device_is_simulated(app) ||
-                gui_ui_selected_device_is_playback(app) ||
-                gui_net_is_client(app)) {
-                /* A USB response can arrive after the user has changed
-                 * sources. Never start Test Signal, playback or a network
-                 * client as a side effect of a stale USB permission result. */
-            } else if (granted && android_usb_has_fd()) {
-                gui_app_set_status(app, "USB permission granted, starting capture...");
-                gui_app_start_capture_async(app);
-            } else {
-                gui_app_set_status(app, "USB permission denied or no USB capture device found");
-                app->reconnect_pending = false;
-                app->reconnect_attempts = 0;
-            }
-        }
-    }
+
 }
 #endif
 
@@ -10362,7 +11825,7 @@ void gui_handle_interactions(gui_app_t *app) {
                         double rate_hz = (double)total / duration;
                         uint64_t step = (uint64_t)(s_wheel_step_s * rate_hz);
                         if (step == 0) step = 1;
-                        uint64_t pos = gui_playback_get_position_samples_channel(app, wheel_channel);
+                        uint64_t pos = gui_playback_get_cue_samples_channel(app, wheel_channel);
                         uint64_t target;
                         if (wheel > 0.0f) {
                             target = (pos > step) ? (pos - step) : 0;
@@ -10398,6 +11861,10 @@ void gui_handle_interactions(gui_app_t *app) {
             s_net_mode_hold_fired = false;
         }
     }
+    if (s_metadata_window_open && IsKeyPressed(KEY_ESCAPE)) {
+        s_metadata_window_open = false;
+        gui_ui_clear_text_edit();
+    }
     if (gui_capture_meta_panel_is_open() && IsKeyPressed(KEY_ESCAPE)) {
         gui_capture_meta_panel_close();
     }
@@ -10430,6 +11897,13 @@ void gui_handle_interactions(gui_app_t *app) {
         (s_active_text_field == UI_TEXT_FIELD_NET_SERVER_PORT ||
          s_active_text_field == UI_TEXT_FIELD_NET_CLIENT_HOST ||
          s_active_text_field == UI_TEXT_FIELD_NET_CLIENT_PORT);
+#ifdef ENABLE_RTLSDR
+    if ((gui_dropdown_is_open(DROPDOWN_RTLSDR_PRESET, 0) ||
+         gui_dropdown_is_open(DROPDOWN_RTLSDR_PRESET, 1)) &&
+        (IsKeyPressed(KEY_ESCAPE) || !app->settings_panel_open || gui_ui_settings_locked(app) ||
+         !gui_ui_selected_device_is_sdr(app)))
+        gui_dropdown_close_all();
+#endif
     if (las_text_field_active && s_record_limit_window_open) {
         gui_ui_handle_active_text_edit(app);
     } else if (net_text_field_active && s_version_info_window_open &&
@@ -10592,6 +12066,12 @@ void gui_handle_interactions(gui_app_t *app) {
         return;  // Popup consumed the interaction
     }
 
+    // A full-screen panel (mobile, gui_popout.c) owns every tap until left.
+    if (gui_popout_fullscreen_input(app, IsMouseButtonPressed(MOUSE_LEFT_BUTTON))) {
+        s_ui_consumed_click = true;
+        return;
+    }
+
     // The gear popover floats at zIndex 20, above the settings panel and the
     // other modals (which sit at the implicit 0), so it would paint over them.
     // Close it whenever one of them opens rather than trying to interleave.
@@ -10617,6 +12097,31 @@ void gui_handle_interactions(gui_app_t *app) {
     }
 
     // Handle clicks
+    // Title-bar buttons: arm on press, act on release over the same button
+    // (gui_caption_logic.h; acting on the press was dropped by Windows while
+    // the button-down still held mouse capture - harrypm 2026-12-01).
+    if (gui_win32_caption_active()) {
+        static gui_caption_click_t caption_click = GUI_CAPTION_CLICK_INIT;
+        static const char *caption_ids[3] = { "TitleBarMin", "TitleBarMax", "TitleBarClose" };
+        int over = GUI_CAPTION_BUTTON_NONE;
+        for (int i = 0; i < 3; i++) {
+            if (Clay_PointerOver(Clay_GetElementId((Clay_String){ .length = (int32_t)strlen(caption_ids[i]), .chars = caption_ids[i] }))) over = i;
+        }
+        const bool pressed = gui_ui_mouse_button_pressed(MOUSE_LEFT_BUTTON);
+        const int fire = gui_caption_click_step(&caption_click, pressed,
+                                                gui_ui_mouse_button_released(MOUSE_LEFT_BUTTON), over);
+        if (fire != GUI_CAPTION_BUTTON_NONE) {
+            fprintf(stderr, "[CAPTION] %s\n", caption_ids[fire]);
+            gui_dropdown_close_all();
+            gui_win32_caption_command(fire);
+            gui_ui_set_click_consumed();
+            return;
+        }
+        if (pressed && over != GUI_CAPTION_BUTTON_NONE) {   // armed: nothing else takes this click
+            gui_ui_set_click_consumed();
+            return;
+        }
+    }
     if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
         // Both run before every panel hit test -- see the notes on the handlers.
         if (gui_ui_handle_pane_menu_click(app)) {
@@ -10922,7 +12427,11 @@ void gui_handle_interactions(gui_app_t *app) {
                 // idle by tearing down and re-initializing the buffer manager;
                 // block the change while capturing/recording to avoid disrupting
                 // the live data path.
-                if (app->is_capturing || app->is_recording) {
+                if (app->is_capturing || app->is_recording || gui_record_is_finalizing()
+#ifdef __ANDROID__
+                    || gui_app_capture_busy()
+#endif
+                ) {
                     gui_app_set_status(app, "Stop capture/recording to change memory budget");
                     gui_ui_set_click_consumed();
                     return;
@@ -10970,7 +12479,9 @@ void gui_handle_interactions(gui_app_t *app) {
                 // mirrored device list with this machine's.
                 app->settings.discover_simple_capture = !app->settings.discover_simple_capture;
                 gui_settings_save(&app->settings);
-                if (!gui_net_is_client(app)) gui_app_enumerate_devices(app);
+                if (app->settings.net_mode != GUI_NET_MODE_MONITOR_CLIENT &&
+                    app->settings.net_mode != GUI_NET_MODE_CLIENT)
+                    gui_app_enumerate_devices(app);
                 gui_app_set_status(app, app->settings.discover_simple_capture
                     ? "V4L2 device discovery enabled"
                     : "V4L2 device discovery disabled");
@@ -11043,23 +12554,6 @@ void gui_handle_interactions(gui_app_t *app) {
                     }
                 }
             }
-            // Record-on toggle (server / this machine). Refused while anything
-            // is recording, so a running recording never changes machine.
-            if (Clay_PointerOver(CLAY_ID("VersionInfoNetClientRecordButton")) &&
-                app->settings.net_mode == GUI_NET_MODE_CLIENT) {
-                gui_ui_clear_text_edit();
-                if (gui_app_effective_recording(app)) {
-                    gui_app_set_status(app, "Stop recording before changing where the client records");
-                } else {
-                    app->settings.net_client_record_local = !app->settings.net_client_record_local;
-                    gui_settings_save(&app->settings);
-                    gui_app_set_status(app, app->settings.net_client_record_local
-                        ? "Client records on this machine, from the network feed (gaps possible)"
-                        : "Client records on the server");
-                }
-                gui_ui_set_click_consumed();
-                return;
-            }
             // Connect/Disconnect button: toggles the client worker while
             // staying in Client mode (discovery remains active when disconnected).
             if (Clay_PointerOver(CLAY_ID("VersionInfoNetConnectButton")) &&
@@ -11112,6 +12606,7 @@ void gui_handle_interactions(gui_app_t *app) {
                     s_active_text_field == UI_TEXT_FIELD_NET_CLIENT_PORT) {
                     gui_ui_clear_text_edit();
                     gui_settings_save(&app->settings);
+                    gui_record_cancel_capture_confirmation(app);
                     (void)gui_net_request_apply_mode(app, app->settings.net_mode, true);
                 }
                 gui_ui_set_click_consumed();
@@ -11132,6 +12627,75 @@ void gui_handle_interactions(gui_app_t *app) {
             }
         }
         // Metadata panel interactions (consume before toolbar underneath)
+        // Metadata popup modal interactions (consume before toolbar underneath)
+        if (s_metadata_window_open) {
+            if (Clay_PointerOver(CLAY_ID("MetadataCloseButton")) ||
+                Clay_PointerOver(CLAY_ID("MetadataBackdrop"))) {
+                s_metadata_window_open = false;
+                if (s_active_text_field == UI_TEXT_FIELD_INGEST_PROJECT ||
+                    s_active_text_field == UI_TEXT_FIELD_INGEST_TAPE_ID ||
+                    s_active_text_field == UI_TEXT_FIELD_INGEST_TAPE_FORMAT ||
+                    s_active_text_field == UI_TEXT_FIELD_INGEST_TAPE_SIZE ||
+                    s_active_text_field == UI_TEXT_FIELD_INGEST_TAPE_SPEED ||
+                    s_active_text_field == UI_TEXT_FIELD_INGEST_TAPE_CONDITION ||
+                    s_active_text_field == UI_TEXT_FIELD_INGEST_OPERATOR ||
+                    s_active_text_field == UI_TEXT_FIELD_INGEST_LOCATION ||
+                    s_active_text_field == UI_TEXT_FIELD_INGEST_NOTES) {
+                    gui_ui_clear_text_edit();
+                }
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataProjectField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_PROJECT, CLAY_ID("MetadataProjectField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataTapeIdField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_TAPE_ID, CLAY_ID("MetadataTapeIdField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataTapeFormatField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_TAPE_FORMAT, CLAY_ID("MetadataTapeFormatField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataTapeSizeField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_TAPE_SIZE, CLAY_ID("MetadataTapeSizeField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataTapeSpeedField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_TAPE_SPEED, CLAY_ID("MetadataTapeSpeedField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataTapeConditionField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_TAPE_CONDITION, CLAY_ID("MetadataTapeConditionField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataOperatorField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_OPERATOR, CLAY_ID("MetadataOperatorField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataLocationField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_LOCATION, CLAY_ID("MetadataLocationField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataNotesField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_INGEST_NOTES, CLAY_ID("MetadataNotesField"), 8.0f, 8.0f);
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("MetadataWindow"))) {
+                gui_ui_set_click_consumed();
+                return;
+            }
+        }
         if (gui_capture_meta_panel_is_open()) {
             gui_meta_panel_click_t meta_click = gui_capture_meta_panel_handle_click(app);
             if (meta_click == GUI_META_PANEL_CLICK_CLOSED && gui_ui_is_meta_field(s_active_text_field)) {
@@ -11188,6 +12752,16 @@ void gui_handle_interactions(gui_app_t *app) {
                 gui_app_set_status(app, app->settings.level_autostop_enabled
                     ? "Level autostop enabled"
                     : "Level autostop disabled");
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (Clay_PointerOver(CLAY_ID("LevelAutostopChannel")) && app->settings.level_autostop_enabled) {
+                s_record_limit_timecode_edit = false;
+                app->settings.level_autostop_channel = app->settings.level_autostop_channel == 1 ? 0 : 1;
+                gui_settings_save(&app->settings);
+                gui_app_set_status(app, app->settings.level_autostop_channel == 1
+                    ? "Level autostop triggers on CH B"
+                    : "Level autostop triggers on CH A");
                 gui_ui_set_click_consumed();
                 return;
             }
@@ -11295,11 +12869,26 @@ void gui_handle_interactions(gui_app_t *app) {
             gui_ui_set_click_consumed();
             return;
         }
-        if (Clay_PointerOver(CLAY_ID("MetadataIconButton"))) {
-            if (gui_capture_meta_panel_toggle()) {
+        if (Clay_PointerOver(CLAY_ID("IngestButton"))) {
+            s_metadata_window_open = !s_metadata_window_open;
+            if (s_metadata_window_open) {
+                gui_capture_meta_panel_close();
                 s_version_info_window_open = false;
                 s_update_install_armed = false;
             }
+            gui_ui_set_click_consumed();
+            return;
+        }
+        if (Clay_PointerOver(CLAY_ID("MetadataIconButton"))) {
+            if (gui_capture_meta_panel_toggle()) {
+                s_metadata_window_open = false;
+                s_version_info_window_open = false;
+                s_update_install_armed = false;
+            }
+            gui_ui_set_click_consumed();
+            return;
+        }
+        if (gui_ui_cut_marker_handle_click(app)) {
             gui_ui_set_click_consumed();
             return;
         }
@@ -11335,6 +12924,18 @@ void gui_handle_interactions(gui_app_t *app) {
             gui_ui_set_click_consumed();
             return;
         }
+        // Player link mode (toolbar, player mode): Synced = shared transport,
+        // Separate = per-file transport (user request 2026-11-03; moved from
+        // Settings to the toolbar 2026-11-30). Scrub stays per-timeline.
+        if (gui_ui_selected_device_is_playback(app) &&
+            Clay_PointerOver(CLAY_ID("PlaybackLinkToggle"))) {
+            bool sep = !gui_playback_get_link_separate(app);
+            gui_playback_set_link_separate(app, sep);
+            gui_app_set_status(app, sep ? "Player link: Separate (per-file transport)"
+                                        : "Player link: Synced (shared transport)");
+            gui_ui_set_click_consumed();
+            return;
+        }
         Vector2 click_pos = gui_ui_get_mouse_position();
         bool mode_toggle_hit = Clay_PointerOver(CLAY_ID("CaptureModeToggle"));
         bool mode_toggle_cxadc_clockgen = false;
@@ -11364,7 +12965,11 @@ void gui_handle_interactions(gui_app_t *app) {
         // Check connect button
         if (Clay_PointerOver(CLAY_ID("ConnectButton"))) {
             if (gui_playback_is_starting(app)) {
+#ifdef __ANDROID__
+                gui_app_stop_capture_async(app);
+#else
                 gui_app_stop_capture(app);
+#endif
                 gui_ui_set_click_consumed();
                 return;
             }
@@ -11392,7 +12997,18 @@ void gui_handle_interactions(gui_app_t *app) {
 #endif
                 app->reconnect_pending = false;
                 app->reconnect_attempts = 0;
+#ifdef __ANDROID__
+            } else if (gui_app_capture_busy()) {
+                gui_app_set_status(app, "Capture is changing. Please wait");
+#endif
             } else if (gui_ui_selected_device_is_playback(app) && !gui_net_is_client(app)) {
+#if defined(__ANDROID__)
+                if (android_picker_active()) {
+                    gui_app_set_status(app, "Wait for file selection to finish before starting playback");
+                    gui_ui_set_click_consumed();
+                    return;
+                }
+#endif
                 // File preparation is asynchronous; the per-frame poll commits it.
                 (void)gui_app_start_capture(app);
                 gui_dropdown_close_all();
@@ -11425,32 +13041,10 @@ void gui_handle_interactions(gui_app_t *app) {
                     } else {
                         gui_app_set_status(app, "Waiting for remote Server connection...");
                     }
-                } else if (gui_ui_selected_device_is_simulated(app)) {
-                    /* Software generator: use the existing non-blocking
-                     * capture worker directly. No USB hardware or Android
-                     * USB permission is needed for Test Signal. */
-                    gui_app_start_capture_async(app);
+                } else {
                     app->reconnect_pending = false;
                     app->reconnect_attempts = 0;
-                } else {
-                    /* Local USB hardware only: async Android permission.
-                     * Never block the render thread on the system dialog. */
-                    extern int android_usb_has_fd(void);
-                    extern int android_request_usb_permission_async(void);
-                    extern int android_permission_pending(void);
-                    extern void android_usb_clear_fd(void);
-                    if (android_usb_has_fd()) {
-                        gui_app_start_capture_async(app);
-                        app->reconnect_pending = false;
-                        app->reconnect_attempts = 0;
-                    } else if (!android_permission_pending()) {
-                        android_usb_clear_fd();
-                        if (android_request_usb_permission_async()) {
-                            gui_app_set_status(app, "Requesting USB permission...");
-                        } else {
-                            gui_app_set_status(app, "USB permission request failed to start");
-                        }
-                    }
+                    gui_app_start_capture_async(app);
                 }
 #else
                 if (gui_app_start_capture(app) == 0) {
@@ -11477,6 +13071,8 @@ void gui_handle_interactions(gui_app_t *app) {
                 gui_app_set_status(app, "FX3ADC backend selected; MISRC/HSDAOH mode not applicable");
             } else if (mode_toggle_is_ddd) {
                 gui_app_set_status(app, "DdD backend selected; MISRC/HSDAOH mode not applicable");
+            } else if (gui_ui_selected_device_is_sdr(app)) {
+                gui_app_set_status(app, "RTL-SDR: I/Q is fixed (CH1 = I, CH2 = Q); MISRC/HSDAOH mode not applicable");
             } else if (gui_ui_legacy_client(app)) {
                 if (gui_ui_settings_locked(app)) {
                     gui_app_set_status(app, gui_net_client_peer_recording(app)
@@ -11491,6 +13087,8 @@ void gui_handle_interactions(gui_app_t *app) {
                         ? "Requested MISRC mode on the server"
                         : "Requested HSDAOH mode on the server");
                 }
+            } else if (gui_net_is_client(app)) {
+                gui_app_set_status(app, "Client mode mirrors server capture mode; change mode on server");
             } else if (app->is_recording || gui_record_is_finalizing()) {
                 // Mode switch is locked while recording is active AND while a
                 // recording finalize is still in flight. gui_record_stop() sets
@@ -11524,6 +13122,12 @@ void gui_handle_interactions(gui_app_t *app) {
             return;
         }
 
+#ifdef ENABLE_RTLSDR
+        if (gui_ui_handle_rtlsdr_setting_click(app)) {
+            gui_ui_set_click_consumed();
+            return;
+        }
+#endif
         if (app->settings_panel_open &&
             (Clay_PointerOver(CLAY_ID("SettingsBackdrop")) || Clay_PointerOver(CLAY_ID("SettingsCloseButton")))) {
             app->settings_panel_open = false;
@@ -11651,6 +13255,7 @@ void gui_handle_interactions(gui_app_t *app) {
         // Check settings button
         if (Clay_PointerOver(CLAY_ID("SettingsButton"))) {
             app->settings_panel_open = !app->settings_panel_open;
+            gui_dropdown_close_all();
             gui_ui_clear_text_edit();
             gui_settings_save(&app->settings);
         }
@@ -11784,6 +13389,13 @@ void gui_handle_interactions(gui_app_t *app) {
 
         // Settings panel interactions
         if (app->settings_panel_open) {
+            if ((s_active_text_field == UI_TEXT_FIELD_RTLSDR_HIFI_RF_TAG ||
+                 s_active_text_field == UI_TEXT_FIELD_RF_TAG_A ||
+                 s_active_text_field == UI_TEXT_FIELD_RF_TAG_B) &&
+                !Clay_PointerOver(s_active_text_element_id)) {
+                gui_ui_clear_text_edit();
+            }
+            const bool hifi_rf_record = gui_ui_sdr_hifi_rf_selected(app);
             bool settings_cxadc_has_channel_b = false;
             bool settings_cxadc_mode = gui_ui_selected_device_is_cxadc(app, &settings_cxadc_has_channel_b);
 #ifdef ENABLE_DDD
@@ -11821,14 +13433,26 @@ void gui_handle_interactions(gui_app_t *app) {
                 return;
             }
 
-            if (Clay_PointerOver(CLAY_ID("ToggleCaptureA"))) {
+#ifdef ENABLE_RTLSDR
+            if (gui_ui_sdr_hifi_rf_settings_visible(app) && Clay_PointerOver(CLAY_ID("RtlsdrRecordMode"))) {
+                if (gui_ui_sdr_hifi_rf_available() || app->settings.rtlsdr_hifi_rf_record) {
+                    app->settings.rtlsdr_hifi_rf_record = !app->settings.rtlsdr_hifi_rf_record;
+                    gui_ui_clear_text_edit();
+                    gui_dropdown_close_all();
+                    gui_settings_save(&app->settings);
+                }
+                gui_ui_set_click_consumed();
+                return;
+            }
+#endif
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("ToggleCaptureA"))) {
                 app->settings.capture_a = !app->settings.capture_a;
                 gui_settings_save(&app->settings);
                 if (!gui_ui_text_field_can_edit(app, s_active_text_field)) {
                     gui_ui_clear_text_edit();
                 }
             }
-            if (Clay_PointerOver(CLAY_ID("ToggleCaptureB"))) {
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("ToggleCaptureB"))) {
                 if (settings_b_disabled) {
                     if (settings_ddd_mode) {
                         gui_app_set_status(app, "DdD is single-channel; channel B has no signal source");
@@ -11847,8 +13471,16 @@ void gui_handle_interactions(gui_app_t *app) {
                 }
             }
             if (Clay_PointerOver(CLAY_ID("ToggleUseFlac"))) {
-                app->settings.use_flac = !app->settings.use_flac;
-                gui_settings_save(&app->settings);
+                if (hifi_rf_record && LIBFLAC_ENABLED != 1 && !app->settings.use_flac) {
+                    gui_app_set_status(app, "This build records Hi-Fi RF as uncompressed .s16");
+                } else {
+                    app->settings.use_flac = !app->settings.use_flac;
+                    gui_settings_save(&app->settings);
+                }
+                if (hifi_rf_record) {
+                    gui_ui_set_click_consumed();
+                    return;
+                }
             }
             if (Clay_PointerOver(CLAY_ID("ToggleOverwrite"))) {
                 app->settings.overwrite_files = !app->settings.overwrite_files;
@@ -11902,26 +13534,64 @@ void gui_handle_interactions(gui_app_t *app) {
                 gui_settings_save(&app->settings);
             }
             if (Clay_PointerOver(CLAY_ID("ToggleFlacAffinity"))) {
-                if (app->settings.show_core_pinning_in_settings &&
-                    gui_ui_flac_affinity_supported() &&
-                    app->settings.use_flac) {
+#ifdef _WIN32
+                const char *affinity_reason = flac_writer_affinity_unavailable_reason();
+                const bool flac_affinity_supported = affinity_reason == NULL;
+                const bool can_toggle = app->settings.flac_affinity_enabled ||
+                    (app->settings.use_flac && flac_affinity_supported);
+#else
+                const bool flac_affinity_supported = gui_ui_flac_affinity_supported();
+                const bool can_toggle = app->settings.use_flac && flac_affinity_supported;
+#endif
+                if (app->settings.show_core_pinning_in_settings && can_toggle) {
                     app->settings.flac_affinity_enabled = !app->settings.flac_affinity_enabled;
                     gui_settings_save(&app->settings);
                     if (!gui_ui_text_field_can_edit(app, s_active_text_field)) {
                         gui_ui_clear_text_edit();
                     }
-                } else if (!gui_ui_flac_affinity_supported()) {
-                    gui_app_set_status(app, "FLAC affinity is Linux-only");
+                } else if (!flac_affinity_supported) {
+#ifdef _WIN32
+                    gui_app_set_status(app, affinity_reason);
+#else
+                    gui_app_set_status(app, "FLAC affinity is available on Linux and compatible Windows builds");
+#endif
                 }
             }
-            if (app->settings_panel_open &&
-                Clay_PointerOver(CLAY_ID("FlacAffinityListField")) &&
+            if (Clay_PointerOver(CLAY_ID("FlacAffinityListField")) &&
                 app->settings.show_core_pinning_in_settings &&
                 !gui_ui_click_consumed()) {
                 gui_ui_begin_text_edit(app, UI_TEXT_FIELD_FLAC_AFFINITY, CLAY_ID("FlacAffinityListField"), 8.0f, 8.0f);
                 gui_ui_set_click_consumed();
             }
-            if (!settings_ddd_v1_mode &&
+#if defined(ENABLE_DDD) && defined(ENABLE_DDD_WINUSB)
+            if (gui_ui_ddd_usb_backend_visible(app) &&
+                Clay_PointerOver(CLAY_ID("DddUsbBackendToggle"))) {
+                if (gui_ui_ddd_usb_backend_locked(app)) {
+                    gui_app_set_status(app, "Disconnect DdD before changing the USB backend");
+                } else {
+                    app->settings.ddd_use_winusb = !app->settings.ddd_use_winusb;
+                    gui_settings_save(&app->settings);
+                    gui_app_set_status(app, app->settings.ddd_use_winusb
+                        ? "DdD USB backend set to WinUSB" : "DdD USB backend set to libusb");
+                }
+                gui_ui_set_click_consumed();
+                return;
+            }
+            if (gui_ui_ddd_usb_backend_visible(app) && !app->settings.ddd_use_winusb &&
+                Clay_PointerOver(CLAY_ID("DddLibusbRawIoToggle"))) {
+                if (gui_ui_ddd_usb_backend_locked(app)) {
+                    gui_app_set_status(app, "Disconnect DdD before changing libusb RAW_IO");
+                } else {
+                    app->settings.ddd_libusb_raw_io = !app->settings.ddd_libusb_raw_io;
+                    gui_settings_save(&app->settings);
+                    gui_app_set_status(app, app->settings.ddd_libusb_raw_io
+                        ? "DdD libusb RAW_IO set to ON" : "DdD libusb RAW_IO set to OFF");
+                }
+                gui_ui_set_click_consumed();
+                return;
+            }
+#endif
+            if (!hifi_rf_record && !settings_ddd_v1_mode &&
                 Clay_PointerOver(CLAY_ID("ToggleResampleA"))) {
                 bool enable = !app->settings.enable_resample_a;
                 app->settings.enable_resample_a = enable;
@@ -11930,7 +13600,7 @@ void gui_handle_interactions(gui_app_t *app) {
                 }
                 gui_settings_save(&app->settings);
             }
-            if (Clay_PointerOver(CLAY_ID("ResampleRateABox"))) {
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("ResampleRateABox"))) {
 #ifdef ENABLE_DDD
                 if (settings_ddd_v1_mode) {
                     ddd_v1_rate_plan_t current_plan;
@@ -11964,7 +13634,7 @@ void gui_handle_interactions(gui_app_t *app) {
                     }
                 }
             }
-            if (Clay_PointerOver(CLAY_ID("ToggleResampleB"))) {
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("ToggleResampleB"))) {
                 if (settings_b_controls_disabled) {
                     if (settings_ddd_mode) {
                         gui_app_set_status(app, "DdD is single-channel; channel B resample not applicable");
@@ -11984,7 +13654,7 @@ void gui_handle_interactions(gui_app_t *app) {
                     gui_settings_save(&app->settings);
                 }
             }
-            if (Clay_PointerOver(CLAY_ID("ResampleRateBBox"))) {
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("ResampleRateBBox"))) {
                 if (settings_b_controls_disabled) {
                     if (settings_ddd_mode) {
                         gui_app_set_status(app, "DdD is single-channel; channel B resample not applicable");
@@ -12010,24 +13680,6 @@ void gui_handle_interactions(gui_app_t *app) {
             // SDR controls (shown for any SDR backend; today only RTL-SDR).
 #ifdef ENABLE_RTLSDR
             if (gui_ui_selected_device_is_sdr(app)) {
-                if (Clay_PointerOver(CLAY_ID("RtlsdrFreqField")) && !gui_ui_click_consumed()) {
-                    gui_ui_begin_text_edit(app, UI_TEXT_FIELD_RTLSDR_FREQ, CLAY_ID("RtlsdrFreqField"), 8.0f, 8.0f);
-                    gui_ui_set_click_consumed();
-                }
-                if (Clay_PointerOver(CLAY_ID("RtlsdrSampleRateBox"))) {
-                    // Cycle through known-stable RTL sample rates (Hz).
-                    static const uint32_t rtlsdr_rates[] = { 250000, 1024000, 1200000, 1536000, 2048000, 2400000 };
-                    static const int n = (int)(sizeof(rtlsdr_rates)/sizeof(rtlsdr_rates[0]));
-                    uint32_t cur = app->settings.rtlsdr_sample_rate_hz;
-                    int idx = 0;
-                    for (int i = 0; i < n; i++) { if (rtlsdr_rates[i] == cur) { idx = i; break; } }
-                    app->settings.rtlsdr_sample_rate_hz = rtlsdr_rates[(idx + 1) % n];
-                    gui_settings_save(&app->settings);
-                    char msg[80];
-                    snprintf(msg, sizeof(msg), "SDR sample rate set to %.2f MSPS (applies on next capture start)",
-                             (double)app->settings.rtlsdr_sample_rate_hz / 1.0e6);
-                    gui_app_set_status(app, msg);
-                }
                 if (Clay_PointerOver(CLAY_ID("RtlsdrGainModeToggle"))) {
                     // 0=auto,1=manual
                     app->settings.rtlsdr_gain_mode = app->settings.rtlsdr_gain_mode ? 0 : 1;
@@ -12044,6 +13696,24 @@ void gui_handle_interactions(gui_app_t *app) {
                     if (app->settings.rtlsdr_gain_tenths_db < 600) app->settings.rtlsdr_gain_tenths_db += 10;
                     gui_settings_save(&app->settings);
                 }
+#ifdef ENABLE_RTLSDR_BLOG_V4_VGA
+                if (gui_ui_rtlsdr_vga_visible(app)) {
+                    const bool minus = Clay_PointerOver(CLAY_ID("RtlsdrVgaMinus"));
+                    const bool plus = Clay_PointerOver(CLAY_ID("RtlsdrVgaPlus"));
+                    if (minus || plus) {
+                        const int index = app->settings.rtlsdr_vga_index + (minus ? -1 : 1);
+                        if (index >= 0 && index <= 8) {
+                            app->settings.rtlsdr_vga_index = index;
+                            gui_settings_save(&app->settings);
+                            gui_app_set_status(app, app->is_capturing
+                                ? "RTL-SDR VGA setting saved. Reconnect to apply."
+                                : "RTL-SDR VGA setting saved.");
+                        }
+                        gui_ui_set_click_consumed();
+                        return;
+                    }
+                }
+#endif
                 if (Clay_PointerOver(CLAY_ID("RtlsdrAgcToggle"))) {
                     app->settings.rtlsdr_agc = !app->settings.rtlsdr_agc;
                     gui_settings_save(&app->settings);
@@ -12101,12 +13771,12 @@ void gui_handle_interactions(gui_app_t *app) {
 
              // RF bit depth selection (cycle)
             // If user switches to RAW and a channel was set to 12-bit, treat it as 16-bit.
-            if (!app->settings.use_flac) {
+            if (!hifi_rf_record && !app->settings.use_flac) {
                 if (app->settings.rf_bits_a == 12) app->settings.rf_bits_a = 16;
                 if (app->settings.rf_bits_b == 12) app->settings.rf_bits_b = 16;
             }
 
-            if (Clay_PointerOver(CLAY_ID("RfBitsABox"))) {
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("RfBitsABox"))) {
                 if (settings_cxadc_mode) {
                     gui_ui_toggle_cxadc_bit_mode(app, 0);
                 } else {
@@ -12122,7 +13792,7 @@ void gui_handle_interactions(gui_app_t *app) {
                     gui_settings_save(&app->settings);
                 }
             }
-            if (Clay_PointerOver(CLAY_ID("RfBitsBBox"))) {
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("RfBitsBBox"))) {
                 if (settings_cxadc_mode && settings_b_disabled) {
                     gui_app_set_status(app, "Single-card CXADC has no RF channel B source");
                 } else if (settings_cxadc_mode) {
@@ -12146,7 +13816,12 @@ void gui_handle_interactions(gui_app_t *app) {
                     gui_settings_save(&app->settings);
                 }
             }
-            if (Clay_PointerOver(CLAY_ID("RfTagAField")) && app->settings.auto_names_enabled) {
+            if (hifi_rf_record && Clay_PointerOver(CLAY_ID("RtlsdrHifiRfTagField"))) {
+                gui_ui_begin_text_edit(app, UI_TEXT_FIELD_RTLSDR_HIFI_RF_TAG,
+                                       CLAY_ID("RtlsdrHifiRfTagField"), 6.0f, 6.0f);
+                gui_ui_set_click_consumed();
+            }
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("RfTagAField")) && app->settings.auto_names_enabled) {
                 gui_ui_begin_text_edit(app, UI_TEXT_FIELD_RF_TAG_A, CLAY_ID("RfTagAField"), 6.0f, 6.0f);
                 gui_ui_set_click_consumed();
             }
@@ -12170,7 +13845,7 @@ void gui_handle_interactions(gui_app_t *app) {
                 gui_ui_begin_text_edit(app, UI_TEXT_FIELD_AUDIO_TAG_34, CLAY_ID("AudioTag2ch34Field"), 6.0f, 6.0f);
                 gui_ui_set_click_consumed();
             }
-            if (Clay_PointerOver(CLAY_ID("RfTagBField")) && app->settings.auto_names_enabled && !settings_b_controls_disabled) {
+            if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("RfTagBField")) && app->settings.auto_names_enabled && !settings_b_controls_disabled) {
                 gui_ui_begin_text_edit(app, UI_TEXT_FIELD_RF_TAG_B, CLAY_ID("RfTagBField"), 6.0f, 6.0f);
                 gui_ui_set_click_consumed();
             }
@@ -12285,7 +13960,6 @@ void gui_handle_interactions(gui_app_t *app) {
                  * gui_handle_interactions applies the result. Never block the
                  * render thread across the picker Activity transition. */
                 extern int android_pick_output_folder_async(void);
-                extern int android_picker_active(void);
                 if (!android_picker_active()) {
                     if (android_pick_output_folder_async()) {
                         gui_app_set_status(app, "Waiting for folder selection...");
@@ -12308,7 +13982,6 @@ void gui_handle_interactions(gui_app_t *app) {
             if (Clay_PointerOver(CLAY_ID("PlaybackFileBrowseA"))) {
 #if defined(__ANDROID__)
                 extern int android_pick_playback_file_async(int channel);
-                extern int android_picker_active(void);
                 if (!android_picker_active()) {
                     if (android_pick_playback_file_async(0)) {
                         gui_app_set_status(app, "Waiting for CH A playback file...");
@@ -12329,7 +14002,6 @@ void gui_handle_interactions(gui_app_t *app) {
             if (Clay_PointerOver(CLAY_ID("PlaybackFileBrowseB"))) {
 #if defined(__ANDROID__)
                 extern int android_pick_playback_file_async(int channel);
-                extern int android_picker_active(void);
                 if (!android_picker_active()) {
                     if (android_pick_playback_file_async(1)) {
                         gui_app_set_status(app, "Waiting for CH B playback file...");
@@ -12347,6 +14019,14 @@ void gui_handle_interactions(gui_app_t *app) {
                 gui_ui_set_click_consumed();
 #endif
             }
+#if defined(__ANDROID__)
+            if (android_picker_active() && (Clay_PointerOver(CLAY_ID("PlaybackFileClearA")) ||
+                                             Clay_PointerOver(CLAY_ID("PlaybackFileClearB")))) {
+                gui_app_set_status(app, "Wait for file selection to finish before clearing playback files");
+                gui_ui_set_click_consumed();
+                return;
+            }
+#endif
             if (Clay_PointerOver(CLAY_ID("PlaybackFileClearA"))) {
                 app->settings.playback_file_a[0] = '\0';
                 gui_settings_save(&app->settings);
@@ -12360,16 +14040,6 @@ void gui_handle_interactions(gui_app_t *app) {
             if (Clay_PointerOver(CLAY_ID("PlaybackFileClearAudio"))) {
                 app->settings.playback_audio_file[0] = '\0';
                 gui_settings_save(&app->settings);
-                gui_ui_set_click_consumed();
-            }
-            // Player link mode: Synced = shared transport, Separate = per-file
-            // transport (user request 2026-11-03). Scrub stays per-timeline in
-            // both modes (the timeline rows are per channel).
-            if (Clay_PointerOver(CLAY_ID("PlaybackLinkToggle"))) {
-                bool sep = !gui_playback_get_link_separate(app);
-                gui_playback_set_link_separate(app, sep);
-                gui_app_set_status(app, sep ? "Player link: Separate (per-file transport)"
-                                            : "Player link: Synced (shared transport)");
                 gui_ui_set_click_consumed();
             }
         }

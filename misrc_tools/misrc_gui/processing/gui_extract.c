@@ -9,6 +9,7 @@
 
 #include "gui_extract.h"
 #include "../net/gui_monitor_transport.h"
+#include "../net/gui_net.h"
 #include "../net/gui_monitor_video_server.h"
 #include "../net/gui_remote_display.h"
 #include "gui_rf_stream_marks.h"
@@ -34,13 +35,14 @@ extern atomic_int do_exit;
 
 // Buffer sizes
 #define BUFFER_READ_SIZE 65536
+#define RF_EXTRACT_INPUT_ALIGNMENT 16u
+#define RF_EXTRACT_SIMD_SAMPLES 8u
 
 // Extraction buffers (page-aligned for SSE/AVX)
 static int16_t *s_buf_a = NULL;
 static int16_t *s_buf_b = NULL;
 static uint8_t *s_buf_aux = NULL;
 static conv_function_t s_extract_fn = NULL;
-static bool s_extract_fn_ab = false;  // s_extract_fn also unpacks channel B
 static bool s_initialized = false;
 
 static bool s_b_present = true; // Runtime capability set at capture start
@@ -61,7 +63,15 @@ static gui_app_t *s_extract_app = NULL;
 // Note: s_capture_rb removed - now using app->buffers (buffer_manager)
 
 // Recording state (atomic for thread-safe access)
-static atomic_bool s_recording_enabled = false;
+enum { RECORD_PUBLISH_OPEN = 1u, RECORD_PUBLISH_ACTIVE = 2u,
+       RECORD_PUBLISH_DRAIN = 4u, RECORD_PUBLISH_BOUNDED = 8u };
+/* Upper bits identify the recording session. A publisher preempted before
+ * taking ownership cannot resume into a later session. */
+static atomic_uint s_record_publish_state;
+static atomic_flag s_record_cursor_guard = ATOMIC_FLAG_INIT;
+static uint64_t s_record_start_byte;
+static atomic_uint_fast64_t s_record_stop_byte;
+static atomic_bool s_record_drain_failed;
 static atomic_bool s_use_flac = false;
 static atomic_uchar s_rf_bits_a = 16;
 static atomic_uchar s_rf_bits_b = 16;
@@ -71,11 +81,18 @@ static atomic_uchar s_rf_bits_b = 16;
 static atomic_bool s_direct_channel_a = false;
 static atomic_bool s_direct_channel_b = false;
 
-// Extraction-thread-only: whether the previous iteration was inside an open
-// record gate, and the capture-buffer drop count it had seen (so only drops
-// that happen while recording are reported against the recording).
-static bool s_record_gate_seen = false;
-static uint32_t s_capture_drops_seen = 0;
+static void record_cursor_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&s_record_cursor_guard, memory_order_acquire))
+        thrd_sleep_ms(1);
+}
+
+static void record_cursor_unlock(void) {
+    atomic_flag_clear_explicit(&s_record_cursor_guard, memory_order_release);
+}
+
+static uint64_t record_source_tail(const gui_app_t *app) {
+    return atomic_load(&app->buffers.stats[BUF_CAPTURE_RF].bytes_written);
+}
 
 static conv_16to8_t s_conv_16to8 = NULL;
 static conv_16to32_t s_conv_16to8to32 = NULL;
@@ -96,7 +113,7 @@ static bool s_events_initialized = false;
 #define RF_STAMP_CAPACITY 8192u
 typedef struct { gui_rf_block_info_t info[2]; size_t counts[2]; } rf_input_stamp_t;
 static rf_input_stamp_t s_rf_stamps[RF_STAMP_CAPACITY];
-static atomic_uint_fast64_t s_stamp_write, s_stamp_read;
+static atomic_uint_fast64_t s_stamp_write, s_stamp_read, s_stamp_forwarded;
 static bool s_tagged_input;
 bool gui_extract_stamp_playback(const gui_rf_block_info_t info[2], const size_t counts[2]) {
     uint64_t write = atomic_load_explicit(&s_stamp_write, memory_order_relaxed);
@@ -122,10 +139,20 @@ static bool read_rf_stamp(rf_input_stamp_t *stamp) {
 typedef struct { gui_rf_block_info_t info; size_t count; } rf_channel_stamp_t;
 static rf_channel_stamp_t s_channel_stamps[2][RF_STAMP_CAPACITY];
 static atomic_uint_fast64_t s_channel_stamp_write[2], s_channel_stamp_read[2];
+
+uint64_t gui_extract_playback_stamps_written(int channel) {
+    return channel < 0 ? atomic_load(&s_stamp_write) : atomic_load(&s_channel_stamp_write[channel]);
+}
+
+uint64_t gui_extract_playback_stamps_forwarded(int channel) {
+    /* Independent consumers retire their stamp after forwarding; the paired
+     * consumer releases its stamp early, so publish its RF boundary separately. */
+    return channel < 0 ? atomic_load(&s_stamp_forwarded) : atomic_load(&s_channel_stamp_read[channel]);
+}
 bool gui_extract_stamp_playback_channel(int channel,
                                         const gui_rf_block_info_t *info,
                                         size_t count) {
-    if (channel < 0 || channel > 1 || !info) return false;
+    if (channel < 0 || channel > 1 || !info || !count || count > BUFFER_READ_SIZE) return false;
     uint64_t write = atomic_load_explicit(&s_channel_stamp_write[channel],
                                           memory_order_relaxed);
     uint64_t read = atomic_load_explicit(&s_channel_stamp_read[channel],
@@ -138,14 +165,12 @@ bool gui_extract_stamp_playback_channel(int channel,
                           memory_order_release);
     return true;
 }
-static bool read_rf_stamp_channel(int channel, rf_channel_stamp_t *stamp) {
+static bool peek_rf_stamp_channel(int channel, rf_channel_stamp_t *stamp) {
     uint64_t read = atomic_load_explicit(&s_channel_stamp_read[channel],
                                          memory_order_relaxed);
     if (read == atomic_load_explicit(&s_channel_stamp_write[channel],
                                      memory_order_acquire)) return false;
     *stamp = s_channel_stamps[channel][read % RF_STAMP_CAPACITY];
-    atomic_store_explicit(&s_channel_stamp_read[channel], read+1,
-                          memory_order_release);
     return true;
 }
 static gui_rf_stream_marks_t *s_rf_marks;
@@ -182,6 +207,7 @@ void gui_extract_prepare_stream(gui_app_t *app) {
     bufmgr_reset(&app->buffers,BUF_CAPTURE_RF);
     bufmgr_reset(&app->buffers,BUF_DISPLAY);
     atomic_store(&s_stamp_write,0); atomic_store(&s_stamp_read,0);
+    atomic_store(&s_stamp_forwarded,0);
     for (int ch = 0; ch < 2; ++ch) {
         atomic_store(&s_channel_stamp_write[ch], 0);
         atomic_store(&s_channel_stamp_read[ch], 0);
@@ -203,6 +229,8 @@ void gui_extract_prepare_stream(gui_app_t *app) {
     // (playback commit/detector raises a direct-domain 16-bit channel to 4096).
     atomic_store(&app->rf_display_full_scale[0],2048);
     atomic_store(&app->rf_display_full_scale[1],2048);
+    atomic_store(&app->rf_clip_rail_clamped[0],false);
+    atomic_store(&app->rf_clip_rail_clamped[1],false);
     // No extraction producer is running here. Clear pressure from the prior
     // session so a new capture does not inherit its frozen-preview state.
     const gui_rf_block_info_t empty_info[2] = {{0}};
@@ -228,9 +256,12 @@ static void independent_channel_stats(gui_app_t *app, int channel,
     // level-autostop helpers normalize against 2048), so native-domain peaks
     // are rescaled into that container for the meters only.
     float meter_scale = 2048.0f / (float)full_scale;
+    // A PASS-clamped playback source: the rail is the clamp, not a clip.
+    const bool count_clips = !atomic_load(&app->rf_clip_rail_clamped[channel == 1 ? 1 : 0]);
     for (size_t i = 0; i < num_samples; i++) {
         int16_t v = samples[i];
-        if (v >= clip_hi) clip_pos++;
+        if (!count_clips) {
+        } else if (v >= clip_hi) clip_pos++;
         else if (v <= clip_lo) clip_neg++;
         if (i < peak_samples) {
             if (v > 0 && (uint16_t)v > peak_pos) peak_pos = (uint16_t)v;
@@ -263,7 +294,6 @@ static void independent_channel_stats(gui_app_t *app, int channel,
 // playback - the Record control is the pause toggle there).
 static int extraction_thread_independent(void *ctx) {
     gui_app_t *app = (gui_app_t *)ctx;
-    const size_t read_bytes = BUFFER_READ_SIZE * sizeof(int16_t);
     uint32_t frame_count = 0;
 
     fprintf(stderr, "[EXTRACT] Independent mixed-rate playback extraction started\n");
@@ -276,18 +306,15 @@ static int extraction_thread_independent(void *ctx) {
         for (int ch = 0; ch < 2; ++ch) {
             buffer_id_t rf_id = ch ? BUF_CAPTURE_RF_B : BUF_CAPTURE_RF_A;
             buffer_id_t disp_id = ch ? BUF_DISPLAY_B : BUF_DISPLAY_A;
-            void *buf = bufmgr_read_begin(&s_extract_app->buffers, rf_id,
-                                          read_bytes, 10);
+            rf_channel_stamp_t stamp;
+            if (!peek_rf_stamp_channel(ch, &stamp)) continue;
+            // Mixed-rate batches and the last batch can be shorter than the
+            // nominal block. Read the exact FIFO span owned by this stamp.
+            size_t count = stamp.count;
+            size_t read_bytes = count * sizeof(int16_t);
+            void *buf = bufmgr_read_begin(&s_extract_app->buffers, rf_id, read_bytes, 10);
             if (!buf) continue;
             any_data = true;
-
-            rf_channel_stamp_t stamp = {0};
-            bool preview_safe = read_rf_stamp_channel(ch, &stamp);
-            size_t count = preview_safe ? stamp.count : 0;
-            if (!preview_safe) {
-                stamp.info.discontinuity = true;
-                count = 0;
-            }
 
             const int16_t *samples = (const int16_t *)buf;
 
@@ -327,6 +354,7 @@ static int extraction_thread_independent(void *ctx) {
             }
 
             bufmgr_read_end(&s_extract_app->buffers, rf_id, read_bytes);
+            atomic_fetch_add_explicit(&s_channel_stamp_read[ch], 1, memory_order_release);
         }
 
         if (!any_data) {
@@ -346,19 +374,30 @@ static int extraction_thread_independent(void *ctx) {
     return 0;
 }
 
+enum { CLIENT_RF_DISCARD_IDLE, CLIENT_RF_DISCARD_REQUESTED, CLIENT_RF_DISCARD_DONE };
+
+bool gui_extract_discard_client_rf(gui_app_t *app) {
+    int state = CLIENT_RF_DISCARD_IDLE;
+    if (atomic_compare_exchange_strong(&app->net_rf_client_discard_state, &state,
+                                       CLIENT_RF_DISCARD_REQUESTED) || state != CLIENT_RF_DISCARD_DONE)
+        return false;
+    atomic_store(&app->net_rf_client_discard_state, CLIENT_RF_DISCARD_IDLE);
+    return true;
+}
+
 // Extraction thread - runs continuously from capture start to stop
 // Always updates display/stats, conditionally writes to record ringbuffers
 static int extraction_thread(void *ctx) {
     (void)ctx;
-    size_t read_size = BUFFER_READ_SIZE * 4;  // 4 bytes per sample pair
+    const bool rtl_input = atomic_load(&s_extract_app->rf_source_is_rtlsdr);
     size_t clip[2] = {0, 0};
     uint16_t peak[2] = {0, 0};
     uint32_t frame_count = 0;
     uint64_t source_offset = 0;
     bool have_mapping = false, previous_swap = false, previous_b = false;
     thrd_set_priority(THRD_PRIORITY_CRITICAL);
-    /* Best-effort I/O level 0: this thread writes the record spill file when
-     * the writers fall behind. */
+    /* GDH: best-effort I/O level 0 -- this thread writes the record spill
+     * file when the writers fall behind. */
     thrd_set_io_priority(THRD_IOPRIO(THRD_IOPRIO_CLASS_BE, 0));
 
     fprintf(stderr, "[EXTRACT] Continuous extraction thread started\n");
@@ -368,13 +407,59 @@ static int extraction_thread(void *ctx) {
         if (atomic_load(&s_extract_stop_requested) || atomic_load(&do_exit)) {
             break;
         }
+        unsigned pending = atomic_load(&s_record_publish_state);
+        uint64_t stop_byte = atomic_load(&s_record_stop_byte);
+        if ((pending & RECORD_PUBLISH_DRAIN) && source_offset * sizeof(uint32_t) >= stop_byte) {
+            atomic_fetch_and(&s_record_publish_state, ~RECORD_PUBLISH_DRAIN);
+            pending &= ~RECORD_PUBLISH_DRAIN;
+        }
+        if (!(pending & RECORD_PUBLISH_DRAIN) &&
+            atomic_load(&s_extract_app->net_rf_client_discard_state) == CLIENT_RF_DISCARD_REQUESTED) {
+            // The producer is paused. Only this consumer may advance head,
+            // after any block already in extraction has finished publishing.
+            buffer_manager_t *buffers = &s_extract_app->buffers;
+            size_t stale = bufmgr_fill_level(buffers, BUF_CAPTURE_RF);
+            if (stale) bufmgr_read_end(buffers, BUF_CAPTURE_RF, stale);
+            source_offset += stale / sizeof(uint32_t);
+            // A short tail can leave the next block misaligned for the SIMD
+            // extractor. Rewind the empty ring, retaining the byte counters
+            // used to match RF metadata to the logical stream position.
+            ringbuffer_t *rf = &buffers->buffers[BUF_CAPTURE_RF];
+            atomic_store(&rf->head, 0);
+            atomic_store(&rf->tail, 0);
+            atomic_store(&s_extract_app->net_rf_client_discard_state, CLIENT_RF_DISCARD_DONE);
+        }
         const int16_t *mapped_a = NULL;
         const int16_t *mapped_b = NULL;
         bool recording_enabled = false;
         uint32_t ui_stride = 1;
 
-        // Try to read from capture ringbuffer via buffer manager
-        void *buf = bufmgr_read_begin(&s_extract_app->buffers, BUF_CAPTURE_RF, read_size, 20);
+        const uint64_t block_start = source_offset * sizeof(uint32_t);
+        // A short final block is only peeked for recording. Preview will
+        // consume it with the next full, aligned block in its own timeline.
+        const bool tail_only = (pending & RECORD_PUBLISH_DRAIN) &&
+            stop_byte - block_start < BUFFER_READ_SIZE * sizeof(uint32_t);
+        size_t sample_count = BUFFER_READ_SIZE;
+        if (tail_only) {
+            sample_count = (size_t)(stop_byte - block_start) / sizeof(uint32_t);
+        } else if (rtl_input) {
+            // USB can return a partial transfer. Consume complete I/Q pairs
+            // immediately so a short read doesn't add silence to recordings.
+            buffer_manager_t *buffers = &s_extract_app->buffers;
+            size_t available = bufmgr_fill_level(buffers, BUF_CAPTURE_RF);
+            if (!available) {
+                if (buffers->events_initialized[BUF_CAPTURE_RF])
+                    bufmgr_wait_data(buffers, BUF_CAPTURE_RF, 20);
+                else
+                    thrd_sleep_ms(1);
+                available = bufmgr_fill_level(buffers, BUF_CAPTURE_RF);
+            }
+            size_t available_pairs = available / sizeof(uint32_t);
+            if (available_pairs < sample_count) sample_count = available_pairs;
+        }
+        size_t read_size = sample_count * sizeof(uint32_t);
+        void *buf = read_size ? bufmgr_read_begin(&s_extract_app->buffers, BUF_CAPTURE_RF,
+                                                  read_size, rtl_input ? 0 : 20) : NULL;
         if (!buf) {
             // No data available yet - check if we should exit
             if (!s_extract_app || !s_extract_app->is_capturing) {
@@ -384,10 +469,25 @@ static int extraction_thread(void *ctx) {
             continue;
         }
 
+        bool rtl_unaligned = false;
+        if (rtl_input && !tail_only) {
+            size_t misalignment = (uintptr_t)buf % RF_EXTRACT_INPUT_ALIGNMENT;
+            rtl_unaligned = misalignment != 0;
+            if (rtl_unaligned) {
+                // A short completion may leave the next FIFO read unaligned.
+                // Consume only the scalar prefix so the bulk path realigns.
+                size_t prefix = (RF_EXTRACT_INPUT_ALIGNMENT - misalignment) / sizeof(uint32_t);
+                if (prefix < sample_count) sample_count = prefix;
+                read_size = sample_count * sizeof(uint32_t);
+            }
+        }
+        const size_t sample_bytes = sample_count * sizeof(int16_t);
         rf_input_stamp_t stamp = {0};
         bool preview_safe;
         bool block_has_b = s_extract_app->capture_has_channel_b;
-        if (s_tagged_input) {
+        if (tail_only) {
+            preview_safe = false;
+        } else if (s_tagged_input) {
             preview_safe = read_rf_stamp(&stamp);
             if (preview_safe) block_has_b = stamp.counts[1] != 0;
         } else {
@@ -396,30 +496,29 @@ static int extraction_thread(void *ctx) {
             // no metadata, preserve capture capability for raw recording.
             if (stamp.info[0].sample_rate_hz || stamp.info[1].sample_rate_hz)
                 block_has_b = stamp.info[1].sample_rate_hz != 0;
-            stamp.counts[0] = stamp.counts[1] = BUFFER_READ_SIZE;
+            stamp.counts[0] = stamp.counts[1] = sample_count;
         }
         if (!preview_safe) {
             stamp.counts[0] = stamp.counts[1] = 0;
             stamp.info[0].discontinuity = stamp.info[1].discontinuity = true;
         }
         // Extract samples (always - this is the core work)
-        // Channel B can join or leave mid-run (RF B toggled on a connected
-        // two-card CXADC rig, upstream dual-ADC auto-detection on the first
-        // stream_id=1 callback), so follow the flag with the unpack function.
-        // The upstream backend always unpacks A+B. An A-only function never
-        // fills s_buf_b, so B is present only when the function unpacks it.
         // Prefer known per-block presence over the producer's newest flag, but
         // preview-only metadata failures must not silence the recorded B data.
-        bool want_ab = s_extract_app &&
-                       (block_has_b || s_extract_app->capture_has_channel_b ||
-                        s_extract_app->capture_backend_upstream);
-        if (want_ab != s_extract_fn_ab) {
-            s_extract_fn = get_conv_function(0, 0, 0, 0, (void*)1, want_ab ? (void*)1 : NULL);
-            s_extract_fn_ab = want_ab;
+        s_b_present = block_has_b;
+        if (tail_only) {
+            size_t tail_clip[2] = {0};
+            extract_AB_C(buf, sample_count, tail_clip, s_buf_aux, s_buf_a, s_buf_b, peak);
+        } else if (rtl_input) {
+            size_t bulk = rtl_unaligned ? 0 : sample_count - sample_count % RF_EXTRACT_SIMD_SAMPLES;
+            if (bulk) s_extract_fn(buf, bulk, clip, s_buf_aux, s_buf_a, s_buf_b, peak);
+            if (bulk < sample_count) {
+                extract_AB_C((uint32_t *)buf + bulk, sample_count - bulk, clip,
+                             s_buf_aux + bulk, s_buf_a + bulk, s_buf_b + bulk, peak);
+            }
+        } else {
+            s_extract_fn(buf, sample_count, clip, s_buf_aux, s_buf_a, s_buf_b, peak);
         }
-        s_b_present = s_extract_fn_ab && block_has_b;
-        s_extract_fn((uint32_t*)buf, BUFFER_READ_SIZE, clip, s_buf_aux, s_buf_a, s_buf_b, peak);
-
 
         // Gated packed-word forensics (MISRC_DEBUG): immediately after the
         // extraction, compare any rail-valued OUTPUT against its SOURCE word
@@ -429,7 +528,7 @@ static int extraction_thread(void *ctx) {
             static int s_pack_left = 5;
             if (s_pack_left > 0) {
                 int found = 0;
-                for (size_t i = 0; i < BUFFER_READ_SIZE && found < 4; i++) {
+                for (size_t i = 0; i < sample_count && found < 4; i++) {
                     if (s_buf_a[i] >= 2047 || s_buf_a[i] <= -2048) {
                         if (found == 0) s_pack_left--;
                         uint32_t w = ((const uint32_t *)buf)[i];
@@ -446,28 +545,27 @@ static int extraction_thread(void *ctx) {
             }
         }
 
-        if (!s_b_present && s_extract_fn_ab) {
-            // Prevent stale/uninitialized data from driving CH-B meters/display.
-            // An A-only function never writes s_buf_b, and mapped_b stays NULL.
-            memset(s_buf_b, 0, BUFFER_READ_SIZE * sizeof(int16_t));
+        if (!s_b_present) {
+            // Prevent stale/uninitialized data from driving CH-B meters/display
+            memset(s_buf_b, 0, sample_bytes);
         }
         bool swap_channels = false;
-        if (s_extract_app) {
+        if (s_extract_app && !s_tagged_input) {
             swap_channels = s_extract_app->is_recording
                             ? s_extract_app->capture_mode_runtime_misrc
                             : s_extract_app->user_capture_mode_misrc;
             // Hardware-variant override: some MISRC V1.5/V2.5 setups have the
             // analog channels wired opposite to the default MISRC mapping.
             // In that case, invert MISRC swap behavior so GUI/record channels
-            // match the physical A/B inputs. Read from the main-thread flag,
-            // not the settings field: on a net client the settings struct is
-            // swapped for the server's copy during the UI pass, and the flag
-            // is what the server's snapshot says either way.
+            // match the physical A/B inputs.
             if (swap_channels && s_extract_app->capture_ab_swap_invert) {
                 swap_channels = false;
             }
         }
-        bool mapping_gap = have_mapping && (previous_swap != swap_channels || previous_b != s_b_present);
+        // Playback stamps already identify each file's absence and timeline
+        // gaps. Ending B must not flush its buffered tail or reset playing A.
+        bool mapping_gap = !s_tagged_input && have_mapping &&
+                           (previous_swap != swap_channels || previous_b != s_b_present);
         have_mapping = true; previous_swap = swap_channels; previous_b = s_b_present;
         if (s_b_present && swap_channels) {
             mapped_a = s_buf_b;
@@ -478,80 +576,100 @@ static int extraction_thread(void *ctx) {
         }
 
         // Mark capture buffer as consumed via buffer manager
-        bufmgr_read_end(&s_extract_app->buffers, BUF_CAPTURE_RF, read_size);
-        frame_count++;
-        recording_enabled = atomic_load(&s_recording_enabled);
-        // Record: int16 blocks into each channel's ordered record FIFO
-        // (record ring first, local spill for overflow; gui_record_fifo.h).
-        // The writer threads handle RF bit depth conversion and optional
-        // soxr resampling. Nothing in here may wait or touch the output
-        // filesystem: this thread must keep pace with the card.
+        if (!tail_only) {
+            bufmgr_read_end(&s_extract_app->buffers, BUF_CAPTURE_RF, read_size);
+            frame_count++;
+        }
+        record_cursor_lock();
+        unsigned record_state = atomic_load(&s_record_publish_state);
+        const bool bounded = (record_state & RECORD_PUBLISH_BOUNDED) != 0;
+        uint64_t begin = block_start, end = block_start + read_size;
+        const bool draining = (record_state & RECORD_PUBLISH_DRAIN) != 0;
+        const uint64_t limit = atomic_load(&s_record_stop_byte);
+        if (bounded && (record_state & RECORD_PUBLISH_OPEN)) {
+            // Ring availability precedes the producer's absolute cursor
+            // update. Do not admit a block ahead of the published cursor.
+            while (record_source_tail(s_extract_app) < end && !atomic_load(&do_exit))
+                thrd_sleep_ms(1);
+        }
+        if (bounded && begin < s_record_start_byte) begin = s_record_start_byte;
+        if (draining && end > limit) end = limit;
+        const bool drained = draining && end == limit;
+        recording_enabled = end > begin && (record_state & (RECORD_PUBLISH_OPEN | RECORD_PUBLISH_DRAIN)) &&
+            atomic_compare_exchange_strong(&s_record_publish_state, &record_state,
+                                           record_state | RECORD_PUBLISH_ACTIVE);
+        record_cursor_unlock();
+        // Conditionally write to record buffers via buffer manager
+        // Note: we always write raw int16 blocks to BUF_RECORD_A/B.
+        // The writer threads (FLAC/RAW) handle RF bit depth conversion and optional soxr resampling.
         if (recording_enabled) {
-            bool dropped = false;
-            if (gui_record_producer_enter()) {
-                // Capture-buffer drops since the last iteration are real
-                // gaps in the RF: report them against the recording.
-                uint32_t cap_drops = atomic_load(&s_extract_app->buffers.stats[BUF_CAPTURE_RF].write_drops);
-                if (!s_record_gate_seen) {
-                    s_record_gate_seen = true;
-                    s_capture_drops_seen = cap_drops;
-                } else if (cap_drops != s_capture_drops_seen) {
-                    if (cap_drops > s_capture_drops_seen) {
-                        gui_record_note_capture_drops(s_extract_app,
-                                                      cap_drops - s_capture_drops_seen, frame_count);
-                    }
-                    s_capture_drops_seen = cap_drops;
+            char disk_guard_msg[640] = {0};
+            if (gui_record_check_disk_space_guard(s_extract_app, frame_count,
+                                                  disk_guard_msg, sizeof(disk_guard_msg))) {
+                unsigned prior = atomic_fetch_and(&s_record_publish_state,
+                                                  ~(RECORD_PUBLISH_OPEN | RECORD_PUBLISH_DRAIN));
+                if (prior & RECORD_PUBLISH_DRAIN) atomic_store(&s_record_drain_failed, true);
+                recording_enabled = false;
+                if (!atomic_load(&s_extract_app->dropout_stop_requested)) {
+                    atomic_store(&s_extract_app->dropout_stop_reason, GUI_DROPOUT_DISK_SPACE);
+                    atomic_store(&s_extract_app->dropout_stop_requested, true);
                 }
-
-                char disk_guard_msg[640] = {0};
-                if (gui_record_check_disk_space_guard(s_extract_app, frame_count,
-                                                      disk_guard_msg, sizeof(disk_guard_msg))) {
-                    atomic_store(&s_recording_enabled, false);
-                    recording_enabled = false;
-                    if (!atomic_load(&s_extract_app->dropout_stop_requested)) {
-                        atomic_store(&s_extract_app->dropout_stop_reason, GUI_DROPOUT_DISK_SPACE);
-                        atomic_store(&s_extract_app->dropout_stop_requested, true);
-                    }
-                    if (misrc_debug_enabled() && disk_guard_msg[0]) {
-                        fprintf(stderr, "[EXTRACT] %s", disk_guard_msg);
-                        fputc('\n', stderr);
-                    }
-                } else {
-                    size_t block_bytes = BUFFER_READ_SIZE * sizeof(int16_t);
-                    // A channel the recording does not include has no FIFO
-                    // (push returns IDLE), so the session's latched channel
-                    // choice decides, never the live settings. Direct native
-                    // channels are recorded by the CXADC capture-side tap;
-                    // skipping them keeps one producer per record FIFO.
-                    if (!atomic_load(&s_direct_channel_a) &&
-                        gui_record_push(0, mapped_a, block_bytes, frame_count) == GUI_RECORD_PUSH_DROPPED) {
-                        dropped = true;
-                    }
-                    if (s_b_present && mapped_b && !atomic_load(&s_direct_channel_b) &&
-                        gui_record_push(1, mapped_b, block_bytes, frame_count) == GUI_RECORD_PUSH_DROPPED) {
-                        dropped = true;
-                    }
+                if (misrc_debug_enabled() && disk_guard_msg[0]) {
+                    fprintf(stderr, "[EXTRACT] %s", disk_guard_msg);
+                    fputc('\n', stderr);
                 }
             } else {
-                s_record_gate_seen = false;
-            }
-            // Always leave, before any exit path: gui_record_stop waits for
-            // the gate to go idle.
-            gui_record_producer_leave();
+                // Direct native channels are recorded by the capture-side
+                // tap; skip their record writes so each record ringbuffer
+                // has exactly one producer.
+                bool want_a = s_extract_app->settings.capture_a &&
+                              !atomic_load(&s_direct_channel_a);
+                bool want_b = s_b_present && s_extract_app->settings.capture_b &&
+                              !atomic_load(&s_direct_channel_b);
+                bool drop_a = false, drop_b = false;
+                const bool wanted[2] = {want_a, want_b};
+                const bool record_swap = bounded && s_b_present &&
+                    s_extract_app->capture_mode_runtime_misrc && !s_extract_app->capture_ab_swap_invert;
+                const int16_t *samples[2] = {
+                    bounded ? (record_swap ? s_buf_b : s_buf_a) : mapped_a,
+                    bounded ? (record_swap ? s_buf_a : s_buf_b) : mapped_b
+                };
+                const size_t record_offset = (size_t)(begin - block_start) / sizeof(uint32_t);
+                const size_t record_bytes = (size_t)(end - begin) / sizeof(uint32_t) * sizeof(int16_t);
+                bool *dropped[2] = {&drop_a, &drop_b};
+                for (int channel = 0; channel < 2; ++channel) {
+                    if (!wanted[channel]) continue;
+                    char spill_error[256] = {0};
+                    if (gui_record_push_converted(s_extract_app, channel, samples[channel] + record_offset,
+                                                  record_bytes, frame_count, spill_error,
+                                                  sizeof(spill_error))) continue;
+                    *dropped[channel] = true;
+                    char drop_msg[384];
+                    snprintf(drop_msg, sizeof(drop_msg),
+                             "Record data loss on channel %c at extract_frame=%u (spill enqueue failed%s%s)",
+                             channel ? 'B' : 'A', frame_count,
+                             spill_error[0] ? ": " : "", spill_error);
+                    gui_record_log_capture_event(s_extract_app, "ERROR", drop_msg,
+                                                 GUI_ERROR_CLASS_SYSTEM, 1);
+                    if (misrc_debug_enabled()) fprintf(stderr, "%s\n", drop_msg);
+                }
 
-            // The FIFO has already logged and counted the loss.
-            if (dropped &&
-                s_extract_app->settings.stop_on_dropout &&
-                !atomic_load(&s_extract_app->dropout_stop_requested)) {
-                atomic_store(&s_extract_app->dropout_stop_reason, GUI_DROPOUT_BACKPRESSURE);
-                atomic_store(&s_extract_app->dropout_stop_requested, true);
+                if ((drop_a || drop_b) &&
+                    s_extract_app->settings.stop_on_dropout &&
+                    !atomic_load(&s_extract_app->dropout_stop_requested)) {
+                    atomic_store(&s_extract_app->dropout_stop_reason, GUI_DROPOUT_BACKPRESSURE);
+                    atomic_store(&s_extract_app->dropout_stop_requested, true);
+                }
+                if ((drop_a || drop_b) && atomic_load(&do_exit)) {
+                    atomic_fetch_and(&s_record_publish_state, ~RECORD_PUBLISH_ACTIVE);
+                    goto exit_thread;
+                }
             }
-            if (dropped && atomic_load(&do_exit)) {
-                goto exit_thread;
-            }
-        } else {
-            s_record_gate_seen = false;
+            atomic_fetch_and(&s_record_publish_state, ~(RECORD_PUBLISH_ACTIVE | (drained ? RECORD_PUBLISH_DRAIN : 0u)));
+        } else if (drained) {
+            atomic_fetch_and(&s_record_publish_state, ~RECORD_PUBLISH_DRAIN);
         }
+        if (tail_only) continue;
 
         if (recording_enabled) {
             bool record_a = s_extract_app->settings.capture_a;
@@ -595,7 +713,7 @@ static int extraction_thread(void *ctx) {
             uint64_t now=get_time_ms();
             if(now-last_preview_ms>=100u){
                 last_preview_ms=now;
-                gui_rd_capture(mapped_a,mapped_b,BUFFER_READ_SIZE,
+                gui_rd_capture(mapped_a,mapped_b,sample_count,
                     atomic_load(&s_extract_app->sample_rate),(uint32_t)frame_count);
             }
         }
@@ -610,19 +728,21 @@ static int extraction_thread(void *ctx) {
          * Keep all other modes, including legacy headless Server, unchanged. */
         if ((frame_count % ui_stride) == 0 &&
             !(s_extract_app->headless_server && gui_monitor_server_active())) {
-            size_t display_frame_size = BUFFER_READ_SIZE * sizeof(int16_t) * 2;
+            const size_t display_channel_size = BUFFER_READ_SIZE * sizeof(int16_t);
+            const size_t display_frame_size = display_channel_size * 2;
             uint8_t *display_buf = bufmgr_write_begin(&s_extract_app->buffers, BUF_DISPLAY,
-                                                    display_frame_size, NULL);
+                                                     display_frame_size, NULL);
             if (display_buf) {
-                    memcpy(display_buf, mapped_a, BUFFER_READ_SIZE * sizeof(int16_t));
-
+                uint8_t *display_b = display_buf + display_channel_size;
+                memcpy(display_buf, mapped_a, sample_bytes);
+                if (sample_bytes < display_channel_size)
+                    memset(display_buf + sample_bytes, 0, display_channel_size - sample_bytes);
                 if (mapped_b) {
-                    memcpy(display_buf + BUFFER_READ_SIZE * sizeof(int16_t),
-                    mapped_b, BUFFER_READ_SIZE * sizeof(int16_t));
+                    memcpy(display_b, mapped_b, sample_bytes);
+                    if (sample_bytes < display_channel_size)
+                        memset(display_b + sample_bytes, 0, display_channel_size - sample_bytes);
                 } else {
-                    memset(display_buf + BUFFER_READ_SIZE * sizeof(int16_t),
-                    0,
-                    BUFFER_READ_SIZE * sizeof(int16_t));
+                    memset(display_b, 0, display_channel_size);
                 }
 
                 bufmgr_write_end(&s_extract_app->buffers, BUF_DISPLAY, display_frame_size);
@@ -643,17 +763,19 @@ static int extraction_thread(void *ctx) {
         if (!s_extract_app->headless_server)
             gui_video_submit_rf(s_extract_app, mapped_a, mapped_b, stamp.counts[0], stamp.counts[1],
                                   stamp.info, atomic_load(&s_extract_app->rf_preview_input_supported));
+        if (s_tagged_input && preview_safe)
+            atomic_store_explicit(&s_stamp_forwarded, atomic_load_explicit(&s_stamp_read, memory_order_relaxed),
+                                  memory_order_release);
         /* Continuous, bounded headless video input. Capture/record never wait
          * for a decoder, H.264 encoder, or slow monitor connection. */
         if(gui_monitor_server_active())
             gui_monitor_video_server_capture(mapped_a,mapped_b,
                 stamp.counts[0],stamp.counts[1],stamp.info,
                 atomic_load(&s_extract_app->rf_preview_input_supported));
-        source_offset += BUFFER_READ_SIZE;
+        source_offset += sample_count;
         // Update expensive UI stats at the same dynamic stride used for display.
         if ((frame_count % ui_stride) == 0) {
-            //gui_extract_update_stats(s_extract_app, s_buf_a, s_buf_b, BUFFER_READ_SIZE);
-            gui_extract_update_stats(s_extract_app, mapped_a, mapped_b, BUFFER_READ_SIZE);
+            gui_extract_update_stats(s_extract_app, mapped_a, mapped_b, sample_count);
         }
 
         // Gated diagnostics (~2 s): the live peak/clip counters exactly as
@@ -673,10 +795,10 @@ static int extraction_thread(void *ctx) {
         }
 
         // Sample counters always updated (cheap atomic ops)
-        atomic_fetch_add(&s_extract_app->total_samples, BUFFER_READ_SIZE);
-        atomic_fetch_add(&s_extract_app->samples_a, BUFFER_READ_SIZE);
+        atomic_fetch_add(&s_extract_app->total_samples, sample_count);
+        atomic_fetch_add(&s_extract_app->samples_a, sample_count);
         if (s_b_present) {
-        atomic_fetch_add(&s_extract_app->samples_b, BUFFER_READ_SIZE);
+            atomic_fetch_add(&s_extract_app->samples_b, sample_count);
         }
 
         // Periodic buffer stats logging
@@ -689,6 +811,12 @@ static int extraction_thread(void *ctx) {
     }
 
 exit_thread:
+    record_cursor_lock();
+    if (atomic_load(&s_record_publish_state) & RECORD_PUBLISH_DRAIN)
+        atomic_store(&s_record_drain_failed, true);
+    atomic_fetch_and(&s_record_publish_state, ~(RECORD_PUBLISH_DRAIN | RECORD_PUBLISH_ACTIVE));
+    atomic_store(&s_extract_stop_requested, true);
+    record_cursor_unlock();
     fprintf(stderr, "[EXTRACT] Continuous extraction thread exiting\n"); 
     return 0;
 }
@@ -799,7 +927,6 @@ static int extract_start_internal(gui_app_t *app, bool tagged) {
     s_b_present = (app && app->capture_has_channel_b);
     bool use_ab_fn = s_b_present || upstream;
     s_extract_fn = get_conv_function(0, 0, 0, 0, (void*)1, use_ab_fn ? (void*)1 : NULL);
-    s_extract_fn_ab = use_ab_fn;
     if (!s_b_present && misrc_debug_enabled()) {
         fprintf(stderr, "[EXTRACT] Runtime A-only extraction enabled (upstream=%d)\n", upstream);
     }
@@ -809,14 +936,16 @@ static int extract_start_internal(gui_app_t *app, bool tagged) {
     s_tagged_input = tagged;
     atomic_store(&s_stamp_write, 0);
     atomic_store(&s_stamp_read, 0);
+    atomic_store(&s_stamp_forwarded, 0);
     for (int ch = 0; ch < 2; ++ch) {
         atomic_store(&s_channel_stamp_write[ch], 0);
         atomic_store(&s_channel_stamp_read[ch], 0);
     }
 
-    atomic_store(&s_recording_enabled, false);
+    atomic_store(&s_record_publish_state, 0);
     atomic_store(&s_use_flac, false);
     atomic_store(&s_extract_stop_requested, false);
+    atomic_store(&app->net_rf_client_discard_state, CLIENT_RF_DISCARD_IDLE);
 
     // Ensure buffers are initialized in buffer manager
     if (bufmgr_ensure_init(&app->buffers, BUF_CAPTURE_RF) < 0) {
@@ -850,8 +979,11 @@ void gui_extract_stop(void) {
         return;
     }
 
-    // Disable recording first
-    atomic_store(&s_recording_enabled, false);
+    // Let a requested recording Stop publish the committed tail first.
+    if (atomic_load(&s_record_publish_state) & RECORD_PUBLISH_DRAIN)
+        (void)gui_extract_wait_recording_idle();
+    // Disable new record publications before joining the extraction thread.
+    atomic_fetch_and(&s_record_publish_state, ~RECORD_PUBLISH_OPEN);
     // Stop also works during startup failure, when is_capturing is still true,
     // and with a producer that continuously keeps the input FIFO nonempty.
     atomic_store(&s_extract_stop_requested, true);
@@ -871,14 +1003,59 @@ bool gui_extract_is_running(void) {
 // Note: Record ringbuffers now accessed via app->buffers (buffer_manager)
 // Use BUF_RECORD_A and BUF_RECORD_B with bufmgr_read_begin/bufmgr_read_end
 
+void gui_extract_disable_recording(void) {
+    atomic_fetch_and(&s_record_publish_state, ~RECORD_PUBLISH_OPEN);
+}
+
+void gui_extract_request_record_stop(void) {
+    record_cursor_lock();
+    unsigned state = atomic_load(&s_record_publish_state);
+    if ((state & (RECORD_PUBLISH_OPEN | RECORD_PUBLISH_BOUNDED)) ==
+                 (RECORD_PUBLISH_OPEN | RECORD_PUBLISH_BOUNDED)) {
+        if (atomic_load(&s_extract_stop_requested)) {
+            atomic_store(&s_record_drain_failed, true);
+        } else {
+            atomic_store(&s_record_stop_byte, record_source_tail(s_extract_app));
+            atomic_fetch_or(&s_record_publish_state, RECORD_PUBLISH_DRAIN);
+        }
+    }
+    gui_extract_disable_recording();
+    record_cursor_unlock();
+}
+
+bool gui_extract_wait_recording_idle(void) {
+    while (atomic_load(&s_record_publish_state) & (RECORD_PUBLISH_ACTIVE | RECORD_PUBLISH_DRAIN))
+        thrd_sleep_ms(1);
+    return !atomic_load(&s_record_drain_failed);
+}
+
+void gui_extract_finish_recording(void) {
+    gui_extract_disable_recording();
+    gui_extract_wait_recording_idle();
+}
+
 void gui_extract_set_recording(bool enabled, bool use_flac, uint8_t rf_bits_a, uint8_t rf_bits_b,
                                bool direct_a, bool direct_b) {
+    if (!enabled) gui_extract_finish_recording();
     atomic_store(&s_use_flac, use_flac);
     atomic_store(&s_rf_bits_a, rf_bits_a);
     atomic_store(&s_rf_bits_b, rf_bits_b);
     atomic_store(&s_direct_channel_a, direct_a);
     atomic_store(&s_direct_channel_b, direct_b);
-    atomic_store(&s_recording_enabled, enabled);
+    if (enabled) {
+        const gui_app_t *app = s_extract_app;
+        const bool cxadc = app && app->selected_device >= 0 && app->selected_device < app->device_count &&
+                           app->devices[app->selected_device].type == DEVICE_TYPE_CXADC;
+        const bool bounded = app && !s_tagged_input && (app->settings.net_mode == GUI_NET_MODE_CLIENT || cxadc) &&
+            ((app->settings.capture_a && !direct_a) || (app->settings.capture_b && !direct_b));
+        record_cursor_lock();
+        atomic_store(&s_record_drain_failed, false);
+        unsigned generation = (atomic_load(&s_record_publish_state) & ~15u) + 16u;
+        if (bounded) s_record_start_byte = record_source_tail(app);
+        atomic_store(&s_record_publish_state, generation | RECORD_PUBLISH_OPEN |
+                     (bounded ? RECORD_PUBLISH_BOUNDED : 0u));
+        record_cursor_unlock();
+    }
     fprintf(stderr, "[EXTRACT] Recording %s (FLAC: %s, bits A:%u B:%u, direct A:%s B:%s)\n",
             enabled ? "enabled" : "disabled",
             use_flac ? "yes" : "no",
@@ -912,7 +1089,7 @@ bool gui_extract_is_recording(bool *use_flac) {
     if (use_flac) {
         *use_flac = atomic_load(&s_use_flac);
     }
-    return atomic_load(&s_recording_enabled);
+    return (atomic_load(&s_record_publish_state) & RECORD_PUBLISH_OPEN) != 0;
 }
 
 extract_fn_t gui_extract_get_function(void) {
@@ -956,14 +1133,19 @@ void gui_extract_update_stats(gui_app_t *app, const int16_t *buf_a,
     size_t dbg_idx[8];
     int16_t dbg_val[8];
     int dbg_n = 0;
+    // A PASS-clamped playback source: the rail is the clamp, not a clip
+    // (see gui_app.h rf_clip_rail_clamped).
+    const bool count_a = !atomic_load(&app->rf_clip_rail_clamped[0]);
+    const bool count_b = !atomic_load(&app->rf_clip_rail_clamped[1]);
 
      for (size_t i = 0; i < num_samples; i++) {
         int16_t sa = buf_a[i];
 
         // Clipping detection (12-bit ADC: +2047 is positive clip, -2048 is negative clip)
-        if (sa >= 2047) clip_a_pos++;
+        if (!count_a) {
+        } else if (sa >= 2047) clip_a_pos++;
         else if (sa <= -2048) clip_a_neg++;
-        if ((sa >= 2047 || sa <= -2048) && dbg_n < 8) {
+        if (count_a && (sa >= 2047 || sa <= -2048) && dbg_n < 8) {
             dbg_idx[dbg_n] = i;
             dbg_val[dbg_n] = sa;
             dbg_n++;
@@ -979,7 +1161,8 @@ void gui_extract_update_stats(gui_app_t *app, const int16_t *buf_a,
         if (have_b) {
             int16_t sb = buf_b[i];
 
-            if (sb >= 2047) clip_b_pos++;
+            if (!count_b) {
+            } else if (sb >= 2047) clip_b_pos++;
             else if (sb <= -2048) clip_b_neg++;
 
             if (i < peak_samples) {

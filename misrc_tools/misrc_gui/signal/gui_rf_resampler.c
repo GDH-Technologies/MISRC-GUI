@@ -1,4 +1,5 @@
 #include "gui_rf_resampler.h"
+#include "gui_vhs_hifi.h"
 
 #include <limits.h>
 #include <math.h>
@@ -34,7 +35,7 @@ struct gui_rf_resampler {
     uint32_t input_rate_hz, output_rate_hz;
     unsigned factor;
     bool ed_beta;
-    rf_halfband_t stages[2];
+    rf_halfband_t stages[3];
 #if LIBSOXR_ENABLED
     soxr_t soxr;
     bool failed;
@@ -77,12 +78,13 @@ static bool halfband_push(rf_halfband_t *stage, float sample, float *output) {
     return true;
 }
 
-static bool input_rate_valid(uint32_t rate) {
-    return rate >= RF_MIN_INPUT_RATE_HZ && rate <= RF_MAX_INPUT_RATE_HZ;
+static bool input_rate_valid(uint32_t rate, uint32_t min_rate) {
+    return rate >= min_rate && rate <= RF_MAX_INPUT_RATE_HZ;
 }
 
 static bool output_rate_valid(uint32_t rate) {
-    return rate == RF_OUTPUT_RATE_HZ || rate == RF_WIDE_OUTPUT_RATE_HZ;
+    return rate == RF_OUTPUT_RATE_HZ || rate == RF_WIDE_OUTPUT_RATE_HZ ||
+           rate == GUI_RF_HIFI_NARROW_RATE_HZ;
 }
 
 gui_rf_resampler_t *gui_rf_resampler_create(uint32_t input_rate_hz) {
@@ -90,8 +92,8 @@ gui_rf_resampler_t *gui_rf_resampler_create(uint32_t input_rate_hz) {
 }
 
 static gui_rf_resampler_t *rf_resampler_create(uint32_t input_rate_hz,
-                                               uint32_t output_rate_hz, bool ed_beta) {
-    if (!input_rate_valid(input_rate_hz) || !output_rate_valid(output_rate_hz) ||
+                                               uint32_t output_rate_hz, bool ed_beta, uint32_t min_rate) {
+    if (!input_rate_valid(input_rate_hz, min_rate) || !output_rate_valid(output_rate_hz) ||
         (ed_beta && input_rate_hz < RF_OUTPUT_RATE_HZ)) return NULL;
     gui_rf_resampler_t *resampler = calloc(1, sizeof(*resampler));
     if (!resampler) return NULL;
@@ -104,6 +106,9 @@ static gui_rf_resampler_t *rf_resampler_create(uint32_t input_rate_hz,
         resampler->factor = 2u;
     } else if (!ed_beta && input_rate_hz == output_rate_hz * 4u) {
         resampler->factor = 4u;
+    } else if (!ed_beta && output_rate_hz == GUI_RF_HIFI_NARROW_RATE_HZ &&
+               input_rate_hz == output_rate_hz * 8u) {
+        resampler->factor = 8u;   // 40 -> 5 MSPS (Hi-Fi narrow only; 160 -> 20 stays soxr)
     } else {
 #if LIBSOXR_ENABLED
         soxr_error_t error = NULL;
@@ -113,7 +118,9 @@ static gui_rf_resampler_t *rf_resampler_create(uint32_t input_rate_hz,
         /* ED preserves its 9.3 MHz white carrier with a 9.5/10 MHz transition.
          * Keep legacy 20 MSPS and explicit 40 MSPS responses unchanged. */
         const double passband_hz = output_rate_hz == RF_WIDE_OUTPUT_RATE_HZ
-            ? 16000000.0 : ed_beta ? 9500000.0 : 8000000.0;
+            ? 16000000.0 :
+            output_rate_hz == GUI_RF_HIFI_NARROW_RATE_HZ ? 2100000.0 :   // Hi-Fi carriers + deviation
+            ed_beta ? 9500000.0 : 8000000.0;
         quality.passband_end = fmin(0.95, passband_hz / nyquist);
         quality.stopband_begin = 1.0;
         quality.phase_response = 50.0;
@@ -136,11 +143,16 @@ static gui_rf_resampler_t *rf_resampler_create(uint32_t input_rate_hz,
 
 gui_rf_resampler_t *gui_rf_resampler_create_rate(uint32_t input_rate_hz,
                                                uint32_t output_rate_hz) {
-    return rf_resampler_create(input_rate_hz, output_rate_hz, false);
+    return rf_resampler_create(input_rate_hz, output_rate_hz, false, RF_MIN_INPUT_RATE_HZ);
 }
 
 gui_rf_resampler_t *gui_rf_resampler_create_ed_beta(uint32_t input_rate_hz) {
-    return rf_resampler_create(input_rate_hz, RF_OUTPUT_RATE_HZ, true);
+    return rf_resampler_create(input_rate_hz, RF_OUTPUT_RATE_HZ, true, RF_MIN_INPUT_RATE_HZ);
+}
+
+gui_rf_resampler_t *gui_rf_resampler_create_hifi(uint32_t input_rate_hz) {
+    if (input_rate_hz > GUI_VHS_HIFI_LOW_RF_MAX_RATE_HZ) return NULL;
+    return rf_resampler_create(input_rate_hz, RF_OUTPUT_RATE_HZ, false, GUI_VHS_HIFI_LOW_RF_MIN_RATE_HZ);
 }
 
 void gui_rf_resampler_destroy(gui_rf_resampler_t *resampler) {
@@ -160,12 +172,14 @@ void gui_rf_resampler_reset(gui_rf_resampler_t *resampler) {
 }
 
 static size_t rf_output_capacity(uint32_t input_rate_hz, uint32_t output_rate_hz,
-                                 size_t input_count, bool ed_beta) {
-    if (!input_rate_valid(input_rate_hz) || !output_rate_valid(output_rate_hz) || input_count == 0 ||
+                                 size_t input_count, bool ed_beta, uint32_t min_rate) {
+    if (!input_rate_valid(input_rate_hz, min_rate) || !output_rate_valid(output_rate_hz) || input_count == 0 ||
         (ed_beta && input_rate_hz < RF_OUTPUT_RATE_HZ)) return 0;
     if (input_rate_hz == output_rate_hz) return input_count;
     if (!ed_beta && input_rate_hz == output_rate_hz * 2u) return input_count / 2u + (input_count % 2u != 0);
     if (!ed_beta && input_rate_hz == output_rate_hz * 4u) return input_count / 4u + (input_count % 4u != 0);
+    if (!ed_beta && output_rate_hz == GUI_RF_HIFI_NARROW_RATE_HZ && input_rate_hz == output_rate_hz * 8u)
+        return input_count / 8u + (input_count % 8u != 0);
 #if LIBSOXR_ENABLED
     /* Divide before multiplying, so even a caller's oversized count cannot
      * wrap this allocation bound. All rates here are expressed in Hz. */
@@ -183,16 +197,32 @@ static size_t rf_output_capacity(uint32_t input_rate_hz, uint32_t output_rate_hz
 }
 
 size_t gui_rf_resampler_output_capacity(uint32_t input_rate_hz, size_t input_count) {
-    return rf_output_capacity(input_rate_hz, RF_OUTPUT_RATE_HZ, input_count, false);
+    return rf_output_capacity(input_rate_hz, RF_OUTPUT_RATE_HZ, input_count, false, RF_MIN_INPUT_RATE_HZ);
 }
 
 size_t gui_rf_resampler_output_capacity_rate(uint32_t input_rate_hz,
                                             uint32_t output_rate_hz, size_t input_count) {
-    return rf_output_capacity(input_rate_hz, output_rate_hz, input_count, false);
+    return rf_output_capacity(input_rate_hz, output_rate_hz, input_count, false, RF_MIN_INPUT_RATE_HZ);
 }
 
 size_t gui_rf_resampler_output_capacity_ed_beta(uint32_t input_rate_hz, size_t input_count) {
-    return rf_output_capacity(input_rate_hz, RF_OUTPUT_RATE_HZ, input_count, true);
+    return rf_output_capacity(input_rate_hz, RF_OUTPUT_RATE_HZ, input_count, true, RF_MIN_INPUT_RATE_HZ);
+}
+
+gui_rf_resampler_t *gui_rf_resampler_create_hifi_narrow(uint32_t input_rate_hz) {
+    return rf_resampler_create(input_rate_hz, GUI_RF_HIFI_NARROW_RATE_HZ, false,
+                               GUI_VHS_HIFI_LOW_RF_MIN_RATE_HZ);
+}
+
+size_t gui_rf_resampler_output_capacity_hifi_narrow(uint32_t input_rate_hz, size_t input_count) {
+    return rf_output_capacity(input_rate_hz, GUI_RF_HIFI_NARROW_RATE_HZ, input_count, false,
+                              GUI_VHS_HIFI_LOW_RF_MIN_RATE_HZ);
+}
+
+size_t gui_rf_resampler_output_capacity_hifi(uint32_t input_rate_hz, size_t input_count) {
+    if (input_rate_hz > GUI_VHS_HIFI_LOW_RF_MAX_RATE_HZ) return 0;
+    return rf_output_capacity(input_rate_hz, RF_OUTPUT_RATE_HZ, input_count, false,
+                              GUI_VHS_HIFI_LOW_RF_MIN_RATE_HZ);
 }
 
 bool gui_rf_resampler_process(gui_rf_resampler_t *resampler,
@@ -204,7 +234,7 @@ bool gui_rf_resampler_process(gui_rf_resampler_t *resampler,
     if (!resampler || (input_count && (!input || !output))) return false;
     if (!input_count) return true; /* A capture gap is not end-of-input. */
     const size_t capacity = rf_output_capacity(resampler->input_rate_hz,
-        resampler->output_rate_hz, input_count, resampler->ed_beta);
+        resampler->output_rate_hz, input_count, resampler->ed_beta, resampler->input_rate_hz);
     if (!capacity || output_capacity < capacity) return false;
 
     if (resampler->factor) {
@@ -213,7 +243,9 @@ bool gui_rf_resampler_process(gui_rf_resampler_t *resampler,
             float value = (float)input[index] * (1.0f / 32768.0f);
             if (resampler->factor >= 2u && !halfband_push(&resampler->stages[0], value, &value))
                 continue;
-            if (resampler->factor == 4u && !halfband_push(&resampler->stages[1], value, &value))
+            if (resampler->factor >= 4u && !halfband_push(&resampler->stages[1], value, &value))
+                continue;
+            if (resampler->factor == 8u && !halfband_push(&resampler->stages[2], value, &value))
                 continue;
             output[produced++] = value;
         }
@@ -248,6 +280,22 @@ bool gui_rf_resampler_process(gui_rf_resampler_t *resampler,
     }
     *output_count = produced;
     return true;
+#else
+    return false;
+#endif
+}
+
+bool gui_rf_resampler_finish(gui_rf_resampler_t *resampler, float *output,
+                             size_t output_capacity, size_t *output_count) {
+    if (!output_count) return false;
+    *output_count = 0;
+    if (!resampler || !output || !output_capacity) return false;
+    if (resampler->factor) return true;
+#if LIBSOXR_ENABLED
+    if (!resampler->soxr || resampler->failed) return false;
+    resampler->failed = soxr_process(resampler->soxr, NULL, 0, NULL, output,
+                                     output_capacity, output_count) != NULL;
+    return !resampler->failed;
 #else
     return false;
 #endif

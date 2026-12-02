@@ -256,10 +256,10 @@ void gui_settings_init_defaults(gui_settings_t *settings) {
 
     // RTL-SDR defaults (only relevant when an RTL-SDR device is selected)
     settings->rtlsdr_freq_hz = 100000000ULL;   // 100.0 MHz (FM broadcast band)
-    settings->rtlsdr_gain_mode = 0;             // 0 = auto, 1 = manual
+    settings->rtlsdr_gain_mode = 1;             // 0 = auto, 1 = manual (upstream v1.2.8: manual)
     settings->rtlsdr_gain_tenths_db = 0;        // manual gain (tenths dB); unused in auto mode
     settings->rtlsdr_sample_rate_hz = 2400000U;  // 2.4 MSPS (highest widely-stable)
-    settings->rtlsdr_agc = true;                // RTL2832 AGC on
+    settings->rtlsdr_agc = false;               // RTL2832 AGC off (upstream v1.2.8)
     settings->rtlsdr_offset_corr = false;       // RTL offset tuning correction off
 
     // Demod view defaults (device-agnostic; apply to the Demod panel)
@@ -286,9 +286,36 @@ void gui_settings_init_defaults(gui_settings_t *settings) {
     settings->net_client_port = 8080;
     snprintf(settings->net_client_port_str, sizeof(settings->net_client_port_str), "%u",
              (unsigned)settings->net_client_port);
-    settings->net_client_record_local = false;  // a client's Record drives the server's
     settings->monitor_local_save_path[0] = '\0';
     settings->monitor_local_save_enabled = false;
+
+    // Upstream v1.2.8 (gui_settings_init_defaults in upstream's gui_settings.c).
+    settings->titlebar_app = true;              // Windows app-drawn title bar
+    settings->ddd_use_winusb = false;
+    settings->ddd_libusb_raw_io = false;
+    settings->hifi34_source = 0;                // Hi-Fi on CH3/4: Auto channel
+    settings->hifi34_format = 0;                // Auto VHS NTSC / PAL (carrier pair)
+    settings->hifi34_enabled = false;           // decode only when picked by hand
+    settings->popout_windows[0] = '\0';
+    settings->level_autostop_channel = 0;       // trigger on channel A
+    settings->rtlsdr_vga_index = 8;             // Blog V4 stock manual VGA index
+    settings->rtlsdr_hifi_rf_record = false;
+    settings->rtlsdr_hifi_rf_tag[0] = '\0';
+    settings->demod_region = 0;                 // 0 = Auto (follows the TV system)
+    settings->panel_view_a[0] = '\0';
+    settings->panel_view_b[0] = '\0';
+    settings->video_decoder_a[0] = '\0';
+    settings->video_decoder_b[0] = '\0';
+    // Upstream's Ingest metadata (back since the v1.2.8 sync): empty.
+    settings->ingest_project[0] = '\0';
+    settings->ingest_tape_id[0] = '\0';
+    settings->ingest_tape_format[0] = '\0';
+    settings->ingest_tape_size[0] = '\0';
+    settings->ingest_tape_speed[0] = '\0';
+    settings->ingest_tape_condition[0] = '\0';
+    settings->ingest_operator[0] = '\0';
+    settings->ingest_location[0] = '\0';
+    settings->ingest_notes[0] = '\0';
 }
 
 /* ============================================================================
@@ -1040,6 +1067,35 @@ static bool hook_gen_tape_format(const gui_setting_desc_t *d, gui_settings_t *s,
     return true;
 }
 
+/* Upstream v1.2.8 ranged ints: a saved value that is not an exact integer in
+ * range keeps the default (upstream's loader and gui_settings_paths_test); a
+ * strict /set refuses it. */
+#define GS_RANGE_HOOK(name, member, lo, hi, what)                                   \
+static bool name(const gui_setting_desc_t *d, gui_settings_t *s, const char *value,  \
+                 bool strict, char *err, size_t errcap) {                           \
+    long long v;                                                                    \
+    char perr[32];                                                                  \
+    if (!parse_int_text(value, true, &v, perr, sizeof(perr))) {                     \
+        /* "2.5", "true", "2oops": not an integer, keep the default */              \
+        if (strict) { set_err(err, errcap, perr); return false; }                   \
+        (void)d;                                                                    \
+        return true;                                                                \
+    }                                                                               \
+    if (v >= (lo) && v <= (hi)) {                                                   \
+        s->member = (int)v;                                                         \
+    } else if (strict) {                                                            \
+        set_err(err, errcap, what);                                                 \
+        return false;                                                               \
+    }                                                                               \
+    (void)d;                                                                        \
+    return true;                                                                    \
+}
+GS_RANGE_HOOK(hook_hifi34_source, hifi34_source, 0, 2, "expected 0 (Auto), 1 (RF A) or 2 (RF B)")
+GS_RANGE_HOOK(hook_hifi34_format, hifi34_format, 0, 3, "expected 0 (Auto) to 3 (Beta NTSC)")
+GS_RANGE_HOOK(hook_autostop_channel, level_autostop_channel, 0, 1, "expected 0 (A) or 1 (B)")
+GS_RANGE_HOOK(hook_rtlsdr_vga_index, rtlsdr_vga_index, 0, 8, "expected 0 to 8")
+GS_RANGE_HOOK(hook_demod_region, demod_region, 0, 3, "expected 0 (Auto) to 3 (Japan)")
+
 /* ============================================================================
  * The table. Order = the order the file has always been written.
  * ============================================================================ */
@@ -1130,9 +1186,8 @@ static const gui_setting_desc_t s_table[] = {
     GS_B  ("level_autostop_enabled",           level_autostop_enabled,      0),
     GS_SH ("level_autostop_level_str",         level_autostop_level_str,    0, hook_level_autostop_level),
     GS_S  ("level_autostop_duration_str",      level_autostop_duration_str, 0),
-    /* The nine ingest_* rows were here. Retired on purpose (fork): capture
-     * metadata is per-run and never saved (core/gui_capture_meta.h). A file
-     * that still has them loads fine -- unknown keys are skipped. */
+    /* The nine ingest_* rows were here until v1.1.9-era; they are appended
+     * again at the end since the v1.2.8 sync (row order is write order). */
     GS_B  ("enable_audio_1ch_1",               enable_audio_1ch[0],         0),
     GS_B  ("enable_audio_1ch_2",               enable_audio_1ch[1],         0),
     GS_B  ("enable_audio_1ch_3",               enable_audio_1ch[2],         0),
@@ -1216,7 +1271,8 @@ static const gui_setting_desc_t s_table[] = {
     GS_FH ("level_autostop_vpp_hsdaoh",        level_autostop_vpp_hsdaoh,   3, 0, hook_vpp),
     /* Where a net client records (server or this machine): it describes this
      * machine, so a client keeps its own and never sends it. */
-    GS_B  ("net_client_record_local",          net_client_record_local,     GS_LOCAL),
+    /* net_client_record_local retired at the v1.2.8 sync: a legacy client
+     * always records locally. A saved key is ignored. */
     /* SDTV preview: which jack, which video standard, which picture mode, and
      * how the result is shaped. Appended for the reason stated above. Stored by
      * name, not index -- see gui_settings.h. None of these are GS_LOCAL: in net
@@ -1264,6 +1320,37 @@ static const gui_setting_desc_t s_table[] = {
     GS_SH ("usbref_h264_preset",              usbref_h264_preset,         0, hook_h264_preset),
     GS_IH ("usbref_h264_keyint",              usbref_h264_keyint,         0, hook_h264_keyint),
     GS_IH ("usbref_interlace",                usbref_interlace,           0, hook_interlace),
+    /* Appended at the v1.2.8 sync (Reece, 2026-12-01): upstream's Ingest
+     * metadata returns beside the fork's per-run capture metadata. Saved and
+     * capture-side: upstream syncs them to M-Client peers. */
+    GS_S  ("ingest_project",                  ingest_project,             0),
+    GS_S  ("ingest_tape_id",                  ingest_tape_id,             0),
+    GS_S  ("ingest_tape_format",              ingest_tape_format,         0),
+    GS_S  ("ingest_tape_size",                ingest_tape_size,           0),
+    GS_S  ("ingest_tape_speed",               ingest_tape_speed,          0),
+    GS_S  ("ingest_tape_condition",           ingest_tape_condition,      0),
+    GS_S  ("ingest_operator",                 ingest_operator,            0),
+    GS_S  ("ingest_location",                 ingest_location,            0),
+    GS_S  ("ingest_notes",                    ingest_notes,               0),
+    /* Appended at the v1.2.8 sync: upstream's new keys. The window, panel,
+     * pop-out, Hi-Fi decode and DdD USB transport describe this machine; the
+     * autostop channel and RTL-SDR rows are capture-side. */
+    GS_B  ("titlebar_app",                    titlebar_app,               GS_LOCAL),
+    GS_B  ("ddd_use_winusb",                  ddd_use_winusb,             GS_LOCAL),
+    GS_B  ("ddd_libusb_raw_io",               ddd_libusb_raw_io,          GS_LOCAL),
+    GS_IH ("hifi34_source",                   hifi34_source,              GS_LOCAL, hook_hifi34_source),
+    GS_IH ("hifi34_format",                   hifi34_format,              GS_LOCAL, hook_hifi34_format),
+    GS_B  ("hifi34_enabled",                  hifi34_enabled,             GS_LOCAL),
+    GS_S  ("popout_windows",                  popout_windows,             GS_LOCAL),
+    GS_IH ("level_autostop_channel",          level_autostop_channel,     0, hook_autostop_channel),
+    GS_IH ("rtlsdr_vga_index",                rtlsdr_vga_index,           0, hook_rtlsdr_vga_index),
+    GS_B  ("rtlsdr_hifi_rf_record",           rtlsdr_hifi_rf_record,      0),
+    GS_S  ("rtlsdr_hifi_rf_tag",              rtlsdr_hifi_rf_tag,         0),
+    GS_IH ("demod_region",                    demod_region,               GS_LOCAL, hook_demod_region),
+    GS_S  ("panel_view_a",                    panel_view_a,               GS_LOCAL),
+    GS_S  ("panel_view_b",                    panel_view_b,               GS_LOCAL),
+    GS_S  ("video_decoder_a",                 video_decoder_a,            GS_LOCAL),
+    GS_S  ("video_decoder_b",                 video_decoder_b,            GS_LOCAL),
 };
 
 #define GS_TABLE_COUNT (sizeof(s_table) / sizeof(s_table[0]))

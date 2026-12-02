@@ -5,27 +5,33 @@
 
 > (Multiple Input Simultaneous RF Capture Graphical User Interface) 
 
-A universal cross platform GUI tool for interfacing with and visualizing monitoring and control of FM RF archival focused, capture device workflows.
+A universal cross platform GUI tool for interfacing with and visualising monitoring and control of FM RF archival focused, capture device workflows.
+
 
 ### Current Supported Hardware
 
+
 - [MISRC](https://misrc.org) (v1.0-v1.5a / native v2.5)
-- CXADC (single cards and Clockgen Mod with sound)
-- CXADC MacOS
+- CXADC Linux (single cards and Clockgen Mod with sound)
+- CXADC MacOS (single cards and Clockgen Mod with sound)
 - CXADC Win
 - HSDAOH
 - FX3 (Generic tinkering firmware support)
 - DdD (Domesday Duplicator)
 - FX3ADC (100mhz MUSE capture device)
 
+
 ## Downloads
 
 
 Downloads can be found on the [releases page](https://github.com/harrypm/MISRC-GUI/releases).
+
 - Windows
 - MacOS
 - Linux
-- Android (arm64 APK, very alpha)
+- Android
+- IOS (Client, Player & Test Gen*)
+- Web (Remote & Monitor)
 
 x86 (AMD/Intel) and ARM64 (Apple M, Snapdragon, RockChip) are fully supported and intended for long-term support. 
 
@@ -51,7 +57,7 @@ For `misrc_capture` to be able to access the MS2130 or MS2131 capture device, yo
 
 Firstly download [Zadig](https://zadig.akeo.ie/)
 
-Force the installation of `WinUSB (v6.1.7600.16385)` or `libusb-win32 (v1.2.6.0)` driver on your MS2130/MS2131 adapter, on `interface 0` leave `interface 4` alone. 
+Force the installation of `WinUSB (v6.1.7600.16385)` or `libusb-win32 (v1.2.6.0)` driver on your MS2130/MS2131 adaptor, on `interface 0` leave `interface 4` alone. 
 
 ```
 Interface 0 - USB Video
@@ -59,6 +65,22 @@ Interface 4 - HIDDevice
 ```
 
 </details>
+
+</details>
+
+<details closed>
+<summary>Install Linux (udev device permissions)</summary>
+<br>
+
+For `misrc_capture` and the GUI to open the MS2130 or MS2131 over libusb without root, the device needs the hsdaoh udev rule. The AppImage installs `71-hsdaoh.rules` automatically on first GUI launch (one-time password prompt; opt out with `MISRC_GUI_NO_UDEV=1`). For source builds, `scripts/build-deps-unix.sh` installs it when it can, or run it manually:
+
+```bash
+sudo install -m 0644 third_party/hsdaoh/71-hsdaoh.rules /etc/udev/rules.d/71-hsdaoh.rules
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+Verify with `misrc_capture --devices` (the MS2130 should be listed), then reconnect the device if it was plugged in before the rule was installed.
 
 </details>
 
@@ -174,7 +196,9 @@ The GUI is built with several layers of fallback and prevention measures to stop
 - Memory Budget (Allows you to limit/raise the buffers for higher stability on low end or high end systems) 
 - Mode Selection
 
+
 ### Operation Modes
+
 
 Local - Entirely local capture standalone.
 Server - Broadcasts current capture and feed to network.
@@ -191,7 +215,7 @@ Record button is clear when not in use.
 
 Record button is RED when capturing is in use.
 
-The record button will turn orange and state finalizing when a file is still being processed i.g adding timing header information or encoding from spill over or memory.
+The record button will turn orange and state finalising when a file is still being processed i.g adding timing header information or encoding from spill over or memory.
 
 Audio monitoring has on/off and CH 1/2 or Ch 3/4 switching and level indicators in Green/Yellow/Red for visual loudness level. 
 
@@ -201,7 +225,7 @@ Audio monitoring has on/off and CH 1/2 or Ch 3/4 switching and level indicators 
 
 <img width="436" height="340" alt="image" src="assets/images/MISRC_GUI_Window_Record_Auto_Control_Current.png" />
 
-Timer mode allows for `HH:MM:SS` timing to stop the capture, with an arm/disarm system but will append current duration to the total timer duration and will not allow you to accidentality stop your capture if you forgot to set the timer beforehand. 
+Timer mode allows for `HH:MM:SS` timing to stop the capture, with an arm/disarm system but will append current duration to the total timer duration and will not allow you to accidentally stop your capture if you forgot to set the timer beforehand. 
 
 Level Autostop, this allows for you to set a overall % level alongside a timer to automatically stop captures when a tape is clearly reached its end and no active signal is being captured thus presenting a drastically lower level, users should be careful with this to prevent re-runs if tapes have spaced recordings.
 
@@ -284,16 +308,15 @@ There is a unified plugin system for deploying decoders.
 Included currently are the following viewer modes.
 
 - Stream Waveform (similar to an oscilloscope) 
-- FTT (visualizes peaks of signals carriers i.g video/hifi or your local FM radio)
+- FTT (visualises peaks of signals carriers i.g video/hifi or your local FM radio)
 - CVBS (PAL/NTSC/SECAM with hybrid mode) 
-- Tape FM (VHS, Betamax NTSC + HiFi) 
+- Tape FM (VHS, Betamax NTSC + HiFi)
+- HiFi-FM Audio decoder (Tape Format --> HiFi FM)
+- Composite Vectorscope
+- Histogram
+- Spectograph 
 
 <img width="140" height="132" alt="image" src="assets/images/MISRC_GUI_Window_Monitor_Plugins_Current.png" />
-
-
-Experimental support for [Tape-Decode](https://github.com/harrypm/tape-decode-rust) (A Rust re-write of vhs-decode) is also a working progress, this plugin hopes to allow for a quick is this working inspection and in the future potentially direct to file decoding however currently this does have massive limitation implications and performance cost implications, so it's not a high priority over the stability of the core feature of seeing there is something and getting it safely captured to file. 
-
-There is plans for a basic quality hi-fi audio decoder mode based off of the GNU radio script, allowing for directional test point finding and quick testing of sanity of if there is a HiFi FM signal present.
 
 
 ## During Capture Readout 
@@ -333,7 +356,7 @@ Persistence config, once you have configured your settings a global configuratio
 
 Understanding the waveform scale. 
 
-There are two visualization modes currently implemented. 
+There are two visualisation modes currently implemented. 
 
 - Level Bar (vertical colour indicator)
 - Waveform Line
@@ -343,7 +366,7 @@ There are two visualization modes currently implemented.
 
 On the zero line that is your DC offset position your signal should be level with this position to begin with irrespective of your gain level of the signal of input.
 
-Ideal saturation range at 8-bit is typically within the plus +0.5 and -0.5 range of visualization, of course please do confirm with an oscilloscope and your recorded files before committing to long duration archival visualizations are of a decimated amount i.g (100/1000th samples) of data not an absolute of what is being captured to file.
+Ideal saturation range at 8-bit is typically within the plus +0.5 and -0.5 range of visualisation, of course please do confirm with an oscilloscope and your recorded files before committing to long duration archival visualisations are of a decimated amount i.g (100/1000th samples) of data not an absolute of what is being captured to file.
 
 Trigger modes like an oscilloscope can be done in the simple following. 
 
@@ -778,6 +801,20 @@ Capture stability CI (requires a capture device or skips timed capture):
 ```bash
 bash misrc_tools/test/capture_stability_ci.sh misrc_gui misrc_extract /tmp/ci-artifacts
 ```
+
+</details>
+
+## Troubleshooting
+
+<details closed>
+<summary>Window never opens on ARM SBCs (RockPro64, Raspberry Pi, Panfrost/Mali/V3D)</summary>
+<br>
+
+If the app exits immediately and the console shows `GLFW: Error: 65543 ... GLX: Failed to create context: GLXBadFBConfig`, the board's GPU driver cannot supply the requested desktop OpenGL context (many ARM SBC drivers cap desktop GL below 3.3). The GUI handles this automatically: the first launch attempt is supervised, and if the GL context cannot be created the app restarts itself once with software rendering (Mesa llvmpipe). Affected boards run fine, just with CPU-rendered frames. Related knobs:
+
+- `MISRC_GL_RESCUE_ACTIVE=1` - skip the supervised first attempt (disables the automatic retry).
+- `LIBGL_ALWAYS_SOFTWARE=1` - force software OpenGL yourself, any time.
+- AppImage arm64 builds now compile raylib at OpenGL 2.1 to match the GUI's ARM64 shader path (same selection as source builds in `scripts/build-deps-unix.sh`).
 
 </details>
 

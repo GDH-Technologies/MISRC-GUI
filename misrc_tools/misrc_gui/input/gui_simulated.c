@@ -30,7 +30,6 @@
 #include "../signal/gui_testgen.h"
 #include "../../common/buffer_manager.h"
 #include "../../common/threading.h"
-#include "../output/gui_record_order_check.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,12 +37,6 @@
 #include <string.h>
 #include <math.h>
 #include <stdatomic.h>
-
-// GDH fork: the record-order counter pattern (--record-order-selftest) and
-// the capture-ring drop count the selftest reads.
-static uint64_t s_sim_sample_count = 0;
-static atomic_int s_sim_pattern = GUI_SIM_PATTERN_VIDEO;
-static atomic_uint_fast64_t s_sim_rf_drops = 0;
 
 //-----------------------------------------------------------------------------
 // Raw Format Encoding
@@ -87,15 +80,19 @@ static int simulated_capture_thread(void *ctx) {
         return -1;
     }
 
-    /* Pre-generated frames. cvbs_frame and rf_frame each hold TWO frames
-     * (indices 0 and 1) streamed alternately; both pairs have the same
-     * sample count. */
+    /* Pre-generated frames, streamed in a loop. cvbs_frame holds the
+     * composite colour-frame sequence (gui_testgen_loop_frames: PAL 4
+     * frames, NTSC/SECAM 2) so the subcarrier and the PAL V-switch run on
+     * unbroken across the loop seam - a 2-frame PAL loop jumped the carrier
+     * 180 degrees every 80 ms. rf_frame holds TWO frames (indices 0 and 1).
+     * Every frame has the same sample count. */
     int sim_system = -1;   /* force first generation */
     int sim_format = -1;   /* force first generation */
     int16_t *cvbs_frame = NULL;
     int16_t *rf_frame = NULL;
     size_t frame_samples = 0;      /* samples in ONE frame */
-    size_t stream_samples = 0;     /* total across both frames */
+    size_t cvbs_stream_samples = 0;  /* composite loop length */
+    size_t stream_samples = 0;     /* RF loop length (both frames) */
     /* Per-channel streaming positions. Both frame pairs have the same
      * length, but the positions are kept independent so a tape-FORMAT
      * change (RF-only) restarts just the RF stream - CH1's composite
@@ -112,19 +109,8 @@ static int simulated_capture_thread(void *ctx) {
     atomic_store(&app->sample_rate, SIM_SAMPLE_RATE);
 
     uint64_t batch_count = 0;
-    bool counter = atomic_load(&s_sim_pattern) == GUI_SIM_PATTERN_COUNTER;
-    if (counter) {
-        fprintf(stderr, "[SIM] Pattern: record-order counter on both channels\n");
-    }
 
     while (atomic_load(&app->sim_running)) {
-        /* GDH fork: the counter pattern replaces the generator on both
-         * channels; nothing below regenerates frames while it runs. */
-        for (int i = 0; counter && i < SIM_BUFFER_SIZE; i++) {
-            buf_a[i] = gui_record_order_counter_sample(s_sim_sample_count, GUI_RECORD_ORDER_KEY_A);
-            buf_b[i] = gui_record_order_counter_sample(s_sim_sample_count, GUI_RECORD_ORDER_KEY_B);
-            s_sim_sample_count++;
-        }
         /* System (PAL/NTSC/SECAM/MESECAM) and tape format follow the app's
          * settings. A system change regenerates BOTH channels; a format
          * change regenerates the RF frames only (see the branches below). */
@@ -143,9 +129,7 @@ static int simulated_capture_thread(void *ctx) {
             swap_ab = false;
         }
 
-        if (counter) {
-            /* counter pattern: no generator frames */
-        } else if (want_system != sim_system) {
+        if (want_system != sim_system) {
             /* System change (or first batch): BOTH channels' signals
              * change - composite scan geometry and RF modulation alike -
              * so regenerate both pairs and restart both streams in step. */
@@ -153,22 +137,28 @@ static int simulated_capture_thread(void *ctx) {
             sim_format = want_format;
             size_t need = gui_testgen_frame_samples(
                 (gui_testgen_system_t)sim_system, SIM_SAMPLE_RATE);
+            const int cvbs_frames = gui_testgen_loop_frames(
+                (gui_testgen_system_t)sim_system);
             if (need > 0) {
+                /* realloc either pointer independently: a failed realloc
+                 * leaves the old block valid, so keep the pointers in step
+                 * with what actually succeeded. */
                 int16_t *grown_cvbs = (int16_t *)realloc(cvbs_frame,
-                                                    2 * need * sizeof(int16_t));
+                                    (size_t)cvbs_frames * need * sizeof(int16_t));
+                if (grown_cvbs) cvbs_frame = grown_cvbs;
                 int16_t *grown_rf = (int16_t *)realloc(rf_frame,
                                                     2 * need * sizeof(int16_t));
+                if (grown_rf) rf_frame = grown_rf;
                 if (grown_cvbs && grown_rf) {
-                    cvbs_frame = grown_cvbs;
-                    rf_frame = grown_rf;
                     frame_samples = need;
+                    cvbs_stream_samples = (size_t)cvbs_frames * need;
                     stream_samples = 2 * need;
-                    gui_testgen_frame(
-                        (gui_testgen_system_t)sim_system, cvbs_frame, need,
-                        SIM_SAMPLE_RATE, 0);
-                    gui_testgen_frame(
-                        (gui_testgen_system_t)sim_system, cvbs_frame + need,
-                        need, SIM_SAMPLE_RATE, 1);
+                    for (int f = 0; f < cvbs_frames; f++) {
+                        gui_testgen_frame(
+                            (gui_testgen_system_t)sim_system,
+                            cvbs_frame + (size_t)f * need, need,
+                            SIM_SAMPLE_RATE, (uint32_t)f);
+                    }
                     gui_testgen_rf_frame(
                         (gui_testgen_system_t)sim_system,
                         (gui_testgen_format_t)sim_format, rf_frame, need,
@@ -180,19 +170,17 @@ static int simulated_capture_thread(void *ctx) {
                     cvbs_stream_pos = 0;
                     rf_stream_pos = 0;
                     fprintf(stderr, "[SIM] Regenerated %s %s frames "
-                            "(2x %zu samples at %u MSPS): CH1 CVBS + CH2 RF\n",
+                            "(CVBS %dx / RF 2x %zu samples at %u MSPS): CH1 CVBS + CH2 RF\n",
                             gui_testgen_system_name((gui_testgen_system_t)sim_system),
                             gui_testgen_format_name((gui_testgen_format_t)sim_format),
-                            need, SIM_SAMPLE_RATE / 1000000);
+                            cvbs_frames, need, SIM_SAMPLE_RATE / 1000000);
                 } else {
-                    free(grown_cvbs);
-                    free(grown_rf);
-                    /* Keep any previous valid pair; on the first failure
-                     * there is nothing to stream. */
-                    if (!cvbs_frame || !rf_frame) {
-                        frame_samples = 0;
-                        stream_samples = 0;
-                    }
+                    /* Out of memory: the buffers now hold a size that no
+                     * longer matches either stream's content - stop
+                     * streaming rather than read past a shorter block. */
+                    frame_samples = 0;
+                    cvbs_stream_samples = 0;
+                    stream_samples = 0;
                 }
             }
         } else if (want_format != sim_format) {
@@ -221,7 +209,7 @@ static int simulated_capture_thread(void *ctx) {
             }
         }
 
-        for (int i = 0; !counter && i < SIM_BUFFER_SIZE; i++) {
+        for (int i = 0; i < SIM_BUFFER_SIZE; i++) {
             /* Channel A (CVBS): 2170 scale - measured from the real EBU
              * HackDAC reference FLAC (per-bar plateau analysis of the
              * decoded s16 data, converted to the 12-bit tool domain):
@@ -234,8 +222,8 @@ static int simulated_capture_thread(void *ctx) {
              * gates are relative), so the absolute scale is free; 1024
              * keeps the ~0.72-0.87 generator amplitude inside the 12-bit
              * domain with headroom. */
-            if (stream_samples > 0) {
-                size_t at_cvbs = (size_t)(cvbs_stream_pos % (uint64_t)stream_samples);
+            if (stream_samples > 0 && cvbs_stream_samples > 0) {
+                size_t at_cvbs = (size_t)(cvbs_stream_pos % (uint64_t)cvbs_stream_samples);
                 size_t at_rf = (size_t)(rf_stream_pos % (uint64_t)stream_samples);
                 int16_t cvbs_s = (int16_t)(((double)cvbs_frame[at_cvbs] / 32767.0) * 2170.0);
                 int16_t rf_s = (int16_t)(((double)rf_frame[at_rf] / 32767.0) * 1024.0);
@@ -267,7 +255,6 @@ static int simulated_capture_thread(void *ctx) {
             bufmgr_write_end(&app->buffers, BUF_CAPTURE_RF, raw_bytes);
         } else {
             // Buffer full - this shouldn't happen often with proper sizing
-            atomic_fetch_add(&s_sim_rf_drops, 1);
             fprintf(stderr, "[SIM] Warning: BUF_CAPTURE_RF full, frame dropped\n");
         }
 
@@ -321,17 +308,6 @@ int gui_simulated_start(gui_app_t *app) {
     // Reset display buffers
     app->display_samples_available_a = 0;
     app->display_samples_available_b = 0;
-
-    // Reset the fork's counter/drop state (the generator state lives in the
-    // thread).
-    s_sim_sample_count = 0;
-    atomic_store(&s_sim_rf_drops, 0);
-    {
-        const char *pat = getenv("MISRC_GUI_SIM_PATTERN");
-        if (pat && strcmp(pat, "counter") == 0) {
-            atomic_store(&s_sim_pattern, GUI_SIM_PATTERN_COUNTER);
-        }
-    }
 
     // Start thread
     atomic_store(&app->sim_running, true);
@@ -409,12 +385,4 @@ void gui_simulated_stop(gui_app_t *app) {
 
 bool gui_simulated_is_running(gui_app_t *app) {
     return atomic_load(&app->sim_running);
-}
-
-void gui_simulated_set_pattern(gui_sim_pattern_t pattern) {
-    atomic_store(&s_sim_pattern, (int)pattern);
-}
-
-uint64_t gui_simulated_rf_drops(void) {
-    return atomic_load(&s_sim_rf_drops);
 }

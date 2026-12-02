@@ -29,9 +29,15 @@ typedef enum {
     PANEL_VIEW_FFT,                // FFT spectrum analysis
     PANEL_VIEW_CVBS,               // CVBS luma decoder view
     PANEL_VIEW_HISTOGRAM,          // Amplitude histogram
-    PANEL_VIEW_WATERFALL,          // Scrolling FFT spectrogram (freq X, time Y, newest at top)
-    PANEL_VIEW_SPECTROGRAPH,       // Scrolling FFT spectrogram (time X, freq Y)
+    PANEL_VIEW_WATERFALL,          // LEGACY id: merged into Spectro (Dir: Vertical) 2026-11-18;
+                                   // never registered or listed - set_*_view maps it to SPECTROGRAPH.
+                                   // Kept so the ids after it (and per-type tables) do not move.
+    PANEL_VIEW_SPECTROGRAPH,       // Scrolling FFT spectrogram "Spectro" (Dir: Horizontal = time X,
+                                   // freq Y; Vertical = freq X, time Y newest at top)
     PANEL_VIEW_DEMOD,              // Demodulator (WFM/NFM/AM/USB/LSB) view on I/Q samples
+    PANEL_VIEW_VECTORSCOPE,        // Composite vectorscope (burst-locked chroma U/V)
+    PANEL_VIEW_WFM,                // Composite waveform monitor (tbc-analyse raster)
+    PANEL_VIEW_HIFI,               // Decoded Hi-Fi audio (CH3/4): stereo waveform + levels
     PANEL_VIEW_PREVIEW,            // USB video preview (V4L2; Linux only)
     PANEL_VIEW_COUNT
     // Future: PANEL_VIEW_XY
@@ -112,6 +118,7 @@ typedef enum {
     TRIGGER_MODE_FALLING,     // Falling edge crossing level
     TRIGGER_MODE_SYNC,        // Sync-locked trigger (CH3 headswitch phase lock)
     TRIGGER_MODE_CVBS_HSYNC,  // CVBS horizontal sync (auto PAL/NTSC)
+    TRIGGER_MODE_HEADSWITCH,  // Tape RF head switch: the envelope step (gui_hs_trigger.c)
     TRIGGER_MODE_COUNT
 } trigger_mode_t;
 // Trigger source selection (absolute channels)
@@ -181,6 +188,7 @@ typedef struct {
     char serial[64];
     device_type_t type;
     int index;
+    bool rtlsdr_blog_v4;
 #ifdef ENABLE_DDD
     ddd_device_profile_t ddd_profile;
     uint16_t ddd_vendor_id;
@@ -250,7 +258,11 @@ typedef struct gui_app {
 #endif
 
     // Capture state
+#ifdef __ANDROID__
+    atomic_bool is_capturing;   // Published by the Android capture worker.
+#else
     bool is_capturing;
+#endif
     bool is_recording;
     bool user_capture_mode_misrc;      // Authoritative user-selected mode (changes only via mode toggle)
     bool capture_mode_runtime_misrc;   // Mode latched at recording start (stable for recording session)
@@ -303,6 +315,8 @@ typedef struct gui_app {
     // Zero per-channel rate falls back to the live shared rate; explicit rates
     // describe independent hardware/file clocks even when preview is gated.
     atomic_uint_fast32_t rf_source_rate_hz[2];
+    atomic_bool rf_source_is_rtlsdr;
+    atomic_uint_fast64_t rf_source_rtlsdr_tuning;  // center Hz in low word, retune generation in high word
     atomic_bool rf_preview_input_supported;
     // Per-channel FULL SCALE of the display-sample container (the magnitude
     // that rails the panel). Playback decode normalizes EVERY input
@@ -311,11 +325,31 @@ typedef struct gui_app {
     // backends with a different container (DdD 512) publish their own scale
     // (see gui_app_level_autostop_full_scale).
     atomic_uint_fast32_t rf_display_full_scale[2];
+    // Playback channel whose 16-bit source is clamped INTO the 12-bit
+    // container (conv16 PASS: direct-value files peaking past +-2047, e.g.
+    // the Daimler NTSC tape FLAC at about +-2200 of its own +-32767). The
+    // container rail is then the clamp, not a source clip: the extractor
+    // does not count it (harrypm 2026-11-19: clip indicators lit on files
+    // that clearly are not clipping).
+    atomic_bool rf_clip_rail_clamped[2];
     atomic_uint_fast64_t rf_stream_epoch;
     atomic_uint_fast32_t audio_sample_rate;
+    atomic_bool cxadc_audio_ready;
 
     // Audio monitoring peaks (24-bit audio magnitude, per channel 1..4)
     atomic_uint_fast32_t audio_peak[4];
+    // Last time (get_time_ms) a device audio block arrived: real CH3/4 audio
+    // is only assumed while this is recent (gui_hifi34.c).
+    atomic_uint_fast64_t audio_rx_ms;
+    // Decoded Hi-Fi owns CH3/4 (meters + monitor): written by gui_hifi34.c,
+    // read by the toolbar. Peaks use the audio_peak scale (24-bit magnitude).
+    atomic_bool hifi34_owns_ch34;
+    atomic_uint_fast32_t hifi34_peak[2];
+    // Radio panel audio level on the CH3/4 meters (harrypm 2026-11-27: "working
+    // level meters in Ch3/4 when decoding FM like HiFi-Decoding"): peak of the
+    // last block pushed (24-bit scale) and when (ms); stale = meters fall back.
+    atomic_uint_fast32_t radio_peak;
+    atomic_uint_fast64_t radio_peak_ms;
 
     // Buffer manager (centralized ringbuffer management)
     buffer_manager_t buffers;
@@ -452,11 +486,15 @@ typedef struct gui_app {
     atomic_size_t net_rf_server_queue_bytes;
     atomic_size_t net_audio_server_queue_bytes;
     atomic_bool net_rf_client_stream_live;
+    atomic_int net_rf_client_discard_state;
     /* Set by the async net mode transition worker (gui_net_request_apply_mode)
      * when the main loop should re-enumerate local devices once (leaving a
      * client mode / returning to Local). Consumed on the main thread; the
      * device array itself is main-thread-owned. */
     atomic_bool net_reenumerate_pending;
+#ifdef __ANDROID__
+    atomic_uint net_device_catalogue_generation;  // Odd during local enumeration.
+#endif
 
     // Dedicated network status line, shown ONLY in the info window's Network
     // section. Net code writes this via gui_net_set_status() and must NEVER
@@ -503,24 +541,33 @@ void gui_app_enumerate_devices(gui_app_t *app);
 int gui_app_start_capture(gui_app_t *app);
 /* Commit a prepared FLAC playback start on the UI thread. Call every frame. */
 void gui_app_poll_capture_start(gui_app_t *app);
-/* Android-only: run gui_app_start_capture() on a worker thread so the render
- * loop stays responsive during hsdaoh_open + stream start. On non-Android
- * builds this is not declared/defined. FLAC uses its own preparation worker. */
 #if defined(__ANDROID__)
+/* Main-thread control for Android USB permission and capture workers.
+ * FLAC uses its own preparation worker. */
+#ifdef ENABLE_RTLSDR
+#include "../input/android_rtlsdr_usb.h"
+bool gui_app_rtlsdr_reconnect_identity(int device_id, android_rtlsdr_usb_identity_t *identity);
+void gui_app_start_rtlsdr_reconnect_async(gui_app_t *app, const char *expected_serial);
+#endif
 void gui_app_start_capture_async(gui_app_t *app);
 void gui_app_stop_capture_async(gui_app_t *app);
-int gui_app_capture_busy(void);
+void gui_app_stop_server_capture_async(gui_app_t *app);
+void gui_app_stop_capture_on_dropout_async(gui_app_t *app, const char *status);
+void gui_app_select_capture_device_async(gui_app_t *app, int selection, bool persist, bool restart);
+bool gui_app_capture_busy(void);
+bool gui_app_defer_remote_mode(gui_app_t *app, int mode);
+void gui_app_finish_capture_transitions(gui_app_t *app);
 #endif
 void gui_app_stop_capture(gui_app_t *app);
 int gui_app_start_recording(gui_app_t *app);
 void gui_app_stop_recording(gui_app_t *app);
-/* Runs a net client's queued local record start/stop (net_client_record_local).
- * Main thread, outside the client's settings view. */
+/* Runs a legacy net client's queued local record start/stop. Main thread,
+ * outside the client's settings view (during it app->settings is the
+ * server's copy, and the files must be named from this machine's own). */
 void gui_app_service_local_record_request(gui_app_t *app);
-/* "Are we recording" for every readout and control: is_recording locally,
- * the server's recording state on a net client that records on the server,
- * this machine's is_recording on one that records the server's feed locally
- * (the only case in which a client sets its own is_recording). */
+/* "Are we recording" for every readout and control: is_recording locally and
+ * on a legacy client (which records the server's feed on this machine since
+ * the v1.2.8 sync), the MISRC-M/2 peer state on an M-Client. */
 bool gui_app_effective_recording(const gui_app_t *app);
 /* "Is there a capture the controls act on": is_capturing locally, the
  * server's capture state on a net client (where is_capturing only means the

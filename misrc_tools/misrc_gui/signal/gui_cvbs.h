@@ -192,9 +192,20 @@ typedef struct {
 
     // Per-line streaming rings: the CONCEALED DEMOD of the previous
     // same-component line (deviation units - the click-concealment row-2
-    // borrow domain; the one-line-hold finals live file-scope in the .c).
+    // borrow domain).
     float  prev_demod[2][CVBS_SECAM_MAX_DEC]; // [0] last D'B, [1] last D'R
     int    prev_dec_count[2];    // Decimated samples held per ring row
+    // One-line hold: the previous same-component line's FINAL (u01/v01
+    // units) - [0] D'B, [1] D'R - and the de-emphasis IIR state carried
+    // across lines. Per decoder: as file-scope copies, the Video and Vector
+    // panels' SECAM decoders (both on the display thread, chunk after
+    // chunk) handed each other their last line at every chunk boundary.
+    float  hold_final[2][CVBS_SECAM_MAX_DEC];
+    int    hold_count[2];
+    bool   hold_picture[2];      // That held line was a picture line (its colour is real)
+    bool   line_pair_valid;      // This line's held component came from a picture line
+    double deemph_x1, deemph_y1;
+    unsigned filters_gen;        // Shared filter-cache generation this state follows
 
     // Filter cache: rebuilt when the locked carrier offset moves
     bool   filters_ready;
@@ -205,6 +216,25 @@ typedef struct {
     int    fields_reused;
     int    fields_nominal;
 } cvbs_secam_state_t;
+
+// Short, uniformly sampled ADC windows for raw rolling preview.
+typedef struct {
+    int16_t samples[6 * 256];      // Six 64 us lines at up to 4 MSPS
+    int count;
+    unsigned skip;
+    size_t last_end, last_window, last_match;
+    uint16_t matched_windows;
+    uint16_t picture_windows;
+    uint16_t noisy_windows; // Failed ADC windows without a quiet pulse-width interval
+    bool reacquiring_slice;
+    bool reslice_on_train; // Raw field ended without credible horizontal sync
+    size_t last_depth_pos, last_edge;
+    int tip_width; // In decimated samples at the current probe rate
+    int last_depth;  // ADC counts from the most recent matching window
+    size_t previous_line_end;
+    int16_t previous_line_means[64]; // Binned ADC line preceding a free-running field boundary
+    bool previous_line_h;
+} cvbs_raw_h_probe_t;
 
 // VBI / field sync state (persistent across buffers). Ported from the
 // verified VHS FM decoder model (gui_rf_preview.c): pulses are classified
@@ -226,6 +256,9 @@ typedef struct {
                                    // the converged line period carries the
                                    // quantization bias
     size_t last_h_pos;             // Start of the last classified H pulse
+    cvbs_raw_h_probe_t raw_h_probe;
+    uint32_t lines_with_h;         // One bit per PLL line with at least one classified H pulse
+    uint32_t lines_at_h_cadence;   // H edges separated by one physical line
     size_t last_classified_pos;    // Start of the last EQ-or-H classified pulse
                                    // (rate self-calibration spacing source; any
                                    // classified pulse counts because a wrong
@@ -246,6 +279,25 @@ typedef struct {
     int reject_cadence;             // Rejected for cadence outside profile
     int reject_parity;              // Rejected for parity phase/cadence errors
     char last_reject_reason[80];    // Last rejection reason
+    // Measured time between consecutive vertical-interval broad-pulse
+    // trains (us), from a slicer of its own (cvbs_field_detect), so it is
+    // valid when the decoder runs the wrong standard (PAL ~20000, NTSC
+    // ~16683). Read by the composite vectorscope's Auto system detection.
+    // Field-period detector (Auto system): its own tip-relative slicer,
+    // independent of the decoder's standard and committed levels.
+    double fp_tip, fp_peak;         // Peak-hold sync tip / signal peak
+    bool fp_init, fp_in_low;
+    size_t fp_low_start;            // Current low run's start
+    size_t fp_last_broad;           // Last broad pulse start
+    size_t fp_pair_pos;             // Newest broad of a half-line PAIR
+    size_t broad_train_pos;         // First broad of the last train
+    double last_field_us;
+    uint32_t field_measures;        // Increments with each measurement
+    // Raw-sample ring (by global sample index) for the H-edge refinement
+    // (cvbs_refine_h_edge): the classified pulse's own tip / front porch.
+    int16_t h_ring[8192];          // CVBS_H_RING: raw samples by global index
+                                   // (H-edge refinement; picture chroma comb
+                                   // reads 1-2 lines back)
 } cvbs_vsync_state_t;
 
 // Histogram-based level detection buffer size
@@ -287,6 +339,8 @@ typedef struct {
 #define CVBS_LINE_BUFFER_SIZE   13100
 
 // Main decoder structure
+typedef struct cvbs_receiver cvbs_receiver_t;
+
 typedef struct cvbs_decoder {
     // Track whether we've received each field for the current frame
     bool field_ready[2];
@@ -295,6 +349,9 @@ typedef struct cvbs_decoder {
     uint64_t field_sequence;          // Monotonic sequence number for completed fields
     uint64_t field_last_update_seq[2];// Last sequence value written to each field buffer
     // Frame state
+    struct cvbs_ntsc_history *ntsc_history;
+    bool ntsc_wait_for_anchor;
+    cvbs_receiver_t *receiver;     // Opt-in NTSC/PAL 50-ohm receiver
     cvbs_frame_state_t state;
 
     // Decoder configuration
@@ -303,6 +360,7 @@ typedef struct cvbs_decoder {
     cvbs_tape_mode_t tape_mode;         // SP/LP/ELP
     cvbs_osd_mode_t osd_mode;           // Off / Minimal / Stats
     cvbs_frame_view_t frame_view_mode;  // Active-only vs full-frame view
+    int field_view;                     // CVBS_FIELD_VIEW_*: Frame / Split / Field
     cvbs_level_mode_t level_mode;       // Auto-adaptive vs fixed video levels
     cvbs_sync_mode_t sync_mode;         // Auto-adaptive vs fixed H/V sync behavior
     bool fixed_levels_valid;            // Fixed mode has latched levels from signal
@@ -330,6 +388,9 @@ typedef struct cvbs_decoder {
     uint8_t *display_front;        // Front buffer - read by render thread
     uint8_t *display_back;         // Back buffer - written by display thread
     atomic_int display_ready;      // 1 when back buffer has new frame to swap
+    bool hold_frame_for_relock;    // Keep the front buffer through a 50-ohm switch
+    int display_back_field;        // field_buffer index of the field that completed display_back
+    int display_front_field;       // ... and of display_front (Field view picks its rows)
 
     /* Optional borrowed RGB24 frame callback; set only while decode is stopped. */
     void (*monitor_frame_sink)(void *context, const uint8_t *rgb,
@@ -382,8 +443,26 @@ typedef struct cvbs_decoder {
     // vector is measured per decoded line in the line-local carrier frame;
     // prev_burst_phase carries the PAL V-switch alternation between lines.
     cvbs_colour_mode_t colour_mode; // Auto: burst-gated baseband chroma
+    // false = no picture consumer (a vectorscope-only feed): the line decode
+    // stops after the sync/porch/vectorscope work and the per-field
+    // deinterlace + frame copies are skipped. Measured live 2026-11-16: the
+    // Vector panel's own feed cost 1.1 ms of the 1.64 ms frame budget at
+    // 40 MSPS with the picture pass it never displayed.
+    bool pixels_wanted;
     double prev_burst_phase;         // Previous line's burst phase (PAL V-switch)
     int prev_burst_valid;           // Previous line had a usable burst
+
+    // Optional composite vectorscope sink (Vectorscope panel only; NULL =
+    // no per-pixel cost). Receives the burst-locked U/V of every active
+    // picture pixel and a field-end publish. Set only while stopped.
+    struct gui_vectorscope *vscope;
+    // Line-locked chroma state for the vectorscope sink (gui_cvbs.c;
+    // allocated on the first staged line, freed by gui_cvbs_cleanup).
+    struct cvbs_vscope_ll *vscope_ll;
+    // Optional waveform monitor sink (WFM panel only; NULL = no per-line
+    // cost): every locked line on its sub-sample 0H grid plus a field-end
+    // publish (gui_wfm.h). Set only while stopped.
+    struct gui_wfm *wfm;
 
     // SECAM FM-chroma state (active when the format is CVBS_FORMAT_SECAM and
     // colour_mode is AUTO; see cvbs_secam_state_t above)
@@ -455,8 +534,10 @@ typedef struct cvbs_decoder {
         Rectangle decoder_btn_rect;    // Hit box for decoder mode button
         Rectangle osd_btn_rect;        // Hit box for OSD mode button
         Rectangle frame_btn_rect;      // Hit box for frame mode button
+        Rectangle fields_btn_rect;     // Hit box for the field view button
         Rectangle level_btn_rect;      // Hit box for levels mode button
         Rectangle sync_btn_rect;       // Hit box for sync mode button
+        Rectangle receiver_btn_rect;
         Rectangle colour_btn_rect;    // Hit box for colour mode button
         Rectangle system_btn_rect;     // Hit box for system selector button
         Rectangle tape_btn_rect;       // Hit box for tape family selector button
@@ -502,6 +583,14 @@ void gui_cvbs_cleanup(cvbs_decoder_t *decoder);
 
 // Reset decoder state (clear frame, reset sync)
 void gui_cvbs_reset(cvbs_decoder_t *decoder);
+
+// Enable the software 50-ohm receiver for NTSC/PAL CVBS. SECAM switches to PAL.
+// Serialize with sample processing and other decoder configuration changes.
+bool gui_cvbs_set_50ohms(cvbs_decoder_t *decoder, bool enabled);
+// The Video panel shows the 50 Ω control only where query(app, channel)
+// says the channel's source is a DdD (device or DdD file); without a query
+// it is hidden (harrypm 2026-11-25). App: gui_source_is_ddd.
+void gui_cvbs_set_ddd_query(bool (*query)(gui_app_t *app, int channel));
 
 //-----------------------------------------------------------------------------
 // Decoding
@@ -580,11 +669,138 @@ void gui_cvbs_get_secam_diag(cvbs_decoder_t *decoder,
                              int *fields_calibrated, int *fields_reused,
                              int *fields_nominal);
 
+//-----------------------------------------------------------------------------
+// Composite feed (the CVBS plugin's decode pipeline without the Video panel)
+//-----------------------------------------------------------------------------
+
+// The CVBS plugin's exact decode chain (fixed-rate resampler + decoder),
+// created in the persisted default system. Used by the composite vectorscope
+// and waveform monitor panels. Not thread-safe: create/destroy/set_system/process on one thread
+// (the display thread) or while that thread is not processing.
+typedef struct gui_cvbs_feed gui_cvbs_feed_t;
+gui_cvbs_feed_t *gui_cvbs_feed_create(void);
+void gui_cvbs_feed_destroy(gui_cvbs_feed_t *feed);
+void gui_cvbs_feed_process(gui_cvbs_feed_t *feed, const int16_t *samples,
+                           size_t count, uint32_t sample_rate);
+cvbs_decoder_t *gui_cvbs_feed_decoder(gui_cvbs_feed_t *feed);
+// 0=PAL, 1=NTSC, 2=SECAM (the System selector's value space).
+void gui_cvbs_feed_set_system(gui_cvbs_feed_t *feed, int system_select);
+// Display frame sequence, bumped by panel_process_all once per frame: keys
+// the per-frame resample cache shared by the Video and Vector feeds.
+extern uint64_t g_cvbs_display_frame_seq;
+// false: the feed drives a vectorscope only (no picture decode, see
+// cvbs_decoder_t.pixels_wanted). Default true.
+void gui_cvbs_feed_set_pixels(gui_cvbs_feed_t *feed, bool wanted);
+
+// The composite vectorscope panel registers its Test Gen follow hook here
+// (queues a system change 0..2, applied on the panel's decode thread).
+void gui_cvbs_set_vectorscope_follow(void (*follow)(void *state, int system_select));
+
+// A Video panel's (PANEL_VIEW_CVBS state) active decoder mode as a field
+// locator input (GUI_FIELD_LOCATE_CVBS / _FM: RF Preview and Tape Decode)
+// and its system's lines per frame (625 / 525). The Spectro panel keys its
+// paused window's field / frame markers to it.
+bool gui_video_panel_sync_source(const void *state, int *mode, int *lines_per_frame);
+// A Video panel's decoder (0 CVBS, 1 Tape Decode, 2 RF Preview; -1 no
+// state) and switching it, as the panel's decoder button does. Saved per
+// channel in the settings (video_decoder_a / _b).
+int gui_video_panel_get_decoder(const void *state);
+// ITU field 1's parity (field_buffer index) in this decoder - the Spectro's
+// f1 - and the parity Split draws on top (field 1; gui_cvbs_field_order_test).
+int gui_cvbs_field1_parity(const cvbs_decoder_t *decoder);
+int gui_cvbs_split_top_parity(const cvbs_decoder_t *decoder);
+// Weave row -> parity, and the Split / Field texture row of a frame row.
+int gui_cvbs_row_parity(int row);
+int gui_cvbs_split_row(int row, int frame_rows, int top_parity, int *top_rows);
+// Field view of the Video panel decoders (harrypm 2026-11-19, like
+// tbc-analyse): Frame = the woven frame; Split = the two fields stacked
+// (the frame-top field above the other, each at field height); Field = the
+// newest field alone, stretched (line-doubled) to the frame height.
+#define CVBS_FIELD_VIEW_FRAME 0
+#define CVBS_FIELD_VIEW_SPLIT 1
+#define CVBS_FIELD_VIEW_FIELD 2
+// --video-fields frame|split|field: launch state of new Video panels.
+bool gui_video_apply_field_view_arg(const char *value);
+// --video-frame active|full: Frame of new Video panels (default Full).
+bool gui_video_apply_frame_arg(const char *value);
+// --video <key=value,...>: decoder mode of new Video panels (harrypm
+// 2026-11-27: "all modes should have CLI load commands"): decoder=cvbs|rf,
+// system=pal|ntsc|secam|mesecam, format=vhs|betamax|laserdisc (RF Preview).
+// Applied at creation and again after a saved setup is restored (the flag
+// wins).
+bool gui_video_apply_decoder_arg(const char *value);
+void gui_video_panel_apply_launch(void *state);
+void gui_video_panel_set_decoder(void *state, int decoder);
+// A Video slot's saved setup as "<cvbs|tape|rf>:<pal|ntsc|secam|mesecam>:
+// <vhs|betamax|laserdisc|->:<frame|split|field>:<active|full>" (the active
+// decoder's system, RF format family, field view and Frame mode), and
+// restoring one (missing or unknown parts keep the panel's defaults; older
+// shorter specs and a bare "rf" still load).
+void gui_video_panel_describe(const void *state, char *buf, size_t size);
+bool gui_video_panel_restore(void *state, const char *spec, size_t len);
+// Same hook for any other panel view driven by its own composite feed (the
+// waveform monitor).
+void gui_cvbs_set_feed_follow(panel_view_type_t view,
+                              void (*follow)(void *state, int system_select));
+
 // UI publishes active routes once per frame. Extraction does not use the display DSP lock.
 void gui_video_update_rf_routes(gui_app_t *app);
 // Continuous RF input from extraction; samples are copied into bounded workers.
 #include "../processing/gui_rf_preview_worker.h"
+void gui_video_reset_rtlsdr(gui_app_t *app);
+void gui_video_submit_rtlsdr(gui_app_t *app, const uint8_t *iq, size_t count,
+                             const gui_rf_block_info_t *info);
 void gui_video_submit_rf(gui_app_t *app, const int16_t *samples_a, const int16_t *samples_b,
                           size_t count_a, size_t count_b, const gui_rf_block_info_t info[2],
                           bool input_supported);
+// Hi-Fi on CH3/4 (processing/gui_hifi34.c). The tap sees every RF block
+// gui_video_submit_rf gets (extraction thread, must not wait); the monitor
+// override (main thread, per frame) names the worker that replaces the
+// panels' RF audio source, or NULL. Set once at startup.
+typedef void (*gui_video_rf_tap_fn)(gui_app_t *app, const int16_t *samples_a,
+                                    const int16_t *samples_b, size_t count_a, size_t count_b,
+                                    const gui_rf_block_info_t info[2], bool input_supported);
+void gui_video_set_rf_tap(gui_video_rf_tap_fn tap,
+                          gui_rf_preview_worker_t *(*monitor_override)(gui_app_t *app));
+// Before destroying a worker that may be the monitor source (main thread).
+void gui_video_forget_rf_audio_source(const void *worker);
+// Scopes on the RF Preview output (signal/gui_rf_scopes.c): provider of a
+// channel's scope sink while used (set once at startup).
+void gui_video_set_rf_scope_provider(const gui_rf_scope_sink_t *(*provider)(int channel));
+// Radio panel feed (signal/gui_demod.c): every capture block, continuous,
+// on the extraction / RTL-SDR thread (must not wait). Real RF: a / b per
+// channel; RTL-SDR: interleaved u8 I/Q pairs. Set once by the Radio panel.
+typedef void (*gui_video_radio_tap_fn)(gui_app_t *app, const int16_t *a, const int16_t *b,
+                                       size_t count_a, size_t count_b,
+                                       const uint8_t *iq_u8, size_t iq_pairs,
+                                       const gui_rf_block_info_t info[2]);
+void gui_video_set_radio_tap(gui_video_radio_tap_fn tap);
+// Format (GUI_RF_PAL / GUI_RF_NTSC) of the RF Preview a Video panel on this
+// channel runs, -1 if none (or SECAM: no scope feed). Main thread.
+int gui_video_channel_rf_format(gui_app_t *app, int channel);
+// The decoded picture of the first Video panel on this channel (CVBS RGB24
+// display buffer or the RF Preview RGBA frame) plus the active picture
+// rectangle inside it (the Video panel's Active crop). Main thread only;
+// the pixels stay valid until the next Video render. False if none.
+typedef struct {
+    const uint8_t *pixels;
+    int width, height, stride, bpp;     // bpp 3 (RGB) or 4 (RGBA)
+    int active_x, active_y, active_w, active_h;
+    uint64_t generation;                // RF frame serial, 0 for CVBS
+} gui_video_frame_view_t;
+bool gui_video_channel_frame(gui_app_t *app, int channel, gui_video_frame_view_t *out);
+// Player mode: the decoder and TV system a playback file's NAME implies
+// (harrypm 2026-11-26). Tokens split on non-alphanumerics, any case:
+// cvbs / composite -> CVBS (wins over rf: MISRC names CVBS captures
+// "..._Video_RF_..."); rf / fm / vhs / svhs / betamax / beta / superbeta /
+// laserdisc / ld -> RF Preview (+ its format family); pal / ntsc / secam /
+// mesecam -> system. A hifi file with no video token gives no decoder.
+// decoder -1 / system -1 / family -1 = no hint. True if anything matched.
+bool gui_video_name_hint(const char *path, int *decoder, int *system, int *family);
+// Apply those hints to every Video panel on the channel (main thread, the
+// first time a file is opened); summary gets e.g. "RF Preview, NTSC".
+// Off with --name-hints off.
+bool gui_video_apply_name_hints(gui_app_t *app, int channel, const char *path,
+                                char *summary, size_t summary_size);
+bool gui_video_apply_name_hints_arg(const char *value);
 #endif // GUI_CVBS_H

@@ -7,18 +7,30 @@
 
 #include "gui_cvbs.h"
 #include "../visualization/gui_panel.h"
+#include "gui_vectorscope.h"
+#include "gui_wfm.h"
+#include "../input/gui_playback.h"
 #include "../output/gui_audio.h"
+#include "../output/gui_record.h"
 #include "gui_trigger.h"
+#include "gui_field_locate.h"
 #include "gui_vhs_fm.h"
+#include "gui_vhs_hifi.h"
 #include "gui_rf_preview_geometry.h"  // shared full-frame display aspect
 #include "../processing/gui_rf_preview_pressure.h"
 #include "../visualization/gui_text.h"
 #include "../ui/gui_ui.h"
 #include "../../common/threading.h"
+#include "../../common/rb_event.h"
+#include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #ifndef LIBSOXR_ENABLED
 #define LIBSOXR_ENABLED 0
@@ -168,6 +180,7 @@ static const char *cvbs_sync_mode_name(cvbs_sync_mode_t mode);
 static void cvbs_trace_mode_watch(cvbs_decoder_t *decoder, const char *source);
 static void cvbs_decoder_set_level_mode(cvbs_decoder_t *decoder, cvbs_level_mode_t mode, const char *source);
 static void cvbs_decoder_cycle_level_mode(cvbs_decoder_t *decoder, const char *source);
+static void cvbs_receiver_set_level_mode(cvbs_decoder_t *decoder, cvbs_level_mode_t mode);
 static void cvbs_decoder_set_sync_mode(cvbs_decoder_t *decoder, cvbs_sync_mode_t mode, const char *source);
 static void cvbs_decoder_cycle_sync_mode(cvbs_decoder_t *decoder, const char *source);
 static void cvbs_build_level_label(const cvbs_decoder_t *decoder, char *dst, size_t dst_len);
@@ -239,6 +252,11 @@ static inline const cvbs_baseband_profile_t *cvbs_profile(const cvbs_decoder_t *
            ? &cvbs_baseband_profiles[1] : &cvbs_baseband_profiles[0];
 }
 
+static inline bool cvbs_picture_line(const cvbs_baseband_profile_t *profile, int line) {
+    return line >= profile->picture_start_line &&
+           line < profile->picture_start_line + profile->picture_lines;
+}
+
 static inline int cvbs_us_to_samples(const cvbs_decoder_t *decoder, double us);
 
 // Live capture rate in Hz. The SELF-CALIBRATED rate (measured from the
@@ -256,12 +274,20 @@ static inline double cvbs_rate(const cvbs_decoder_t *decoder) {
     return rate > 1000000.0 ? rate : 40000000.0;
 }
 
+static void cvbs_ntsc_break_sequence(cvbs_decoder_t *decoder) {
+    free(decoder->ntsc_history);
+    decoder->ntsc_history = NULL;
+    decoder->ntsc_wait_for_anchor = true;
+}
+
 // Re-derive every sample-domain tracker after the effective (live or
 // measured) rate changed: the PLL period is sized at the rate before any
 // data arrives, and the period integral is capped at +-50 samples, so a
 // wrong scale can never track to the truth. Acquisition re-locks within a
 // few lines; a stable stream only fires this once per rate change.
 static void cvbs_rederive_sample_domain(cvbs_decoder_t *decoder) {
+    cvbs_ntsc_break_sequence(decoder);
+    memset(&decoder->vsync.raw_h_probe, 0, sizeof(decoder->vsync.raw_h_probe));
     decoder->pll.line_period = cvbs_nominal_line_period(decoder);
     decoder->pll.freq_adjust = 0.0;
     decoder->pll.phase_integral = 0.0;
@@ -348,6 +374,11 @@ static void cvbs_measure_hh_spacing(cvbs_decoder_t *decoder, double spacing) {
     double median = (n & 1)
         ? sorted[n / 2]
         : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+    // After a noisy dropout, sliced crossings can have a plausible median
+    // without a recurring line period. Keep the last timing reference until
+    // the central half of the spacings forms a cluster.
+    if (!decoder->receiver && decoder->decoder_mode == CVBS_DECODER_MODE_CVBS && n >= 32 &&
+        sorted[3 * n / 4] - sorted[n / 4] > median * 0.01) return;
     // The MEDIAN is the line-period estimate in every phase: robust to the
     // minority junk the bands admit (train half-lines pre-commit, the few
     // 1.5-2.5-line boundary gaps that fit inside the tight band - a MEAN
@@ -663,6 +694,7 @@ static void cvbs_decoder_set_level_mode(cvbs_decoder_t *decoder, cvbs_level_mode
         }
     }
 
+    cvbs_receiver_set_level_mode(decoder, decoder->level_mode);
     if (old_level_mode != decoder->level_mode) {
         TraceLog(LOG_INFO,
                  "CVBS MODE TRACE: source=%s field=level_mode old=%s new=%s",
@@ -693,6 +725,7 @@ static void cvbs_decoder_set_sync_mode(cvbs_decoder_t *decoder, cvbs_sync_mode_t
         return;
     }
 
+    cvbs_ntsc_break_sequence(decoder);
     decoder->sync_mode = mode;
     cvbs_reset_fixed_sync_lock(decoder);
     decoder->pll.locked = false;
@@ -750,11 +783,12 @@ static int32_t g_fir_acc[FILTERED_LINE_MAX];
 // thread fell behind, the feed buffer overran after ~8-10 s and every
 // drop kicked the sync chain). Doubles: the running sums reach ~4e7 and
 // window differences must keep full sample precision.
-static double g_pf_s[FILTERED_LINE_MAX + 1];
-static double g_pf_c[FILTERED_LINE_MAX + 1];
-static double g_pf_n[FILTERED_LINE_MAX + 1];
-static double g_pf_i[FILTERED_LINE_MAX + 1];
+static double g_pf_i[FILTERED_LINE_MAX + 1];    // chroma-chain output x carrier
 static double g_pf_q[FILTERED_LINE_MAX + 1];
+static double g_pf_y[FILTERED_LINE_MAX + 1];    // raw-line prefix (luma box mean)
+static double g_chroma_a[FILTERED_LINE_MAX];    // chroma chain scratch / output
+static double g_chroma_b[FILTERED_LINE_MAX];
+static int16_t g_comb_span[FILTERED_LINE_MAX + 8];  // comb partner, contiguous
 
 // Sync-edge delay of the pulse classifier, in SAMPLES: the PLL wrap (and so
 // the line buffer's k = 0) lands at the sync-pulse START CROSSING of the
@@ -770,6 +804,162 @@ static double g_pf_q[FILTERED_LINE_MAX + 1];
 // line's porch mean by ~+200 counts). The per-window +/-1/2 trims absorb
 // the residual sub-sample quantization.
 #define CVBS_SYNC_EDGE_DELAY_SAMPLES 8
+
+// H-EDGE REFINEMENT (real MS2130 NTSC bars, 2026-11-14, measured offline on
+// a raw dump): the sync slicer crosses the single-pole ~500 kHz filtered
+// edge (tau 11.8 samples) at a threshold that sits at the committed
+// tip/blank midpoint plus the latest porch clamp. After each vertical
+// interval the AC-coupling sag shifts the baseline AND the sync depth (-6%),
+// the clamp is stale (broad lines fail its gate), and the threshold sits
+// well off the pulse's own midpoint - where it crosses a tau-11.8 edge then
+// moves by up to ~16 samples (0.4 us at 40 MSPS), decaying over ~100 lines:
+// every field's top bent, the two fields' edges disagreed (jagged verticals
+// in the weave) and the vectorscope's line-delay comb mixed misaligned
+// lines. Re-measured at each pulse's OWN 50% point (its tip vs its front
+// porch, on lightly smoothed raw samples) the same capture's H edges run
+// 0.04-sample rms line to line and 1.4 samples p2p over the field (vs 0.34
+// and 21). Each classified H sync is re-timed that way and mapped back to
+// the edge convention every window uses: edge = TRUE sync start (the raw
+// 50% crossing) + CVBS_SYNC_EDGE_DELAY_SAMPLES, so `edge - delay` lands on
+// the real sync start exactly instead of wherever the threshold sat.
+// Measured (offline harness, 4fsc, line-to-line rms / field p2p samples):
+// MS2130 NTSC 6.0 / 15.6 -> 0.007 / 0.025; Test Gen 0.70 / 5.5 -> 0.15 /
+// 0.37.
+#define CVBS_H_RING 8192          // == sizeof h_ring; > 2 PAL lines + a line
+static bool g_cvbs_h_refine = true;   // Tests compare against the slicer edge
+
+// SUB-SAMPLE LINE PLACEMENT. A line wraps on a WHOLE sample (the first sample
+// with phase >= period), so the line buffer starts 0..1 sample after the true
+// line origin, and the pixel loop used to read buffer index k as line position
+// k. At the panel's ~4x-fsc decode rate (14.3 / 17.9 MHz) one sample is ~one
+// output pixel, and the fraction walks with the non-integer line length
+// (908.84 samples NTSC, 1145.6 PAL): measured on an analytic composite with
+// exact timing, every vertical edge sawtoothed -0.13 px per line with a
+// ~0.9 px snap back (1 px p2p, every system). At decode time the PLL phase is
+// (next sample - this line's snapped sync origin), so phase - buffer_count
+// is the buffer's measured offset from its OWN sync edge (the wrap fraction
+// plus any period-prediction residual); the pixel loop samples position
+// x - offset (linear on the luma-filtered line, fractional prefix-sum bounds
+// on the colour path).
+static bool g_cvbs_subsample_line = true;   // Tests compare against whole-sample
+
+// PICTURE CHROMA CHAIN: the composite vectorscope's front end
+// (cvbs_vscope_ll_line) ahead of the picture's burst-locked quadrature
+// demod - a line-delay comb (NTSC 1 line, PAL 2 lines; luma cancels on
+// vertically uniform content, chroma inverts over the delay) then a
+// two-stage half-cycle bandpass. The demod window used to see the raw
+// composite, so a luma STEP inside the 2-cycle window correlated with the
+// carrier at the carrier's absolute phase while the burst reference turns
+// 180 deg (NTSC) / 270 deg (PAL) per line: every colour transition decoded
+// with alternating hue fringes and a 2-line zigzag (~1 px PAL, ~0.5 px
+// NTSC on the Test Gen bars, the same on the real MS2130 SMPTE capture).
+// The burst goes through the same chain, so the burst-referenced gain
+// cancels the chain's gain. Luma keeps the raw line's box mean.
+static bool g_cvbs_pic_comb = true;   // Tests compare against bandpass alone
+#define CVBS_H_REFINE_OFFSET ((double)CVBS_SYNC_EDGE_DELAY_SAMPLES)
+
+static double cvbs_h_box(const int16_t *ring, int64_t k, int h) {
+    double s = 0.0;
+    for (int64_t j = k - h; j <= k + h; j++) s += ring[j & (CVBS_H_RING - 1)];
+    return s / (double)(2 * h + 1);
+}
+
+// FIELD PERIOD for Auto system detection (the composite vectorscope), from
+// the vertical interval's BROAD pulses on a slicer of its own: tip = a
+// peak-hold minimum leaking up 1% of the span per line, peak = a peak-hold
+// maximum leaking down 0.2% per line, slice at tip + 15% of the span (mid
+// sync for a full-range picture, inside the sync on a black one). The
+// decoder's own slicer cannot be used: run on the WRONG standard its level
+// commit reads the "porch" inside the active picture (PAL windows on an
+// NTSC line) and the slicing level lands in the picture - measured 2026-11-14
+// on NTSC bars into a PAL decoder: ~100k junk sub-microsecond pulses in 2 s,
+// broads 24-28 us but rarely at clean half-line cadence, Auto starved.
+// Only the vertical interval puts two broad (19-36 us) pulses half a line
+// (28-36 us) apart; a train starts at the first such pair after >= 8 lines
+// without one, timed from the pair's first broad; one field = train start
+// to train start.
+static void cvbs_field_broad(cvbs_vsync_state_t *vs, size_t pos, double rate_hz) {
+    double dt_us = vs->fp_last_broad
+        ? (double)(pos - vs->fp_last_broad) / rate_hz * 1e6 : 1e9;
+    if (dt_us > 28.0 && dt_us < 36.0) {
+        if (vs->fp_pair_pos == 0 ||
+            (double)(pos - vs->fp_pair_pos) / rate_hz * 1e6 > 8.0 * 64.0) {
+            size_t train = vs->fp_last_broad;       // The pair's first broad
+            if (vs->broad_train_pos && train > vs->broad_train_pos) {
+                vs->last_field_us = (double)(train - vs->broad_train_pos) / rate_hz * 1e6;
+                vs->field_measures++;
+            }
+            vs->broad_train_pos = train;
+        }
+        vs->fp_pair_pos = pos;
+    }
+    vs->fp_last_broad = pos;
+}
+
+static inline void cvbs_field_detect(cvbs_vsync_state_t *vs, double fv, size_t pos,
+                                     double rate_hz, double leak_per_sample) {
+    if (!vs->fp_init) {
+        vs->fp_tip = vs->fp_peak = fv;
+        vs->fp_init = true;
+    }
+    double span = vs->fp_peak - vs->fp_tip;
+    if (fv < vs->fp_tip) vs->fp_tip = fv; else vs->fp_tip += span * leak_per_sample;
+    if (fv > vs->fp_peak) vs->fp_peak = fv; else vs->fp_peak -= span * leak_per_sample * 0.2;
+    bool low = fv < vs->fp_tip + 0.15 * span;
+    if (low && !vs->fp_in_low) {
+        vs->fp_in_low = true;
+        vs->fp_low_start = pos;
+    } else if (!low && vs->fp_in_low) {
+        vs->fp_in_low = false;
+        double w_us = (double)(pos - vs->fp_low_start) / rate_hz * 1e6;
+        if (w_us >= 19.0 && w_us <= 36.0) cvbs_field_broad(vs, vs->fp_low_start, rate_hz);
+    }
+}
+
+// Diagnostics (tests): count and summed shift of the refined edges.
+static uint64_t g_h_refine_count;
+static double g_h_refine_shift_sum;
+
+// `now` = one past the newest stored sample's global index.
+static bool cvbs_refine_h_edge(const cvbs_vsync_state_t *vs, double rate_hz,
+                               int64_t now, double start_sub, double *out) {
+    const double us = rate_hz / 1e6;
+    int hw = (int)lrint(0.1 * us);
+    if (hw < 1) hw = 1;
+    double e = start_sub - CVBS_H_REFINE_OFFSET;    // Raw-domain estimate
+    for (int it = 0; it < 2; it++) {
+        int64_t p0 = llrint(e - 1.0 * us), p1 = llrint(e - 0.35 * us);
+        int64_t t0 = llrint(e + 1.0 * us), t1 = llrint(e + 3.0 * us);
+        int64_t s0 = llrint(e - 0.6 * us), s1 = llrint(e + 0.6 * us);
+        int64_t lo = (p0 < s0 - hw ? p0 : s0 - hw);
+        int64_t hi = (t1 > s1 + 1 + hw ? t1 : s1 + 1 + hw);
+        if (lo < 0 || hi >= now || now - lo > CVBS_H_RING) return false;
+        if (p1 <= p0 || t1 <= t0) return false;
+        double porch = 0.0, tip = 0.0;
+        for (int64_t k = p0; k < p1; k++) porch += vs->h_ring[k & (CVBS_H_RING - 1)];
+        for (int64_t k = t0; k < t1; k++) tip += vs->h_ring[k & (CVBS_H_RING - 1)];
+        porch /= (double)(p1 - p0);
+        tip /= (double)(t1 - t0);
+        if (porch - tip < 8.0) return false;
+        double mid = 0.5 * (porch + tip);
+        bool found = false;
+        double a = cvbs_h_box(vs->h_ring, s0, hw);
+        for (int64_t k = s0; k < s1; k++) {
+            double b = cvbs_h_box(vs->h_ring, k + 1, hw);
+            if (a >= mid && b < mid) {
+                e = (double)k + (a - mid) / (a - b);
+                found = true;
+                break;
+            }
+            a = b;
+        }
+        if (!found) return false;
+    }
+    *out = e + CVBS_H_REFINE_OFFSET;
+    g_h_refine_count++;
+    g_h_refine_shift_sum += *out - start_sub;
+    return true;
+}
 
 //============================================================================
 // SECAM FM chroma (backlog item 4)
@@ -888,6 +1078,22 @@ static double g_secam_final[CVBS_SECAM_MAX_DEC];     // post de-emphasis D'x (IR
 static float  g_secam_u[CVBS_SECAM_MAX_DEC];         // pixel-loop u01 per dec sample
 static float  g_secam_v[CVBS_SECAM_MAX_DEC];
 static double g_secam_porch_f[40];                   // porch window fInst (median)
+static float  g_secam_adv[CVBS_SECAM_MAX_DEC];       // Advanced vectorscope: own component
+
+// The last decoded line's identification and porch measurement, for the
+// Advanced (transmitted) SECAM vectorscope (set by cvbs_secam_decode_line).
+static struct {
+    bool is_red;          // This line carries D'R (else D'B)
+    bool ident_decisive;  // The porch sat within 40 kHz of exactly one carrier
+    bool porch_ok;
+    double porch_freq;    // Bell-free porch median, Hz
+    double porch_env;     // Bell-free porch envelope (analytic magnitude)
+    double zero;          // This line's rest (the demod's reference), Hz
+    double field_zero;    // The field-tracked rest for this component, Hz
+    double killer;        // Colour-killer envelope level
+    int a0, a1;           // Active window, decimated samples
+    int p0, p1;           // Porch window, decimated samples
+} g_secam_line;
 
 // Rate-relative decimation state (set by cvbs_secam_build_filters; the
 // pixel loop and the porch windows read these):
@@ -895,12 +1101,10 @@ static int g_secam_decim = 8;        // decimation factor for the current rate
 static int g_secam_lp_taps = 41;     // band FIR tap count for the current rate
 static int g_secam_dec_count = 0;    // the last line's decimated sample count
 
-// One-line-hold rings: the previous same-component line's FINAL D'x (IRE
-// fractions, post de-emphasis) per component. File-scope like the other
-// per-line scratch (single decoder instance; cleared when the filters
-// rebuild).
-static float  g_secam_hold_final[2][CVBS_SECAM_MAX_DEC];
-static int    g_secam_hold_count[2];
+// The one-line-hold rings and the de-emphasis IIR state live per decoder
+// (cvbs_secam_state_t); a filter rebuild bumps this generation and each
+// decoder clears its own carried state when it next sees the new value.
+static unsigned g_secam_coeffs_gen = 0;
 
 static void cvbs_secam_bell_apply(int dec_count);
 
@@ -916,7 +1120,6 @@ static double g_secam_lp[CVBS_SECAM_FIR_TAPS_MAX];    // band low-pass (real, sy
 // rebuild (rate/centre move), where the state re-enters from the
 // porch-zero rest and settles within the sync/porch region.
 static double g_secam_deemph_b0, g_secam_deemph_b1, g_secam_deemph_a1;
-static double g_secam_deemph_x1, g_secam_deemph_y1;
 // Cloche (see cvbs_secam_bell_apply): the reference bell factored about
 // the mix-down (block) centre into C * (1 + j n~ fb)/(1 + j d~ fb) and
 // bilinear-mapped to a complex one-pole/one-zero section (12 real mults
@@ -969,10 +1172,10 @@ static void cvbs_secam_build_filters(double rate, double block_centre_hz) {
                               0.5 * (CVBS_SECAM_BAND_FLAT_HZ
                                      + CVBS_SECAM_BAND_STOP_HZ), rate);
 
-    // Clear the one-line-hold rings on any rebuild (rate/centre change:
-    // the hold would bridge across a discontinuity).
-    g_secam_hold_count[0] = 0;
-    g_secam_hold_count[1] = 0;
+    // Every decoder clears its one-line hold and de-emphasis state on any
+    // rebuild (rate/centre change: the hold would bridge across a
+    // discontinuity) - see the generation check in cvbs_secam_decode_line.
+    g_secam_coeffs_gen++;
 
     // Cloche factors: the reference bell A(f) = (1 + j1.26 F)/(1 + j16 F),
     // F = f/c_bell - c_bell/f, at the TRUE frequency f. After mix-down by
@@ -1081,8 +1284,6 @@ static void cvbs_secam_build_filters(double rate, double block_centre_hz) {
         g_secam_deemph_b0 = (1.0 + kz) / (1.0 + kp);
         g_secam_deemph_b1 = (1.0 - kz) / (1.0 + kp);
         g_secam_deemph_a1 = (1.0 - kp) / (1.0 + kp);
-        g_secam_deemph_x1 = 0.0;
-        g_secam_deemph_y1 = 0.0;
     }
 
     // Luma notch (2nd-order, broad) at the block centre: removes the steady
@@ -1128,7 +1329,11 @@ static void cvbs_secam_notch_line(int16_t *line, int n) {
                     - g_secam_notch_a1 * y1 - g_secam_notch_a2 * y2;
         x2 = x1; x1 = x0;
         y2 = y1; y1 = y0;
-        line[i] = (int16_t)lrint(y0);
+        // Round half away from zero by add-and-truncate (no libm call per
+        // sample; lrint was ~16 ns each = ~40 us per SECAM line).
+        if (y0 > 32767.0) y0 = 32767.0;
+        if (y0 < -32768.0) y0 = -32768.0;
+        line[i] = (int16_t)(y0 + (y0 >= 0.0 ? 0.5 : -0.5));
     }
 }
 
@@ -1371,6 +1576,11 @@ static void cvbs_secam_decode_line(cvbs_decoder_t *decoder,
         || fabs(block_centre - g_secam_coeffs_centre) > CVBS_SECAM_RECENTRE_HZ) {
         cvbs_secam_build_filters(rate, block_centre);
     }
+    if (s->filters_gen != g_secam_coeffs_gen) {
+        s->filters_gen = g_secam_coeffs_gen;
+        s->hold_count[0] = s->hold_count[1] = 0;
+        s->deemph_x1 = s->deemph_y1 = 0.0;
+    }
 
     // ---- Mix the block band down to baseband (incremental NCO, resync
     // every 256 samples like the PAL carrier tables). Per-line phase reset
@@ -1547,24 +1757,39 @@ static void cvbs_secam_decode_line(cvbs_decoder_t *decoder,
     if (a0 < 0) a0 = 0;
     if (a1 > dec_count) a1 = dec_count;
 
-    // The picture demod runs on the BELL-FREE discriminator (g_secam_fref):
-    // measured on the studio fixture, the bilinear cloche's asymmetric phase
-    // response (its centre sits 42 kHz below the block centre) biased the
-    // BELLED carrier readings by -19.5 kHz at foR / ~0-10 kHz at foB, and
-    // its amplitude tilt dropped the strongly-deviated sidebands' envelope
-    // (|A|~0.3 at +-390 kHz) below the concealment's 12 dB dip floor,
-    // squashing whole bars to ~+0.25 D'x. The bell-free path reads the
-    // carriers within tens of Hz (the porch/ident already use it - the
-    // reference's fInstRef). The bell stays built + verified by the
-    // numeric-match contract; carrying it into the demod is future work
-    // (pre-warp correction or a magnitude-only post-demod shaping).
+    g_secam_line.is_red = is_red;
+    g_secam_line.ident_decisive = near_for != near_fob;
+    g_secam_line.porch_ok = porch_ok;
+    g_secam_line.porch_freq = porch_freq;
+    g_secam_line.porch_env = porch_env;
+    g_secam_line.zero = zero;
+    g_secam_line.field_zero = field_zero;
+    g_secam_line.killer = killer_level;
+    g_secam_line.a0 = a0;
+    g_secam_line.a1 = a1;
+    g_secam_line.p0 = p0 / decim;
+    g_secam_line.p1 = p1 / decim;
+
+    // The picture demod runs on the BELL path (g_secam_f, through the
+    // receiver's anti-bell): every real SECAM signal carries the encoder's
+    // HF bell, and its phase response bends D'R and D'B transitions
+    // differently (their rest carriers sit on opposite sides of the bell
+    // centre) unless the receiver undoes it - measured on the vectorscope as
+    // wiggling, U/V-skewed transitions (12% / 5.6% of the points off the
+    // straight transitions vs 2.9% through the anti-bell). The bell-free
+    // path (g_secam_fref) keeps the porch, zero and ident measurements, and
+    // the concealment / killer envelopes stay bell-free (lpre), so the
+    // anti-bell's amplitude tilt never trips the dip floor. History: until
+    // 2026-11-16 this read g_secam_fref, tuned on a BELL-LESS synthetic
+    // fixture (where an anti-bell can only distort); the fixtures now carry
+    // the encoder's bell.
     for (int i = 0; i < dec_count; i++) {
         double d = 0.0;
         if (picture_line && i >= a0 && i < a1 && killer_level > 0.0) {
             double env = sqrt(g_secam_lpre[i] * g_secam_lpre[i]
                               + g_secam_lpim[i] * g_secam_lpim[i]);
             if (env >= killer_level) {
-                d = (g_secam_fref[i] - zero) / deviation;
+                d = (g_secam_f[i] - zero) / deviation;
             }
         }
         if (d < lo_bound) d = lo_bound;
@@ -1666,14 +1891,14 @@ static void cvbs_secam_decode_line(cvbs_decoder_t *decoder,
         // (slot 1). An earlier [is_red ? 1 : 0] here read the line's OWN
         // component slot - feeding the previous own-component value into
         // the wrong axis and scrambling every bar.
-        const float *hold_prev = g_secam_hold_final[is_red ? 0 : 1];
-        const int hold_count = g_secam_hold_count[is_red ? 0 : 1];
+        const float *hold_prev = s->hold_final[is_red ? 0 : 1];
+        const int hold_count = s->hold_count[is_red ? 0 : 1];
         for (int i = 0; i < dec_count; i++) {
             double y = g_secam_deemph_b0 * g_secam_demod[i]
-                       + g_secam_deemph_b1 * g_secam_deemph_x1
-                       - g_secam_deemph_a1 * g_secam_deemph_y1;
-            g_secam_deemph_x1 = g_secam_demod[i];
-            g_secam_deemph_y1 = y;
+                       + g_secam_deemph_b1 * s->deemph_x1
+                       - g_secam_deemph_a1 * s->deemph_y1;
+            s->deemph_x1 = g_secam_demod[i];
+            s->deemph_y1 = y;
             g_secam_final[i] = y;
         }
         // u01/v01 per decimated sample: this line's component from the
@@ -1702,10 +1927,16 @@ static void cvbs_secam_decode_line(cvbs_decoder_t *decoder,
         // scrambling every bar). The struct ring keeps the CONCEALED DEMOD
         // (deviation units) for the next line's row-2 concealment borrow.
         for (int i = 0; i < dec_count; i++) {
-            g_secam_hold_final[is_red ? 1 : 0][i] =
+            s->hold_final[is_red ? 1 : 0][i] =
                 (float)(g_secam_final[i] * own_scale);
         }
-        g_secam_hold_count[is_red ? 1 : 0] = dec_count;
+        // The held component pairs with real colour only when it came from
+        // a picture line (a blanking line's demod is zero): the vectorscope
+        // skips lines that pair with one (they drew lines along both axes
+        // from the first picture line of every field).
+        s->line_pair_valid = picture_line && hold_valid && s->hold_picture[is_red ? 0 : 1];
+        s->hold_count[is_red ? 1 : 0] = dec_count;
+        s->hold_picture[is_red ? 1 : 0] = picture_line;
         for (int i = 0; i < dec_count; i++) {
             s->prev_demod[is_red ? 1 : 0][i] = (float)g_secam_demod[i];
         }
@@ -1772,6 +2003,893 @@ static void cvbs_secam_bell_apply(int dec_count) {
     }
 }
 
+//-----------------------------------------------------------------------------
+// Line-locked chroma for the composite vectorscope
+//-----------------------------------------------------------------------------
+// The picture path below demodulates against a carrier at the NOMINAL fsc of
+// the declared (resampled) sample rate. On a real capture whose clock is off
+// nominal (the MS2130, 2026-11-14) that carrier slips against the signal
+// across every line: the burst fixes the phase at the line start only, so
+// each bar draws an arc on the vectorscope instead of a dot. A vectorscope
+// needs LINE-LOCKED chroma (what a 4fsc TBC output gives tbc-analyse).
+//
+// Here the carrier oscillator is locked to the measured LINE RATE: exactly
+// 283.7516 (PAL) / 227.5 (NTSC) carrier cycles per line, with the line
+// length measured from the classified H-sync edges as (edge now - edge N
+// lines ago) / N. A single line's own edges are not enough: they are only
+// good to ~1 sample, which is ~90 degrees of slip across a 4fsc line
+// (measured); the N-line span averages that down to ~0.01 sample. The
+// oscillator runs continuously from line to line, so the burst steps are the
+// true PAL alternation (-+90 deg) whatever the per-edge noise, and the
+// capture clock error drops out entirely. This is the 4fsc line-locked
+// resample's timing model without the interpolation (the scope needs only
+// chroma phase, not a resampled picture). The Video picture path is
+// untouched.
+#define CVBS_LL_MIN_LINES 32     // Edge span before the line rate is trusted
+#define CVBS_LL_MAX_LINES 640    // Span restarts here (tracks slow drift)
+#define CVBS_LL_HIST 65536       // Comb history ring (power of 2; > 2 lines + slice)
+
+// Comb filter switch (tests compare against the plain bandpass).
+static bool g_cvbs_vscope_comb = true;
+
+typedef struct cvbs_vscope_ll {
+    double *pf_s, *pf_c, *pf_n, *pf_i, *pf_q;  // Per-sample work arrays (line + 1)
+    int32_t *pf_cell;                          // The plot pass's grid cells (line + 1)
+    // Line-rate measurement (H-sync edges, filtered domain, sub-sample)
+    double last_h_edge;          // Newest classified H-sync start
+    bool have_h_edge;
+    double ref_edge;             // Span start
+    int ref_lines;               // Lines counted since ref_edge
+    bool ref_valid;
+    double line_samples;         // Measured samples per line (span / lines)
+    bool line_valid;
+    // Line-locked carrier oscillator (continuous across consecutive lines)
+    double osc_phase;            // Carrier phase at osc_anchor
+    double osc_w;                // rad / sample
+    uint64_t osc_anchor;
+    bool osc_valid;
+    // PAL V-switch chain
+    double prev_burst_phase;
+    bool prev_valid;
+    // Advanced (composite measurement) mode: the burst-locked flywheel - a
+    // second-order tracker on the un-swung burst angle (decode-orc fits a
+    // +-32-line straight line; streaming, this tracks it causally at a
+    // similar ~20-line time constant) - and the slow burst-referenced gain.
+    double adv_ref, adv_vel, adv_agc;
+    int adv_bad;                 // Consecutive lines with a > 60 deg innovation
+    bool adv_valid;
+    // Raw-sample history by global sample index, for the line-delay comb:
+    // [hist_start, hist_end) is a contiguous run of picture-line samples.
+    int16_t *hist;
+    uint64_t hist_start, hist_end;
+    bool hist_valid;
+} cvbs_vscope_ll_t;
+
+static void cvbs_vscope_ll_free(cvbs_decoder_t *decoder) {
+    cvbs_vscope_ll_t *ll = decoder ? decoder->vscope_ll : NULL;
+    if (!ll) return;
+    free(ll->pf_s); free(ll->pf_c); free(ll->pf_n); free(ll->pf_i); free(ll->pf_q);
+    free(ll->pf_cell);
+    free(ll->hist);
+    free(ll);
+    decoder->vscope_ll = NULL;
+}
+
+static void cvbs_vscope_ll_reset(cvbs_decoder_t *decoder) {
+    cvbs_vscope_ll_t *ll = decoder ? decoder->vscope_ll : NULL;
+    if (!ll) return;
+    ll->have_h_edge = false;
+    ll->ref_valid = false;
+    ll->line_valid = false;
+    ll->osc_valid = false;
+    ll->prev_valid = false;
+    ll->adv_valid = false;
+    ll->hist_valid = false;
+}
+
+// A classified H sync: extend the line-rate span. Lines are counted edge to
+// edge with the PLL's CURRENT period (a step is a line or a few, so its
+// error never accumulates into the count); span / count is the precise line
+// length. The span used to be counted whole with the last MEASURED length:
+// a stale one (the old system's tail after a PAL -> NTSC switch, 0.8% long)
+// put the count off by more than 0.1 line within ~12 lines, every span
+// restarted before CVBS_LL_MIN_LINES, and the stale length - so a carrier
+// 0.8% off - stuck for good (NTSC Advanced: 109 deg jitter, bars smeared to
+// rings; Standard smeared too).
+static void cvbs_vscope_ll_on_hsync(cvbs_decoder_t *decoder, double edge) {
+    cvbs_vscope_ll_t *ll = decoder->vscope_ll;
+    if (!ll) return;
+    const double prev = ll->last_h_edge;
+    const bool had_prev = ll->have_h_edge;
+    ll->last_h_edge = edge;
+    ll->have_h_edge = true;
+    const double pll = cvbs_effective_line_period(decoder);
+    if (pll < 1.0) return;
+    if (!ll->ref_valid || !had_prev) {
+        ll->ref_edge = edge;
+        ll->ref_lines = 0;
+        ll->ref_valid = true;
+        return;
+    }
+    const double step = (edge - prev) / pll;
+    const int k = (int)floor(step + 0.5);
+    if (k < 1 || k > 16 || fabs(step - (double)k) > 0.1) {
+        ll->ref_edge = edge;    // Lost the count: restart the span
+        ll->ref_lines = 0;
+        return;
+    }
+    ll->ref_lines += k;
+    if (ll->ref_lines >= CVBS_LL_MIN_LINES) {
+        const double measured = (edge - ll->ref_edge) / (double)ll->ref_lines;
+        if (fabs(measured / pll - 1.0) < 0.03) {
+            ll->line_samples = measured;
+            ll->line_valid = true;
+        }
+    }
+    if (ll->ref_lines >= CVBS_LL_MAX_LINES) {
+        ll->ref_edge = edge;
+        ll->ref_lines = 0;
+    }
+}
+
+// The hit / transit counts of one window's grid cells (-1 = off the plot)
+// and its box: the scalar pass shared by the PAL / NTSC and SECAM plots.
+// Returns the points plotted.
+static uint64_t cvbs_vscope_count(gui_vectorscope_t *scope, int sys,
+                                  const int32_t *restrict cell, int m,
+                                  int xmin, int xmax, int ymin, int ymax) {
+    // Counts (decode-orc's: a hit per point; with the trace, the transit
+    // from the previous point, both ends, a stay counting its cell once). A
+    // point off the plot is skipped without breaking the trace (the beam
+    // runs on to the next point on the plot). Run-length: the counts of a
+    // beam resting in one cell (bar plateaus - most points) stay in
+    // registers until it moves, so a stay costs no grid write.
+    uint32_t *restrict acc = scope->acc;
+    uint64_t pts = 0;
+    if (scope->trace_on) {
+        uint32_t *tr = scope->acc_tr;
+        int last = -1;
+        uint32_t rh = 0, rt = 0;
+        for (int i = 0; i < m; i++) {
+            const int c = cell[i];
+            if (c < 0) continue;
+            pts++;
+            if (c == last) { rh++; rt++; continue; }
+            if (last >= 0) {
+                gui_vectorscope_transit_between(tr, last, c);
+                acc[last] += rh;
+                tr[last] += rt + 1;     // + the transit's start
+                rt = 1;                 // the transit's end
+            } else {
+                rt = 0;
+            }
+            last = c;
+            rh = 1;
+        }
+        if (last >= 0) {
+            acc[last] += rh;
+            if (rt) tr[last] += rt;
+        }
+    } else {
+        int last = -1;
+        uint32_t rh = 0;
+        for (int i = 0; i < m; i++) {
+            const int c = cell[i];
+            if (c < 0) continue;
+            pts++;
+            if (c == last) { rh++; continue; }
+            if (last >= 0) acc[last] += rh;
+            last = c;
+            rh = 1;
+        }
+        if (last >= 0) acc[last] += rh;
+    }
+    if (pts > 0) {
+        gui_vectorscope_grow_box(scope, xmin, xmax, ymin, ymax);
+        scope->acc_points += pts;
+        scope->acc_system = sys;
+    }
+    return pts;
+}
+
+// Demodulated points over [k0, k1), every scope->stride-th sample: Hann
+// lowpass of the carrier products (pf_i / pf_q), burst-locked rotation,
+// (u, v) = (vc * u_gain, uc * v_gain), grid cell - as contiguous vectorisable
+// passes over the window (the lowpass ran per point, with the plot inside the
+// loop, and did not vectorise) - then one scalar pass for the hits and the
+// beam transits. With csum: the mean chroma magnitude over [c0, c1) (every
+// 2nd plotted point), for the Advanced chroma / burst readout. Uses pf_s,
+// pf_n (free once the bandpass ran) and pf_cell. Returns the points plotted.
+static uint64_t cvbs_vscope_ll_plot(cvbs_vscope_ll_t *ll, gui_vectorscope_t *scope, int sys,
+                                    const double *hann, int hlen, double hnorm,
+                                    double ca, double sa, double u_gain, double v_gain,
+                                    int k0, int k1, int c0, int c1,
+                                    double *csum, uint64_t *cn) {
+    gui_vectorscope_break(scope);   // one trace segment per window
+    if (k1 <= k0) return 0;
+    const int hh = hlen / 2;
+    const int st = scope->stride > 1 ? 2 : 1;
+    const int m = (k1 - k0 + st - 1) / st;
+    double *restrict oi = ll->pf_s, *restrict oq = ll->pf_n;
+    int32_t *restrict cell = ll->pf_cell;
+    const double *restrict wi = ll->pf_i + k0 - hh, *restrict wq = ll->pf_q + k0 - hh;
+    for (int i = 0; i < m; i++) { oi[i] = 0.0; oq[i] = 0.0; }
+    if (st == 1) {
+        for (int j = 0; j < hlen; j++) {
+            const double h = hann[j];
+            for (int i = 0; i < m; i++) { oi[i] += h * wi[i + j]; oq[i] += h * wq[i + j]; }
+        }
+    } else {
+        for (int j = 0; j < hlen; j++) {
+            const double h = hann[j];
+            for (int i = 0; i < m; i++) { oi[i] += h * wi[2 * i + j]; oq[i] += h * wq[2 * i + j]; }
+        }
+    }
+    if (csum && c1 > c0) {
+        int i0 = c0 > k0 ? (c0 - k0 + st - 1) / st : 0;
+        int i1 = c1 > k0 ? (c1 - k0 + st - 1) / st : 0;
+        if (i1 > m) i1 = m;
+        double sum = 0.0;
+        uint64_t cnt = 0;
+        for (int i = i0; i < i1; i += 2) {
+            sum += sqrt(oi[i] * oi[i] + oq[i] * oq[i]);
+            cnt++;
+        }
+        *csum += hnorm * sum;
+        *cn += cnt;
+    }
+    // Grid cells (gui_vectorscope_cell's mapping) and their box.
+    const double half = 0.5 * GUI_VSCOPE_GRID, kp = half / GUI_VSCOPE_FULL_SCALE;
+    const double ax = hnorm * u_gain * kp * sa, bx = hnorm * u_gain * kp * ca;
+    const double ay = -hnorm * v_gain * kp * ca, by = hnorm * v_gain * kp * sa;
+    int xmin = GUI_VSCOPE_GRID, xmax = -1, ymin = GUI_VSCOPE_GRID, ymax = -1;
+    for (int i = 0; i < m; i++) {
+        const int x = (int)(half + oi[i] * ax + oq[i] * bx);
+        const int y = (int)(half + oi[i] * ay + oq[i] * by);
+        const bool in = (unsigned)x < GUI_VSCOPE_GRID && (unsigned)y < GUI_VSCOPE_GRID;
+        cell[i] = in ? ((y << GUI_VSCOPE_GRID_SHIFT) | x) : -1;
+        const int xl = in ? x : GUI_VSCOPE_GRID, xh = in ? x : -1;
+        const int yl = in ? y : GUI_VSCOPE_GRID, yh = in ? y : -1;
+        xmin = xl < xmin ? xl : xmin;
+        xmax = xh > xmax ? xh : xmax;
+        ymin = yl < ymin ? yl : ymin;
+        ymax = yh > ymax ? yh : ymax;
+    }
+    return cvbs_vscope_count(scope, sys, cell, m, xmin, xmax, ymin, ymax);
+}
+
+// Advanced flywheel gains: a second-order tracker (phase + rate) with a
+// ~20-line time constant, and the burst-level average for the slow gain.
+#define CVBS_ADV_TRACK_A 0.1
+#define CVBS_ADV_TRACK_B 0.005
+#define CVBS_ADV_AGC_A   0.05
+
+// Advanced (composite measurement) mode for one line: decode-orc's composite
+// scope on the streaming line-locked demod (tbc-tools tbc-analyse's
+// Advanced vectorscope tab). Differences from the standard path:
+//  - the reference is the burst-locked FLYWHEEL, not this line's burst:
+//    per-line burst phase error shows as spread (the jitter readout);
+//  - NO V-switch correction: PAL picture lines alternate between the two
+//    mirrored target sets, the bursts sit at 135 / 225 deg - what a
+//    hardware PAL composite vectorscope shows (both sets of bars);
+//  - the gain follows the burst level slowly (no per-line ACC);
+//  - the line window (active / whole line / burst) and the field range
+//    (picture lines / every line) are selectable; every line runs, so the
+//    oscillator and the flywheel stay continuous through the VBI;
+//  - instrument readouts accumulate per field (gui_vscope_meas_t).
+static void cvbs_vscope_ll_advanced(cvbs_decoder_t *decoder, cvbs_vscope_ll_t *ll,
+                                    const int16_t *line, int n, double x0, double spu,
+                                    double spc, int d, bool pal,
+                                    const cvbs_baseband_profile_t *profile,
+                                    bool have_burst, double burst_amp, double burst_amp_raw,
+                                    double burst_phase, bool consecutive, bool picture_line) {
+    gui_vectorscope_t *vs = decoder->vscope;
+
+    // V-switch chain, as the standard path; a burst-less line breaks it.
+    int vswitch = 0;
+    if (have_burst) {
+        if (!pal) {
+            vswitch = 1;
+        } else if (ll->prev_valid) {
+            double step = burst_phase - ll->prev_burst_phase;
+            while (step > M_PI) step -= 2.0 * M_PI;
+            while (step < -M_PI) step += 2.0 * M_PI;
+            vswitch = (step >= 0.0) ? 1 : -1;
+        }
+        ll->prev_burst_phase = burst_phase;
+        ll->prev_valid = true;
+    } else {
+        ll->prev_valid = false;
+    }
+    if (!consecutive) ll->adv_valid = false;   // the oscillator re-seeded: new phase frame
+
+    // Flywheel on the un-swung burst angle (the -U axis direction).
+    bool measured = false;
+    double innov = 0.0;
+    if (have_burst && vswitch != 0) {
+        const double unswung = burst_phase - (pal ? (double)vswitch * (M_PI / 4.0) : 0.0);
+        if (!ll->adv_valid) {
+            ll->adv_ref = unswung;
+            ll->adv_vel = 0.0;
+            ll->adv_agc = burst_amp;
+            ll->adv_bad = 0;
+            ll->adv_valid = true;
+        } else {
+            const double pred = ll->adv_ref + ll->adv_vel;
+            innov = unswung - pred;
+            while (innov > M_PI) innov -= 2.0 * M_PI;
+            while (innov < -M_PI) innov += 2.0 * M_PI;
+            // Re-acquire after 8 lines in a row off by > 60 deg: a tracker
+            // whose rate went wrong (a system change's old-signal tail, a
+            // source switch) cannot pull back through the +-180 deg wrap.
+            ll->adv_bad = fabs(innov) > M_PI / 3.0 ? ll->adv_bad + 1 : 0;
+            if (ll->adv_bad >= 8) {
+                ll->adv_ref = unswung;
+                ll->adv_vel = 0.0;
+                ll->adv_agc = burst_amp;
+                ll->adv_bad = 0;
+                innov = 0.0;
+            } else {
+                ll->adv_ref = pred + CVBS_ADV_TRACK_A * innov;
+                ll->adv_vel += CVBS_ADV_TRACK_B * innov;
+                ll->adv_agc += CVBS_ADV_AGC_A * (burst_amp - ll->adv_agc);
+            }
+            measured = true;
+        }
+    } else if (ll->adv_valid) {
+        ll->adv_ref += ll->adv_vel;   // hold through burst-less lines
+    }
+    if (!ll->adv_valid) return;
+    while (ll->adv_ref > M_PI) ll->adv_ref -= 2.0 * M_PI;
+    while (ll->adv_ref < -M_PI) ll->adv_ref += 2.0 * M_PI;
+
+    if (!picture_line && vs->field_view != GUI_VSCOPE_FIELD_WHOLE) return;
+
+    // Readouts from this line's burst.
+    if (measured) {
+        vs->m_lines++;
+        vs->m_burst_sum += burst_amp;
+        vs->m_jit_sq += innov * innov;
+        if (pal) {
+            double rel = burst_phase - ll->adv_ref;
+            while (rel > M_PI) rel -= 2.0 * M_PI;
+            while (rel < -M_PI) rel += 2.0 * M_PI;
+            if (vswitch > 0) { vs->m_vp_c += cos(rel); vs->m_vp_s += sin(rel); }
+            else { vs->m_vn_c += cos(rel); vs->m_vn_s += sin(rel); }
+        }
+        // Burst level in IRE, referenced to this line's sync height (tip
+        // interior 1.0-3.5 us vs the back porch after the burst): PAL sync
+        // = 300 mV = 42.86 IRE, NTSC 40 IRE - the waveform monitor's scale.
+        const int t0 = (int)ceil(x0 + 1.0 * spu), t1 = (int)floor(x0 + 3.5 * spu);
+        const int p0 = (int)ceil(x0 + profile->burst_end_us * spu + spc);
+        const int p1 = (int)floor(x0 + profile->active_start_us * spu) - 2;
+        if (t0 >= 0 && t1 > t0 + 4 && p0 > t1 && p1 > p0 + 4 && p1 <= n) {
+            double ts = 0.0, ps = 0.0;
+            for (int k = t0; k < t1; k++) ts += line[k];
+            for (int k = p0; k < p1; k++) ps += line[k];
+            const double swing = ps / (double)(p1 - p0) - ts / (double)(t1 - t0);
+            if (swing > 0.0 && burst_amp_raw > 0.0) {
+                vs->m_burst_ire_sum += burst_amp_raw / swing * (pal ? 300.0 / 7.0 : 40.0);
+                vs->m_ire_lines++;
+            }
+        }
+    }
+
+    // Rotation onto the flywheel's -U axis (the standard path's frame), no
+    // V-switch correction; the slow burst-referenced gain.
+    const double alpha = -M_PI / 2.0 - ll->adv_ref;
+    const double ca = cos(alpha), sa = sin(alpha);
+    const double gain = (pal ? 3.0 / 14.0 : 0.2) / (ll->adv_agc > 1e-9 ? ll->adv_agc : 1e-9);
+    enum { LL_HANN_MAX = 33 };
+    double hann[LL_HANN_MAX];
+    int hlen = 2 * (int)(spc + 0.5) + 1;
+    if (hlen > LL_HANN_MAX) hlen = LL_HANN_MAX;
+    const int hh = hlen / 2;
+    double hsum = 0.0;
+    for (int j = 0; j < hlen; j++) {
+        hann[j] = 0.5 - 0.5 * cos(2.0 * M_PI * (double)(j + 1) / (double)(hlen + 1));
+        hsum += hann[j];
+    }
+    const double hnorm = 2.0 / hsum;
+    const int lo = hh + 2 * d, hi = n - hh - 2 * d;
+    const int sys = pal ? GUI_VSCOPE_SYS_PAL : GUI_VSCOPE_SYS_NTSC;
+    int a0 = (int)ceil(x0 + profile->active_start_us * spu);
+    int a1 = (int)floor(x0 + profile->active_end_us * spu);
+    if (a0 < lo) a0 = lo;
+    if (a1 > hi) a1 = hi;
+    int k0, k1;
+    switch (vs->lines_view) {
+        case GUI_VSCOPE_LINES_BURST:
+            k0 = (int)floor(x0 + profile->burst_start_us * spu - spc);
+            k1 = (int)ceil(x0 + profile->burst_end_us * spu + spc);
+            break;
+        case GUI_VSCOPE_LINES_WHOLE:
+            k0 = lo;
+            k1 = hi;
+            break;
+        default:
+            k0 = a0;
+            k1 = a1;
+            break;
+    }
+    if (k0 < lo) k0 = lo;
+    if (k1 > hi) k1 = hi;
+    const bool chroma = picture_line && vs->lines_view != GUI_VSCOPE_LINES_BURST;
+    if (cvbs_vscope_ll_plot(ll, vs, sys, hann, hlen, hnorm, ca, sa, gain, gain, k0, k1,
+                            a0, a1, chroma ? &vs->m_chroma_sum : NULL, &vs->m_chroma_n) > 0) {
+        gui_vectorscope_count_line(vs);
+    }
+}
+
+// A picture line (raw panel-rate samples, line[0] at global `anchor`):
+// demodulate its active chroma into the vectorscope. Advanced mode runs
+// every line (picture_line says which), keeping the oscillator and the burst
+// flywheel continuous through the vertical interval.
+static void cvbs_vscope_ll_line(cvbs_decoder_t *decoder, const int16_t *line,
+                                size_t count, uint64_t anchor, int32_t range,
+                                bool picture_line) {
+    cvbs_vscope_ll_t *ll = decoder->vscope_ll;
+    if (!ll) {
+        ll = (cvbs_vscope_ll_t *)calloc(1, sizeof(*ll));
+        if (!ll) return;
+        size_t pf = (size_t)FILTERED_LINE_MAX + 1;
+        ll->pf_s = (double *)malloc(pf * sizeof(double));
+        ll->pf_c = (double *)malloc(pf * sizeof(double));
+        ll->pf_n = (double *)malloc(pf * sizeof(double));
+        ll->pf_i = (double *)malloc(pf * sizeof(double));
+        ll->pf_q = (double *)malloc(pf * sizeof(double));
+        ll->pf_cell = (int32_t *)malloc(pf * sizeof(int32_t));
+        ll->hist = (int16_t *)malloc(CVBS_LL_HIST * sizeof(int16_t));
+        decoder->vscope_ll = ll;
+        if (!ll->pf_s || !ll->pf_c || !ll->pf_n || !ll->pf_i || !ll->pf_q || !ll->pf_cell ||
+            !ll->hist) {
+            cvbs_vscope_ll_free(decoder);
+        }
+        return;   // Edges are measured from now on
+    }
+    // History for the comb: append this slice (a gap restarts the run).
+    if (count > 0 && count < CVBS_LL_HIST / 2) {
+        if (!ll->hist_valid || anchor > ll->hist_end || anchor < ll->hist_start) {
+            ll->hist_start = anchor;
+            ll->hist_valid = true;
+        }
+        for (size_t k = 0; k < count; k++) {
+            ll->hist[(anchor + k) & (CVBS_LL_HIST - 1)] = line[k];
+        }
+        ll->hist_end = anchor + count;
+        if (ll->hist_end - ll->hist_start > CVBS_LL_HIST) {
+            ll->hist_start = ll->hist_end - CVBS_LL_HIST;
+        }
+    }
+    if (!ll->line_valid || !ll->have_h_edge || count < 64) {
+        ll->prev_valid = false;
+        return;
+    }
+    const double line_samples = ll->line_samples;
+    // The line's own H sync (classified ~4.7 us in, so at this end-of-line
+    // decode the newest classified edge is this line's): window origin.
+    double e = ll->last_h_edge - (double)anchor;
+    if (e < -0.3 * line_samples || e > 0.3 * line_samples) {
+        ll->prev_valid = false;
+        return;
+    }
+    const cvbs_baseband_profile_t *profile = cvbs_profile(decoder);
+    const bool pal = (decoder->state.format != CVBS_FORMAT_NTSC);
+    const double cycles = pal ? 283.7516 : 227.5;       // fsc / fH
+    const double spc = line_samples / cycles;           // Samples per carrier cycle
+    const double w = 2.0 * M_PI / spc;
+    const double spu = line_samples / profile->line_us; // Line-locked samples per us
+    int n = (int)(count > (size_t)FILTERED_LINE_MAX ? (size_t)FILTERED_LINE_MAX : count);
+    // Raw-domain sync start (the edge carries the sync lowpass delay, as in
+    // the picture path's windows).
+    const double x0 = e - CVBS_SYNC_EDGE_DELAY_SAMPLES;
+
+    // Continue the oscillator from the previous line (consecutive lines
+    // only; a gap re-seeds it and breaks the V-switch chain).
+    bool consecutive = false;
+    double phase0 = 0.0;
+    if (ll->osc_valid && anchor > ll->osc_anchor) {
+        double gap = (double)(anchor - ll->osc_anchor);
+        if (gap < 1.5 * line_samples) {
+            phase0 = fmod(ll->osc_phase + ll->osc_w * gap, 2.0 * M_PI);
+            consecutive = gap > 0.5 * line_samples;
+        }
+    }
+    if (!consecutive) ll->prev_valid = false;
+    ll->osc_phase = phase0;
+    ll->osc_w = w;
+    ll->osc_anchor = anchor;
+    ll->osc_valid = true;
+
+    // Composite chroma chain, as in a hardware composite vectorscope:
+    //  1. chroma BANDPASS before demodulation - two cascaded stages of
+    //     c[k] = x[k] - (x[k-d] + x[k+d]) / 2 with d = half a carrier cycle
+    //     (peak at fsc, zero at DC; luma at 1 MHz down ~37 dB). Without it a
+    //     luma STEP at a bar edge sits inside the demod window, correlates
+    //     with the carrier and bows every transition off its straight line
+    //     (real MS2130 EBU bars, 2026-11-14: "warpy instead of lines").
+    //  2. demodulate against the line-locked carrier;
+    //  3. symmetric Hann LOWPASS over two carrier cycles on both products
+    //     (nulls at 2fsc).
+    // Every stage is linear-phase and identical for U and V, so a transition
+    // between two colours plots as the straight line between their vectors.
+    // The burst goes through the same chain, so the burst-referenced gain
+    // cancels the filters' gain at fsc.
+    //  0. LINE-DELAY COMB ahead of all that: (x[t] - x[t - D]) / 2 with
+    //     D = 1 line (NTSC, 227.5 cycles: chroma inverts, luma cancels) or
+    //     2 lines (PAL, 567.5 cycles - the V-switch repeats every 2 lines).
+    //     The bandpass alone still passes the fsc energy of a sharp luma
+    //     STEP; NTSC's 180-deg-per-line carrier puts that leak on opposite
+    //     sides on alternate lines and fans every transition into a wedge
+    //     (real MS2130 SMPTE bars, 2026-11-14). On vertically uniform
+    //     content the comb removes luma outright, as a hardware scope's
+    //     comb does. D is the measured line length, fractional, read from
+    //     the history ring with a Catmull-Rom interpolator; with no
+    //     contiguous history (first line after the VBI) the line goes
+    //     through the bandpass alone.
+    const int d = (int)(spc * 0.5 + 0.5);
+    double *bp1 = ll->pf_s, *bp = ll->pf_c, *pi = ll->pf_i, *pq = ll->pf_q;
+    double *xc = ll->pf_n;
+    bool combed = false;
+    if (g_cvbs_vscope_comb && ll->hist_valid) {
+        const double D = (pal ? 2.0 : 1.0) * line_samples;
+        const double first = (double)anchor - D;           // k = 0
+        const double fl = floor(first);
+        const double f = first - fl;
+        if (fl - 1.0 >= (double)ll->hist_start &&
+            fl + (double)n + 2.0 < (double)ll->hist_end &&
+            (double)ll->hist_end - (fl - 1.0) <= (double)CVBS_LL_HIST) {
+            const double f2 = f * f, f3 = f2 * f;
+            const double w0 = -0.5 * f3 + f2 - 0.5 * f;
+            const double w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+            const double w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+            const double w3 = 0.5 * f3 - 0.5 * f2;
+            uint64_t i0 = (uint64_t)fl;
+            const int16_t *h = ll->hist;
+            const uint64_t m = CVBS_LL_HIST - 1;
+            // Contiguous copy of the partner span, then a plain 4-tap (the
+            // picture path's form: four masked ring loads per sample did not
+            // vectorise). g_comb_span is free here - the picture chain, the
+            // only other user, runs after this tap in the same call.
+            int16_t *sp = g_comb_span;
+            for (int k = 0; k < n + 3; k++) sp[k] = h[(i0 - 1 + (uint64_t)k) & m];
+            for (int k = 0; k < n; k++) {
+                double past = w0 * sp[k] + w1 * sp[k + 1] + w2 * sp[k + 2] + w3 * sp[k + 3];
+                xc[k] = 0.5 * ((double)line[k] - past);
+            }
+            combed = true;
+        }
+    }
+    if (!combed) {
+        for (int k = 0; k < n; k++) xc[k] = (double)line[k];
+    }
+    // The two cascaded half-cycle stages x[k] - (x[k-d] + x[k+d]) / 2, times
+    // 1/4, as one 5-tap pass (identical response: gain 1 at fsc, zero at
+    // DC); zero where either stage reached outside the line, as before.
+    {
+        const int d2 = 2 * d;
+        for (int k = 0; k < d2 && k < n; k++) bp[k] = 0.0;
+        for (int k = d2; k + d2 < n; k++) {
+            bp[k] = 0.375 * xc[k] - 0.25 * (xc[k - d] + xc[k + d])
+                  + 0.0625 * (xc[k - d2] + xc[k + d2]);
+        }
+        for (int k = (n - d2 > d2 ? n - d2 : d2); k < n; k++) bp[k] = 0.0;
+        (void)bp1;
+    }
+    const double cd = cos(w), sd = sin(w);
+    double c = 1.0, s = 0.0;
+    for (int k = 0; k < n; k++) {
+        if ((k & 255) == 0) {
+            double ph = phase0 + w * (double)k;
+            c = cos(ph);
+            s = sin(ph);
+        }
+        pi[k] = bp[k] * c;
+        pq[k] = bp[k] * s;
+        double nc = c * cd - s * sd;
+        s = s * cd + c * sd;
+        c = nc;
+    }
+
+    // Burst: whole carrier cycles on the FLAT part of the envelope - TWO
+    // carrier cycles in from each end of the profile window: one for the
+    // envelope's own rise/fall (the window spans the full nominal burst;
+    // the picture path's 1-sample trim reads PAL ~11% low) and one for the
+    // bandpass's +-1-cycle reach. Measured on the Test Gen bars: chroma
+    // level +4.5% (PAL) at a 1-cycle trim, flat within 0.3% from 2 cycles
+    // (PAL keeps ~6 cycles, NTSC ~5).
+    int b0 = (int)ceil(x0 + profile->burst_start_us * spu + 2.0 * spc);
+    int b1 = (int)floor(x0 + profile->burst_end_us * spu - 2.0 * spc);
+    bool have_burst = !(b0 < 2 * d || b1 > n - 2 * d || b1 - b0 < 4);
+    double burst_amp = 0.0, burst_phase = 0.0;
+    if (have_burst) {
+        int n_cyc = (int)((double)(b1 - b0) / spc);
+        if (n_cyc < 1) {
+            have_burst = false;
+        } else {
+            b1 = b0 + (int)(n_cyc * spc + 0.5);
+            double bsi = 0.0, bsq = 0.0;
+            for (int k = b0; k < b1; k++) { bsi += pi[k]; bsq += pq[k]; }
+            double bi = bsi * 2.0 / (double)(b1 - b0);
+            double bq = bsq * 2.0 / (double)(b1 - b0);
+            burst_amp = sqrt(bi * bi + bq * bq);
+            burst_phase = atan2(bq, bi);
+            // Gate on the filtered burst against the range (bandpass gain
+            // at fsc is ~1 by the 1/4 normalisation).
+            if (burst_amp < 0.02 * (double)range) have_burst = false;
+        }
+    }
+    if (decoder->vscope->mode == GUI_VSCOPE_MODE_ADVANCED) {
+        // The burst LEVEL for the absolute readout from the un-combed
+        // band-pass: the comb's fractional (Catmull-Rom) line delay loses
+        // a few % of the delayed carrier at 4 samples a cycle, which the
+        // burst-referenced gain cancels but an absolute level does not
+        // (read 75-77% of the Test Gen's 79%).
+        double burst_amp_raw = 0.0;
+        if (have_burst) {
+            double si = 0.0, sq = 0.0;
+            double bc = cos(phase0 + w * (double)b0), bs = sin(phase0 + w * (double)b0);
+            for (int k = b0; k < b1; k++) {
+                const double v = 0.375 * line[k] - 0.25 * ((double)line[k - d] + line[k + d])
+                               + 0.0625 * ((double)line[k - 2 * d] + line[k + 2 * d]);
+                si += v * bc;
+                sq += v * bs;
+                const double nbc = bc * cd - bs * sd;
+                bs = bs * cd + bc * sd;
+                bc = nbc;
+            }
+            burst_amp_raw = 2.0 * sqrt(si * si + sq * sq) / (double)(b1 - b0);
+        }
+        cvbs_vscope_ll_advanced(decoder, ll, line, n, x0, spu, spc, d, pal, profile,
+                                have_burst, burst_amp, burst_amp_raw, burst_phase,
+                                consecutive, picture_line);
+        return;
+    }
+    if (!have_burst) { ll->prev_valid = false; return; }
+
+    // PAL V-switch from the burst alternation between consecutive lines on
+    // the continuous line-locked carrier (the picture path's convention).
+    int vswitch = 1;
+    if (pal) {
+        if (!ll->prev_valid) {
+            // No chain yet: V is ambiguous on this line - seed only.
+            ll->prev_burst_phase = burst_phase;
+            ll->prev_valid = true;
+            return;
+        }
+        double step = burst_phase - ll->prev_burst_phase;
+        while (step > M_PI) step -= 2.0 * M_PI;
+        while (step < -M_PI) step += 2.0 * M_PI;
+        vswitch = (step >= 0.0) ? 1 : -1;
+    }
+    ll->prev_burst_phase = burst_phase;
+    ll->prev_valid = true;
+
+    // Burst-locked rotation: the picture path's conventions exactly (see
+    // decode_line_to_pixels). Gain: plot unit 1.0 = blanking..white, so the
+    // burst maps to its standard amplitude - NTSC 20 IRE of 100 (0.2), PAL
+    // 150 mV of 700 (3/14; the picture path's 0.2 is NTSC's value).
+    double psi_expected = pal ? (-M_PI / 2.0 + (double)vswitch * (M_PI / 4.0))
+                              : -M_PI / 2.0;
+    double alpha = psi_expected - burst_phase;
+    double ca = cos(alpha), sa = sin(alpha);
+    double gain = (pal ? 3.0 / 14.0 : 0.2) / burst_amp;
+    double vsw_gain = (double)vswitch * gain;
+
+    // Hann lowpass over two carrier cycles (odd length, symmetric).
+    enum { LL_HANN_MAX = 33 };
+    double hann[LL_HANN_MAX];
+    int hlen = 2 * (int)(spc + 0.5) + 1;
+    if (hlen > LL_HANN_MAX) hlen = LL_HANN_MAX;
+    int hh = hlen / 2;
+    double hsum = 0.0;
+    for (int j = 0; j < hlen; j++) {
+        hann[j] = 0.5 - 0.5 * cos(2.0 * M_PI * (double)(j + 1) / (double)(hlen + 1));
+        hsum += hann[j];
+    }
+    double hnorm = 2.0 / hsum;
+
+    // One point per sample. The lowpass and bandpass reach bounds the span.
+    const int lo = hh + 2 * d, hi = n - hh - 2 * d;
+    int sys = pal ? GUI_VSCOPE_SYS_PAL : GUI_VSCOPE_SYS_NTSC;
+    // Burst, envelope included (its rise/fall draws the line from the
+    // centre, as on a hardware scope), V-switched like the picture: the
+    // Standard view is the decoder's, one phase - every PAL burst at 135 deg
+    // (NTSC 180 deg). The Advanced mode shows both PAL phases (135 / 225).
+    int q0 = (int)floor(x0 + profile->burst_start_us * spu - spc);
+    int q1 = (int)ceil(x0 + profile->burst_end_us * spu + spc);
+    if (q0 < lo) q0 = lo;
+    if (q1 > hi) q1 = hi;
+    uint64_t pts = cvbs_vscope_ll_plot(ll, decoder->vscope, sys, hann, hlen, hnorm, ca, sa,
+                                       gain, vsw_gain, q0, q1, 0, 0, NULL, NULL);
+    // Active picture.
+    int a0 = (int)ceil(x0 + profile->active_start_us * spu);
+    int a1 = (int)floor(x0 + profile->active_end_us * spu);
+    if (a0 < lo) a0 = lo;
+    if (a1 > hi) a1 = hi;
+    pts += cvbs_vscope_ll_plot(ll, decoder->vscope, sys, hann, hlen, hnorm, ca, sa,
+                               gain, vsw_gain, a0, a1, 0, 0, NULL, NULL);
+    if (pts > 0) gui_vectorscope_count_line(decoder->vscope);
+}
+
+// SECAM points at the panel rate: a Catmull-Rom curve through the decimated
+// u / v (au / av; NULL = 0, the Advanced view's single axis) over decimated
+// [i0, i1), neighbours clamped to [lo, hi], every stride-th panel sample -
+// the weights tabled once per call (they were recomputed per point), the
+// cells in one pass, then the shared count. Returns the points plotted.
+static uint64_t cvbs_vscope_secam_points(gui_vectorscope_t *vs, const float *au, const float *av,
+                                         int i0, int i1, int lo, int hi, int decim) {
+    static int32_t cell[FILTERED_LINE_MAX + 64];
+    enum { MAX_SUB = 64 };
+    gui_vectorscope_break(vs);
+    if (decim < 1) decim = 1;
+    if (decim > MAX_SUB) decim = MAX_SUB;
+    if (i1 - i0 < 2) return 0;
+    const int st = vs->stride > 1 ? 2 : 1;
+    // Weight tables for both phases of the stride (the first sub-sample
+    // with an even panel index: (d * decim + k) & 1 == 0).
+    double w[2][MAX_SUB][4];
+    int nk[2];
+    for (int ph = 0; ph < 2; ph++) {
+        nk[ph] = 0;
+        for (int k = st > 1 ? ph : 0; k < decim; k += st) {
+            const double f = (double)k / (double)decim, f2 = f * f, f3 = f2 * f;
+            w[ph][nk[ph]][0] = -0.5 * f3 + f2 - 0.5 * f;
+            w[ph][nk[ph]][1] = 1.5 * f3 - 2.5 * f2 + 1.0;
+            w[ph][nk[ph]][2] = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+            w[ph][nk[ph]][3] = 0.5 * f3 - 0.5 * f2;
+            nk[ph]++;
+        }
+    }
+    const double half = 0.5 * GUI_VSCOPE_GRID, kp = half / GUI_VSCOPE_FULL_SCALE;
+    int m = 0;
+    int xmin = GUI_VSCOPE_GRID, xmax = -1, ymin = GUI_VSCOPE_GRID, ymax = -1;
+    for (int d = i0; d < i1 - 1; d++) {
+        const int dm = d > lo ? d - 1 : d;
+        const int dp = d + 2 <= hi ? d + 2 : d + 1;
+        const double u0 = au ? au[dm] : 0.0, u1 = au ? au[d] : 0.0;
+        const double u2 = au ? au[d + 1] : 0.0, u3 = au ? au[dp] : 0.0;
+        const double v0 = av ? av[dm] : 0.0, v1 = av ? av[d] : 0.0;
+        const double v2 = av ? av[d + 1] : 0.0, v3 = av ? av[dp] : 0.0;
+        const int ph = st > 1 ? ((d * decim) & 1) : 0;
+        const double (*t)[4] = w[ph];
+        for (int j = 0; j < nk[ph]; j++) {
+            const double u = t[j][0] * u0 + t[j][1] * u1 + t[j][2] * u2 + t[j][3] * u3;
+            const double v = t[j][0] * v0 + t[j][1] * v1 + t[j][2] * v2 + t[j][3] * v3;
+            const int x = (int)(half + u * kp);
+            const int y = (int)(half - v * kp);
+            const bool in = (unsigned)x < GUI_VSCOPE_GRID && (unsigned)y < GUI_VSCOPE_GRID;
+            cell[m++] = in ? ((y << GUI_VSCOPE_GRID_SHIFT) | x) : -1;
+            const int xl = in ? x : GUI_VSCOPE_GRID, xh = in ? x : -1;
+            const int yl = in ? y : GUI_VSCOPE_GRID, yh = in ? y : -1;
+            xmin = xl < xmin ? xl : xmin;
+            xmax = xh > xmax ? xh : xmax;
+            ymin = yl < ymin ? yl : ymin;
+            ymax = yh > ymax ? yh : ymax;
+        }
+    }
+    return cvbs_vscope_count(vs, GUI_VSCOPE_SYS_SECAM, cell, m, xmin, xmax, ymin, ymax);
+}
+
+// The band low-pass's gain at the rest carriers, +-78.125 kHz from the
+// nominal block centre (a real symmetric FIR: even, real response). Its
+// Hamming skirts are not flat that far in: the porch envelope read ~11% low
+// (Test Gen 132 / 174 mV p-p as 118 / 157) until divided by it. Cached per
+// filter build.
+static double cvbs_secam_lp_gain_at_rest(const cvbs_decoder_t *decoder) {
+    static double gain = 1.0;
+    static unsigned gen = ~0u;
+    if (gen != g_secam_coeffs_gen) {
+        const double rate = cvbs_rate(decoder);
+        const double f = 0.5 * (CVBS_SECAM_FOR_HZ - CVBS_SECAM_FOB_HZ);
+        const int half = g_secam_lp_taps / 2;
+        double h = 0.0;
+        for (int t = 0; t < g_secam_lp_taps; t++) {
+            h += g_secam_lp[t] * cos(2.0 * M_PI * f * (double)(t - half) / rate);
+        }
+        gain = fabs(h) > 0.1 ? fabs(h) : 1.0;
+        gen = g_secam_coeffs_gen;
+    }
+    return gain;
+}
+
+// Advanced (transmitted) SECAM vectorscope line. decode-orc / tbc-analyse
+// have no SECAM composite scope (FM chroma, no burst); this is the
+// measurement view of what a SECAM line carries:
+//  - its OWN colour difference only - D'B lines along U, D'R lines along V -
+//    no receiver one-line pairing;
+//  - referenced to the field-tracked rest carrier, not this line's own porch,
+//    so a line's rest-carrier error shows as an offset (PAL Advanced's
+//    flywheel against per-line burst lock);
+//  - windows: Active (the picture demod: de-emphasised, concealed), Whole
+//    (that demod in the active window; elsewhere the bell-free carrier
+//    frequency where a carrier is present, the origin where it is blanked),
+//    Burst = the back-porch rest carrier. VBI lines (Field: Whole) plot the
+//    bell-free carrier frequency throughout (no picture demod runs there);
+//  - readouts per field: rest-carrier error and line-to-line jitter, porch
+//    carrier level against the line's sync, ident errors.
+static void cvbs_vscope_secam_advanced(cvbs_decoder_t *decoder, const int16_t *src, int n,
+                                       bool picture_line, int dec_count) {
+    gui_vectorscope_t *vs = decoder->vscope;
+    if (!picture_line && vs->field_view != GUI_VSCOPE_FIELD_WHOLE) return;
+    const bool red = g_secam_line.is_red;
+    const int c = red ? 1 : 0;
+    const int decim = g_secam_decim > 0 ? g_secam_decim : 1;
+    vs->m_secam = true;
+    if (g_secam_line.porch_ok) {
+        const double e = g_secam_line.porch_freq - (red ? CVBS_SECAM_FOR_HZ : CVBS_SECAM_FOB_HZ);
+        vs->m_s_n[c]++;
+        vs->m_s_sum[c] += e;
+        vs->m_s_sq[c] += e * e;
+        // Porch carrier peak-to-peak against this line's sync height
+        // (300 mV): the analytic magnitude is half the carrier's peak.
+        const int t0 = cvbs_us_to_samples(decoder, 1.0) - CVBS_SYNC_EDGE_DELAY_SAMPLES;
+        const int t1 = cvbs_us_to_samples(decoder, 3.5) - CVBS_SYNC_EDGE_DELAY_SAMPLES;
+        const int q0 = g_secam_line.p0 * decim, q1 = g_secam_line.p1 * decim;
+        if (t0 >= 0 && t1 > t0 + 4 && q0 > t1 && q1 > q0 + 4 && q1 <= n) {
+            double ts = 0.0, ps = 0.0;
+            for (int k = t0; k < t1; k++) ts += src[k];
+            for (int k = q0; k < q1; k++) ps += src[k];
+            const double swing = ps / (double)(q1 - q0) - ts / (double)(t1 - t0);
+            // The envelope's MEDIAN over the porch window (the decoder's
+            // porch_env is a mean, pulled ~11% low by the carrier's rise at
+            // the window start: Test Gen 132 / 174 mV read 118 / 156).
+            double env[40];
+            int ne = 0;
+            for (int i = g_secam_line.p0; i < g_secam_line.p1 && i < dec_count && ne < 40; i++) {
+                env[ne++] = hypot(g_secam_lpre[i], g_secam_lpim[i]);
+            }
+            if (swing > 0.0 && ne >= 5) {
+                vs->m_s_mv[c] += 4.0 * cvbs_secam_median(env, ne) / cvbs_secam_lp_gain_at_rest(decoder)
+                               / swing * 300.0;
+                vs->m_s_mv_n[c]++;
+            }
+        }
+        // Ident: consecutive lines must alternate D'R / D'B.
+        if (g_secam_line.ident_decisive) {
+            const int line = decoder->pll.current_line;
+            if (vs->m_s_last_line >= 0 && line == vs->m_s_last_line + 1 &&
+                red == vs->m_s_last_red) {
+                vs->m_s_ident_err++;
+            }
+            vs->m_s_last_line = line;
+            vs->m_s_last_red = red;
+        }
+    }
+
+    // This line's own component (u01 / v01 units) over the window.
+    const double dev = red ? CVBS_SECAM_DEV_DR_HZ : CVBS_SECAM_DEV_DB_HZ;
+    const double scale = red ? CVBS_SECAM_V_SCALE : CVBS_SECAM_U_SCALE;
+    const double ref = g_secam_line.field_zero;
+    // The picture demod is relative to this line's own rest: re-reference
+    // it to the field's (the de-emphasis passes DC at unity).
+    const double own_off = (g_secam_line.zero - ref) / dev * scale;
+    const double killer = g_secam_line.killer;
+    int i0, i1;
+    switch (vs->lines_view) {
+        case GUI_VSCOPE_LINES_BURST: i0 = g_secam_line.p0; i1 = g_secam_line.p1; break;
+        case GUI_VSCOPE_LINES_WHOLE: i0 = 0; i1 = dec_count; break;
+        default: i0 = g_secam_line.a0; i1 = g_secam_line.a1; break;
+    }
+    if (i0 < 0) i0 = 0;
+    if (i1 > dec_count) i1 = dec_count;
+    if (i1 - i0 < 2) return;
+    for (int i = i0; i < i1; i++) {
+        double val = 0.0;
+        if (picture_line && i >= g_secam_line.a0 && i < g_secam_line.a1) {
+            val = (red ? g_secam_v[i] : g_secam_u[i]) + own_off;
+        } else if (killer > 0.0 && hypot(g_secam_lpre[i], g_secam_lpim[i]) >= killer) {
+            val = (g_secam_fref[i] - ref) / dev * scale;
+        }
+        g_secam_adv[i] = (float)val;
+    }
+    // At the panel rate, as the Standard SECAM plot (one axis).
+    if (cvbs_vscope_secam_points(vs, red ? NULL : g_secam_adv, red ? g_secam_adv : NULL,
+                                 i0, i1, i0, i1 - 1, decim) > 0) {
+        gui_vectorscope_count_line(vs);
+    }
+}
+
 // Decode a single video line from samples to RGB24 pixels.
 // Luma: pre-filters the entire line, then resamples to the output width.
 // Chroma (colour_mode AUTO): per-line burst-gated quadrature demodulation at
@@ -1782,6 +2900,1062 @@ static void cvbs_secam_bell_apply(int dec_count) {
 // burst phase alternation between lines (+-90 degree steps). Weak or missing
 // bursts (or SECAM, whose chroma is FM) suppress colour for that line and
 // the pixel falls back to the exact legacy grayscale mapping.
+// Luma kernel over the line BODY (half_taps .. n - half_taps): outer loop
+// over taps, inner over samples, so each inner loop is a plain widening
+// multiply-accumulate the vectoriser maps to SIMD (the former per-sample
+// inner reduction over a runtime tap count stayed scalar: ~20k scalar MACs
+// per line). The line edges are filtered separately (clamped).
+static void cvbs_luma_kernel_body(const int16_t *src, int n,
+                                  const cvbs_luma_kernel_t *kernel) {
+    const int half_taps = kernel->taps / 2;
+    const int end = n - half_taps;
+    if (end <= half_taps) return;
+    const int body = end - half_taps;
+    int32_t *acc = g_fir_acc;
+    {
+        const int32_t c0 = kernel->coeffs[0];
+        for (int i = 0; i < body; i++) acc[i] = (int32_t)src[i] * c0;
+    }
+    for (int k = 1; k < kernel->taps; k++) {
+        const int32_t ck = kernel->coeffs[k];
+        const int16_t *p = src + k;
+        for (int i = 0; i < body; i++) acc[i] += (int32_t)p[i] * ck;
+    }
+    const int shift = kernel->shift;
+    for (int i = 0; i < body; i++) {
+        g_filtered_line[half_taps + i] = (int16_t)(acc[i] >> shift);
+    }
+}
+
+
+#define CVBS_RECEIVER_SCOUT_SIZE 65536
+#define CVBS_RECEIVER_FIELD_LINES 313
+#define CVBS_SCOUT_PULSES 4096
+#define CVBS_LIVE_VBLANK_PULSES 128
+#define CVBS_RAW_TRAIN_DELAY_LINES 17
+// Power of two covering the pre/post-VBI history (>20 lines at 200 MSPS).
+#define CVBS_VBLANK_SAMPLES (1u << 19)
+
+typedef struct {
+    double start, width_us;
+} cvbs_sync_pulse_t;
+
+typedef struct {
+    double equalizing_start, line_zero;
+    int parity;
+} cvbs_vblank_match_t;
+
+typedef enum {
+    CVBS_SCOUT_IDLE,
+    CVBS_SCOUT_QUEUED,
+    CVBS_SCOUT_READY,
+} cvbs_scout_state_t;
+
+typedef struct {
+    double center, corner, threshold, span;
+} cvbs_scout_result_t;
+
+// One request per receiver. The display thread owns the input while idle;
+// the worker owns it while queued. READY publishes the immutable result.
+typedef struct {
+    thrd_t thread;
+    rb_event_t wake;
+    atomic_int state;
+    atomic_bool stop;
+    float samples[CVBS_RECEIVER_SCOUT_SIZE];
+    size_t count;
+    unsigned tried_corners;
+    double rate;
+    const cvbs_baseband_profile_t *profile;
+    cvbs_scout_result_t result;
+    bool found;
+
+    float integral[CVBS_RECEIVER_SCOUT_SIZE];
+    float corrected[CVBS_RECEIVER_SCOUT_SIZE];
+    double quantiles[CVBS_RECEIVER_SCOUT_SIZE / 8];
+    double tips[1024], porches[1024];
+    cvbs_sync_pulse_t pulses[CVBS_SCOUT_PULSES];
+} cvbs_scout_worker_t;
+
+// Fractional delay interpolation can straddle either edge of a line.
+#define CVBS_COMB_PAD 8
+typedef struct {
+    int64_t start;
+    int count;
+    int16_t samples[FILTERED_LINE_MAX + 2 * CVBS_COMB_PAD];
+} cvbs_corrected_line_t;
+
+struct cvbs_receiver {
+    cvbs_corrected_line_t comb_lines[3];  // Current, one-line NTSC and two-line PAL history
+    unsigned comb_index;
+    cvbs_scout_worker_t *worker;
+    size_t scout_count, scout_end_pos;
+    unsigned scout_phase;
+    double scout_sum, scout_filter;
+    double tail_integral, tail_weight;
+    bool scout_pending;
+    size_t sync_porch_pos, last_reslice_try;
+    double sync_slice_step;
+    double sync_corner, sync_center, sync_integral, sync_threshold, sync_span;
+    double sync_lowpass, last_sync_sample, line_tip, applied_corner;
+    bool sync_valid;
+    size_t sync_attempt_pos, anchored_pos;
+    size_t pending_vbi_pos, pending_eq, pending_h;
+    unsigned tried_corners;
+    cvbs_sync_pulse_t pulses[CVBS_LIVE_VBLANK_PULSES];
+    unsigned pulse_head, pulse_count;
+    double last_broad, last_wide_h, unconfirmed_h;
+    size_t last_narrow_h;
+    int wide_h_end;  // Trailing edge in the current raw line buffer
+    int16_t raw_vblank[CVBS_VBLANK_SAMPLES];
+
+    double corner, tip_shape[10];
+    double last_fitted_corner, sync_fitted_corner;
+    int measured_lines;
+    double gains[5];
+    unsigned gain_count;
+    double gain_span;             // Last adaptive span used for a picture line
+    double fixed_gain_span;       // Span locked by Levels: Fixed; zero until measured
+    double front[CVBS_RECEIVER_FIELD_LINES];
+    int front_count, eligible_lines, valid_gains;
+    double common_front;
+    bool common_front_valid;
+};
+
+static void cvbs_receiver_set_level_mode(cvbs_decoder_t *decoder, cvbs_level_mode_t mode) {
+    cvbs_receiver_t *receiver = decoder->receiver;
+    if (receiver) {
+        receiver->fixed_gain_span = mode == CVBS_LEVEL_MODE_FIXED ? receiver->gain_span : 0;
+    }
+}
+
+static int cvbs_system_option_count(const cvbs_decoder_t *decoder) {
+    return decoder->receiver ? 2 : 3;
+}
+
+static bool cvbs_receiver_supported(const cvbs_decoder_t *decoder) {
+    return decoder->decoder_mode == CVBS_DECODER_MODE_CVBS &&
+        (decoder->state.format == CVBS_FORMAT_PAL ||
+         decoder->state.format == CVBS_FORMAT_NTSC);
+}
+
+static int cvbs_receiver_compare(const void *a, const void *b) {
+    double left = *(const double *)a, right = *(const double *)b;
+    return (left > right) - (left < right);
+}
+
+static double cvbs_receiver_median(double *values, size_t count) {
+    qsort(values, count, sizeof(*values), cvbs_receiver_compare);
+    return (values[(count - 1) / 2] + values[count / 2]) * 0.5;
+}
+
+static double cvbs_receiver_mean(const float *samples, int start, int stop) {
+    double sum = 0;
+    for (int i = start; i < stop; i++) sum += samples[i];
+    return sum / (stop - start);
+}
+
+// Independent pulse widths, as in CvbsReceiver.RecoverBlanking. A wide
+// H-sync must not inflate the range used for the equalizing pulses.
+static const cvbs_sync_pulse_t *cvbs_nearest_pulse(const cvbs_sync_pulse_t *pulses,
+                                                   int count, double at, double tolerance,
+                                                   double min_width, double max_width) {
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (pulses[mid].start < at - tolerance) lo = mid + 1;
+        else hi = mid;
+    }
+    const cvbs_sync_pulse_t *nearest = NULL;
+    double best = tolerance;
+    for (int i = lo; i < count && pulses[i].start <= at + tolerance; i++) {
+        double distance = fabs(pulses[i].start - at);
+        if (distance <= best && pulses[i].width_us >= min_width && pulses[i].width_us <= max_width) {
+            nearest = &pulses[i];
+            best = distance;
+        }
+    }
+    return nearest;
+}
+
+static int cvbs_pulses_on_grid(const cvbs_sync_pulse_t *pulses, int count,
+                               double start, double step, int length, double tolerance,
+                               double min_width, double max_width) {
+    int found = 0;
+    for (int i = 0; i < length; i++) {
+        found += cvbs_nearest_pulse(pulses, count, start + i * step, tolerance,
+                                    min_width, max_width) != NULL;
+    }
+    return found;
+}
+
+static bool cvbs_match_vblank(const cvbs_sync_pulse_t *pulses, int count, double period,
+                              const cvbs_baseband_profile_t *profile, double earliest_broad,
+                              cvbs_vblank_match_t *match) {
+    const int n = profile->eq_count;
+    const double half = period * 0.5;
+    const double section = n * half;
+    const double tolerance = 0.075 * period;
+    for (int i = 0; i < count; i++) {
+        double broad = pulses[i].start;
+        if (broad < earliest_broad || pulses[i].width_us < 18 || pulses[i].width_us > 31) continue;
+        double before = broad - section;
+        double after = broad + section;
+        if (cvbs_pulses_on_grid(pulses, count, broad, half, n, tolerance, 18, 31) < n - 1 ||
+            cvbs_pulses_on_grid(pulses, count, before, half, n, tolerance, 1.35, 3.45) < n - 2 ||
+            cvbs_pulses_on_grid(pulses, count, after, half, n, tolerance, 1.35, 3.45) < n - 2) continue;
+
+        int phases = 0;
+        cvbs_vblank_match_t candidate = {0};
+        for (int parity = 0; parity < 2; parity++) {
+            double before_gap = profile->boundary_lines[parity];
+            double after_gap = parity == 0 ? 0.5 : 1.0;
+            double previous = before - before_gap * period;
+            double following = after + section - half + after_gap * period;
+            const cvbs_sync_pulse_t *first_h =
+                cvbs_nearest_pulse(pulses, count, following, tolerance, 3.5, 13);
+            if (!first_h ||
+                cvbs_pulses_on_grid(pulses, count, previous, -period, 4, tolerance, 3.5, 13) < 3 ||
+                cvbs_pulses_on_grid(pulses, count, following, period, 7, tolerance, 3.5, 13) < 6) continue;
+            double line_zero = first_h->start - (before_gap + after_gap) * period - 3 * section + half;
+            if (line_zero < 0) continue;
+            candidate = (cvbs_vblank_match_t){before, line_zero, parity};
+            phases++;
+        }
+        if (phases == 1) {
+            *match = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+// A sustained offset turns into a ramp in the inverse-filtered signal.
+// Follow the local sync tip over line-sized windows. Interpolate between
+// their centres so a window boundary cannot introduce a pulse edge.
+static double cvbs_scout_remove_tip_drift(float *samples, int count, int line) {
+    int previous_mid = 0;
+    double previous_tip = 0;
+    for (int start = 0; start + line <= count; start += line) {
+        double tip = samples[start];
+        for (int i = start + 1; i < start + line; i++) tip = fmin(tip, samples[i]);
+        int mid = start + line / 2;
+        if (start == 0) previous_tip = tip;
+        double slope = (tip - previous_tip) / (mid - previous_mid);
+        for (int i = previous_mid; i < mid; i++)
+            samples[i] -= (float)(previous_tip + (i - previous_mid) * slope);
+        previous_mid = mid;
+        previous_tip = tip;
+    }
+    for (int i = previous_mid; i < count; i++) samples[i] -= (float)previous_tip;
+    return previous_tip;
+}
+
+// The offline 50-ohm receiver tries these inverse AC-coupling corners on
+// low-passed sync. Select a separator by horizontal and paired broad pulses.
+static bool cvbs_receiver_try_corners(cvbs_scout_worker_t *worker, double mean, bool local_slice) {
+    float *integral = worker->integral, *corrected = worker->corrected;
+    double *quantiles = worker->quantiles, *tips = worker->tips, *porches = worker->porches;
+    const int count = (int)worker->count;
+    const double rate = worker->rate;
+    const double us = rate / 1e6;
+    double best_score = 0;
+    double best_blanking = HUGE_VAL;
+    const double period = worker->profile->line_us * us;
+    bool found = false;
+    for (int corner = 0; corner <= 10000; corner += 2000) {
+        if (worker->tried_corners & (1u << (corner / 2000))) continue;
+        double factor = 2 * M_PI * corner;
+        for (int i = 0; i < count; i++) {
+            corrected[i] = (float)(worker->samples[i] + factor * integral[i]);
+        }
+        double end_tip = local_slice
+            ? cvbs_scout_remove_tip_drift(corrected, count, (int)llround(period)) : 0;
+        const int nq = count / 8;
+        for (int i = 0; i < nq; i++) quantiles[i] = corrected[i * 8];
+        qsort(quantiles, (size_t)nq, sizeof(*quantiles), cvbs_receiver_compare);
+        double low = quantiles[nq / 25], mid = quantiles[nq / 2];
+        if (mid - low < 16) continue;
+        double threshold = (low + mid) * 0.5;
+        int start = -1, n = 0;
+        for (int i = 1; i + (int)(10 * us) < count && n < 1024; i++) {
+            if (corrected[i] <= threshold) {
+                if (start < 0) start = i;
+                continue;
+            }
+            if (start >= 0 && i - start >= 3.2 * us && i - start <= 13 * us) {
+                tips[n] = cvbs_receiver_mean(corrected, start + (int)us,
+                                             start + (int)(3 * us));
+                int back_start = start + (int)(8.2 * us);
+                int back_stop = start + (int)(9.1 * us);
+                // Wide sync can extend past the nominal burst window. Sample
+                // its early back porch relative to the measured trailing edge.
+                if (i - start > 6.2 * us) {
+                    back_start = i + (int)(0.6 * us);
+                    back_stop = i + (int)(1.5 * us);
+                }
+                if (back_stop <= back_start) back_stop = back_start + 1;
+                porches[n++] = cvbs_receiver_mean(corrected, back_start, back_stop);
+            }
+            start = -1;
+        }
+        if (n < 8) continue;
+        double tip = cvbs_receiver_median(tips, (size_t)n);
+        double blank = cvbs_receiver_median(porches, (size_t)n);
+        if (blank - tip < 100) continue;
+        threshold = (tip + blank) * 0.5;
+        int broad = -count, pairs = 0, normal = 0, oversize = 0, pulse_count = 0;
+        double broad_droop = 0;
+        start = -1;
+        for (int i = 1; i < count; i++) {
+            if (corrected[i] <= threshold) {
+                if (start < 0) start = i;
+                continue;
+            }
+            if (start < 0) continue;
+            double width = (i - start) / us;
+            if (((width >= 1.35 && width <= 13) || (width >= 18 && width <= 31)) &&
+                pulse_count < CVBS_SCOUT_PULSES) {
+                worker->pulses[pulse_count++] = (cvbs_sync_pulse_t){start, width};
+            }
+            if (width > 22 && width < 30) {
+                if (fabs(start - broad - period / 2) < 2 * us) {
+                    pairs++;
+                    if (local_slice) {
+                        double early = cvbs_receiver_mean(corrected, start + (int)(3 * us), start + (int)(5 * us));
+                        double late = cvbs_receiver_mean(corrected, start + (int)(19 * us), start + (int)(21 * us));
+                        broad_droop += fabs(late - early);
+                    }
+                }
+                broad = start;
+            }
+            normal += width > 3.5 && width < 6;
+            oversize += width > 40;
+            start = -1;
+        }
+        double score = 20 * pairs + 0.05 * normal - 10 * oversize;
+        // Each verified pair contributes to the score. Charge its residual
+        // tip droop on the same basis: averaging only the penalty lets
+        // one long crossing outweigh a whole train of flat sync tips.
+        if (local_slice) score -= 100 * broad_droop / (blank - tip);
+        cvbs_vblank_match_t match;
+        bool recovered = pulse_count < CVBS_SCOUT_PULSES &&
+            cvbs_match_vblank(worker->pulses, pulse_count, period, worker->profile, 0, &match);
+        double blanking = recovered ? match.equalizing_start : HUGE_VAL;
+        if (!recovered && pairs < 2) continue;
+        // Prefer a complete earlier train, then use the pulse score among
+        // candidates that see the same field.
+        if (blanking >= best_blanking - period / 2 &&
+            (blanking > best_blanking + period / 2 || score <= best_score)) continue;
+        best_score = score;
+        best_blanking = blanking;
+        // The live filter resumes at the end of the scout window in the
+        // original sample domain, so undo the local tip subtraction here.
+        worker->result = (cvbs_scout_result_t){mean, corner, threshold + end_tip, blank - tip};
+        found = true;
+    }
+    return found;
+}
+
+static bool cvbs_receiver_acquire(cvbs_scout_worker_t *worker) {
+    const int count = (int)worker->count;
+    double mean = cvbs_receiver_mean(worker->samples, 0, count);
+    double sum = 0;
+    for (int i = 0; i < count; i++) {
+        sum += (worker->samples[i] - mean) / worker->rate;
+        worker->integral[i] = (float)sum;
+    }
+    // Keep the global slice when it works. A field-end step can move the
+    // vertical train outside it even though the pulse edges remain intact.
+    if (cvbs_receiver_try_corners(worker, mean, false)) return true;
+    if (!cvbs_receiver_try_corners(worker, mean, true)) return false;
+    // The stripe occupied only part of the field. Use the typical line
+    // baseline for future integration rather than the biased window mean.
+    int line = (int)llround(worker->profile->line_us * worker->rate / 1e6);
+    int lines = count / line;
+    for (int i = 0; i < lines; i++) {
+        worker->quantiles[i] = cvbs_receiver_mean(worker->samples, i * line, (i + 1) * line);
+    }
+    worker->result.center = cvbs_receiver_median(worker->quantiles, lines);
+    return true;
+}
+
+static int cvbs_scout_thread(void *opaque) {
+    cvbs_scout_worker_t *worker = opaque;
+    for (;;) {
+        rb_event_wait(&worker->wake);
+        if (atomic_load(&worker->stop)) return 0;
+        if (atomic_load_explicit(&worker->state, memory_order_acquire) != CVBS_SCOUT_QUEUED) continue;
+        worker->found = cvbs_receiver_acquire(worker);
+        atomic_store_explicit(&worker->state, CVBS_SCOUT_READY, memory_order_release);
+    }
+}
+
+static cvbs_receiver_t *cvbs_receiver_create(void) {
+    cvbs_receiver_t *receiver = calloc(1, sizeof(*receiver));
+    if (!receiver) return NULL;
+    cvbs_scout_worker_t *worker = calloc(1, sizeof(*worker));
+    if (!worker) {
+        free(receiver);
+        return NULL;
+    }
+    receiver->worker = worker;
+    atomic_init(&worker->state, CVBS_SCOUT_IDLE);
+    atomic_init(&worker->stop, false);
+    if (rb_event_init(&worker->wake) != 0 ||
+        thrd_create_with_priority(&worker->thread, cvbs_scout_thread, worker,
+                                  THRD_PRIORITY_NORMAL) != thrd_success) {
+        rb_event_destroy(&worker->wake);
+        free(worker);
+        free(receiver);
+        return NULL;
+    }
+    return receiver;
+}
+
+static void cvbs_receiver_destroy(cvbs_receiver_t *receiver) {
+    if (!receiver) return;
+    cvbs_scout_worker_t *worker = receiver->worker;
+    atomic_store(&worker->stop, true);
+    rb_event_signal(&worker->wake);
+    thrd_join(worker->thread, NULL);
+    rb_event_destroy(&worker->wake);
+    free(worker);
+    free(receiver);
+}
+
+static void cvbs_receiver_reset(cvbs_receiver_t *receiver, bool keep_fixed_gain) {
+    if (!receiver) return;
+    // A queued job owns its storage until the worker publishes READY.
+    // Clearing scout_pending makes that result stale without waiting.
+    cvbs_scout_worker_t *worker = receiver->worker;
+    double fixed_span = keep_fixed_gain ? receiver->fixed_gain_span : 0;
+    memset(receiver, 0, sizeof(*receiver));
+    receiver->fixed_gain_span = fixed_span;
+    receiver->worker = worker;
+}
+
+static inline void cvbs_receiver_extend_tail(cvbs_receiver_t *r, double sample,
+                                             double interval, double alpha) {
+    r->scout_filter += alpha * (sample - r->scout_filter);
+    r->tail_integral += interval * (r->scout_filter - 2 * M_PI * 80 * r->tail_integral);
+    r->tail_weight += interval * (1 - 2 * M_PI * 80 * r->tail_weight);
+}
+
+static void cvbs_receiver_adopt_scout(cvbs_decoder_t *decoder, cvbs_receiver_t *r, double rate) {
+    cvbs_scout_worker_t *worker = r->worker;
+    if (atomic_load_explicit(&worker->state, memory_order_acquire) != CVBS_SCOUT_READY) return;
+
+    size_t pos = decoder->global_sample_pos;
+    bool usable = r->scout_pending && pos - r->scout_end_pos < 0.080 * rate &&
+                  !(r->sync_valid && r->anchored_pos >= r->scout_end_pos);
+    if (r->scout_pending) r->sync_attempt_pos = pos;
+    if (usable) {
+        if (worker->found) {
+            cvbs_scout_result_t result = worker->result;
+            if (r->scout_phase) {
+                double interval = r->scout_phase / rate;
+                double alpha = 1 - exp(-2 * M_PI * 500000 * interval);
+                cvbs_receiver_extend_tail(r, r->scout_sum / r->scout_phase, interval, alpha);
+            }
+            // The scout's centered integral ends at zero. Advance from
+            // there using just the tail already consumed by the decoder.
+            // Both filter states now describe the sample before this block.
+            r->sync_integral = r->tail_integral - result.center * r->tail_weight;
+            r->sync_lowpass = r->scout_filter;
+            r->last_sync_sample = r->sync_lowpass + 2 * M_PI * result.corner * r->sync_integral;
+            r->sync_corner = r->applied_corner = result.corner;
+            r->sync_center = result.center;
+            r->sync_span = result.span;
+            r->sync_threshold = result.threshold;
+            r->sync_porch_pos = 0;
+            r->sync_slice_step = 0;
+            r->line_tip = 0;
+            r->last_fitted_corner = r->sync_fitted_corner = 0;
+            if (!r->sync_valid && r->anchored_pos == 0) {
+                cvbs_ntsc_break_sequence(decoder);
+                decoder->vsync.have_field = false;
+            }
+            r->sync_valid = true;
+            r->tried_corners |= 1u << ((unsigned)result.corner / 2000);
+            decoder->last_filtered_above = r->last_sync_sample > r->sync_threshold;
+            decoder->vsync.eq_run = 0;
+            decoder->vsync.v_run = 0;
+            r->pulse_head = r->pulse_count = 0;
+            r->last_broad = r->last_wide_h = r->unconfirmed_h = 0;
+            r->pending_vbi_pos = 0;
+        } else {
+            r->tried_corners = 0;
+            r->sync_valid = false;
+            r->pulse_head = r->pulse_count = 0;
+            r->last_broad = r->last_wide_h = r->unconfirmed_h = 0;
+            r->pending_vbi_pos = 0;
+        }
+        decoder->vsync.in_pulse = false;
+    }
+    r->scout_pending = false;
+    r->scout_count = r->scout_phase = 0;
+    r->scout_sum = 0;
+    atomic_store_explicit(&worker->state, CVBS_SCOUT_IDLE, memory_order_release);
+}
+
+// Feed only samples whose decode is already complete. This function does
+// bounded decimation; the worker performs quantile sorting and scores corners.
+static void cvbs_receiver_feed_scout(cvbs_decoder_t *decoder, cvbs_receiver_t *r,
+                                    const int16_t *buf, size_t count, double rate) {
+    cvbs_scout_worker_t *worker = r->worker;
+    size_t pos = decoder->global_sample_pos;
+    if (!r->scout_pending &&
+        (atomic_load_explicit(&worker->state, memory_order_acquire) != CVBS_SCOUT_IDLE ||
+         (r->sync_attempt_pos && pos - r->sync_attempt_pos <
+             (r->sync_valid ? 0.080 * rate :
+              cvbs_profile(decoder)->field_cadence_lines * cvbs_nominal_line_period(decoder))) ||
+         (r->sync_valid && pos - r->anchored_pos < 0.080 * rate))) {
+        r->scout_count = r->scout_phase = 0;
+        r->scout_sum = 0;
+        return;
+    }
+
+    unsigned stride = (unsigned)fmax(1.0, floor(rate / 2e6));
+    double scout_rate = rate / stride;
+    size_t target = (size_t)fmin(CVBS_RECEIVER_SCOUT_SIZE, ceil(scout_rate * 0.027));
+    double alpha = 1.0 - exp(-2 * M_PI * 500000 / scout_rate);
+    double interval = 1 / scout_rate;
+    for (size_t i = 0; i < count; i++) {
+        r->scout_sum += buf[i];
+        if (++r->scout_phase < stride) continue;
+        double sample = r->scout_sum / r->scout_phase;
+        r->scout_phase = 0;
+        r->scout_sum = 0;
+        if (r->scout_pending) {
+            cvbs_receiver_extend_tail(r, sample, interval, alpha);
+            continue;
+        }
+        if (r->scout_count == 0) r->scout_filter = sample;
+        r->scout_filter += alpha * (sample - r->scout_filter);
+        worker->samples[r->scout_count++] = (float)r->scout_filter;
+        if (r->scout_count < target) continue;
+
+        worker->count = r->scout_count;
+        worker->rate = scout_rate;
+        worker->profile = cvbs_profile(decoder);
+        worker->tried_corners = r->tried_corners;
+        r->tail_integral = r->tail_weight = 0;
+        r->scout_end_pos = pos - (count - i - 1);
+        r->scout_pending = true;
+        atomic_store_explicit(&worker->state, CVBS_SCOUT_QUEUED, memory_order_release);
+        rb_event_signal(&worker->wake);
+    }
+}
+
+static void cvbs_receiver_field(cvbs_decoder_t *decoder) {
+    cvbs_receiver_t *r = decoder->receiver;
+    if (!r) return;
+    double fitted_corner = -1;
+    if (r->measured_lines >= 24) {
+        double peak = 0, trough = 0;
+        for (int i = 0; i < 10; i++) {
+            peak = fmax(peak, -r->tip_shape[i]);
+            trough = i == 0 ? -r->tip_shape[i] : fmin(trough, -r->tip_shape[i]);
+        }
+        if (trough > 0 && peak - trough < 0.005 * peak) {
+            fitted_corner = 0;
+        } else if (trough > 0) {
+            double mean = 0, covariance = 0, variance = 0, error = 0;
+            for (int i = 0; i < 10; i++) {
+                r->tip_shape[i] = log(-r->tip_shape[i]);
+                mean += r->tip_shape[i] / 10;
+                covariance += (i - 4.5) * r->tip_shape[i];
+            }
+            double slope = covariance / 82.5;
+            for (int i = 0; i < 10; i++) {
+                double delta = r->tip_shape[i] - mean;
+                double residual = delta - slope * (i - 4.5);
+                variance += delta * delta;
+                error += residual * residual;
+            }
+            // Four 4fsc samples per log-domain measurement in the reference.
+            double corner = -slope * cvbs_profile(decoder)->fsc_hz / (2 * M_PI);
+            if (corner >= 0 && corner <= 15000 && error < 0.05 * variance) {
+                fitted_corner = corner;
+            }
+        }
+    }
+    if (fitted_corner >= 0) r->corner = fitted_corner;
+
+    // A single field can overestimate the corner when sync-tip samples
+    // are still settling. Require two agreeing fits before using it for
+    // sync, then smooth further updates so the broad-pulse gaps stay open.
+    if (fitted_corner > 0 && r->last_fitted_corner > 0 &&
+        fabs(fitted_corner - r->last_fitted_corner) < 0.15 * r->last_fitted_corner) {
+        if (r->sync_fitted_corner > 0) {
+            r->sync_fitted_corner += 0.25 * (fitted_corner - r->sync_fitted_corner);
+        } else {
+            r->sync_fitted_corner = 0.5 * (fitted_corner + r->last_fitted_corner);
+        }
+    }
+    r->last_fitted_corner = fitted_corner;
+    memset(r->tip_shape, 0, sizeof(r->tip_shape));
+    r->measured_lines = 0;
+    r->common_front_valid = r->front_count >= 24 &&
+        r->front_count >= 0.6 * r->eligible_lines;
+    if (r->common_front_valid) {
+        r->common_front = cvbs_receiver_median(r->front, (size_t)r->front_count);
+    }
+    r->front_count = 0;
+    r->eligible_lines = 0;
+    if (r->valid_gains < 24) r->gain_count = 0;
+    r->valid_gains = 0;
+}
+
+// Apply the offline receiver's trapezoidal inverse, porch clamp, sync-span
+// gain and guarded front-porch ramp in line order. Use a trailing gain median
+// and the previous field's front-porch median so no future lines are needed.
+static bool cvbs_receiver_restore(cvbs_decoder_t *decoder, const int16_t *src,
+                                  int n, int16_t *out, cvbs_levels_t *levels) {
+    cvbs_receiver_t *r = decoder->receiver;
+    if (!r || !decoder->pll.locked) return false;
+    const cvbs_baseband_profile_t *p = cvbs_profile(decoder);
+    const double rate = cvbs_rate(decoder);
+    const int delay = CVBS_SYNC_EDGE_DELAY_SAMPLES;
+    const int t0 = cvbs_us_to_samples(decoder, 1.25) - delay;
+    const int t1 = cvbs_us_to_samples(decoder, 3.45) - delay;
+    int b0 = cvbs_us_to_samples(decoder, p->burst_end_us + 0.4) - delay;
+    int b1 = cvbs_us_to_samples(decoder, p->active_start_us - 0.2) - delay;
+    if (r->wide_h_end > 0) {
+        b0 = r->wide_h_end + cvbs_us_to_samples(decoder, 0.6);
+        b1 = r->wide_h_end + cvbs_us_to_samples(decoder, 1.5);
+    }
+    const int f0 = cvbs_us_to_samples(decoder, p->active_end_us + 0.15) - delay;
+    const int f1 = cvbs_us_to_samples(decoder, p->line_us - 0.2) - delay;
+    if (t0 < 0 || t1 - t0 < 10 || b0 >= b1 || b1 >= n) return false;
+
+    const int y = decoder->pll.current_line;
+    double factor = 2 * M_PI * r->corner / rate;
+    static float restored[FILTERED_LINE_MAX];
+    double integral = 0;
+    for (int x = 0; x < n; x++) {
+        integral += src[x];
+        restored[x] = (float)(src[x] + factor * (integral - 0.5 * src[x]));
+    }
+    double blank = cvbs_receiver_mean(restored, b0, b1);
+    double span = blank - cvbs_receiver_mean(restored, t0, t1);
+    unsigned count = r->gain_count < 5 ? r->gain_count : 5;
+    double gains[5];
+    memcpy(gains, r->gains, count * sizeof(*gains));
+    double typical = count ? cvbs_receiver_median(gains, count) : span;
+    bool picture = cvbs_picture_line(p, y);
+    bool have_front = factor > 0 && picture && f0 > b1 && f1 <= n && f1 - f0 >= 4;
+    double residual = 0, spread = 0, slope = 0, dc_offset = 0;
+    int ramp_start = b1 - 1;
+    if (have_front) {
+        int mid = (f0 + f1) / 2;
+        residual = cvbs_receiver_mean(restored, f0, f1) - blank;
+        spread = fabs(cvbs_receiver_mean(restored, f0, mid) - cvbs_receiver_mean(restored, mid, f1));
+        // Integrating ADC offset adds a linear ramp. A picture transition
+        // can also move the line mean: require the two porches to corroborate
+        // the predicted ramp before removing it from either sync or video.
+        double porch_distance = 0.5 * (f0 + f1 - b0 - b1);
+        double mean = integral / n;
+        double predicted = mean * factor * porch_distance;
+        if (fabs(residual) > 0.08 * typical && spread < 0.045 * typical &&
+            fabs(predicted - residual) < 0.08 * typical) {
+            slope = residual / porch_distance;
+            dc_offset = slope / factor;
+            blank -= slope * (0.5 * (b0 + b1 - 1));
+            span -= slope * (0.5 * (b0 + b1 - t0 - t1));
+            ramp_start = 0;
+            residual = 0;
+        }
+    }
+    if (y >= 20 && y < 250 && y < decoder->field_height - 12) {
+        for (int i = 0; i < 10; i++) {
+            double at = t0 + (i + 0.5) * rate / p->fsc_hz;
+            int lo = (int)at;
+            r->tip_shape[i] += src[lo] - dc_offset + (at - lo) * (src[lo + 1] - src[lo]);
+        }
+        r->measured_lines++;
+    }
+    if (span < 100) return false;
+    if (!count) typical = span;
+    bool valid_gain = span >= 0.6 * typical && span <= 1.5 * typical;
+    // Fixed needs the measured porch even when a gain step is unsuitable
+    // for updating the rolling gain estimate.
+    if (!valid_gain && r->fixed_gain_span == 0) return false;
+    if (valid_gain && picture) {
+        r->gain_span = typical;
+        if (decoder->level_mode == CVBS_LEVEL_MODE_FIXED && r->fixed_gain_span == 0) {
+            r->fixed_gain_span = typical;
+        }
+        r->valid_gains++;
+        memmove(r->gains + 1, r->gains, 4 * sizeof(*r->gains));
+        r->gains[0] = span;
+        if (r->gain_count < 5) r->gain_count++;
+    }
+
+    if (valid_gain && factor > 0 && picture) {
+        r->eligible_lines++;
+        if (have_front && fabs(residual) < 0.1 * typical && spread < 0.045 * typical) {
+            if (r->front_count < CVBS_RECEIVER_FIELD_LINES) {
+                r->front[r->front_count++] = residual;
+            }
+            double drift = residual - r->common_front;
+            if (ramp_start != 0 && r->common_front_valid && fabs(drift) < 0.08 * typical) {
+                slope = drift / (0.5 * (f0 + f1 - 1) - ramp_start);
+            }
+        }
+    }
+    // Fixed holds the gain only. The blanking reference still comes from
+    // this line, and the rolling span still validates the porch measurements.
+    double gain_span = r->fixed_gain_span > 0 ? r->fixed_gain_span : typical;
+    const int32_t white = 20000;
+    double scale = white * (decoder->state.format == CVBS_FORMAT_PAL ? 0.429 : 0.40) / gain_span;
+    for (int x = 0; x < n; x++) {
+        double sample = (restored[x] - blank - slope * (x > ramp_start ? x - ramp_start : 0)) * scale;
+        out[x] = (int16_t)fmax(-32768, fmin(32767, sample));
+    }
+    levels->black_level = 0;
+    levels->white_level = white;
+    return true;
+}
+
+// Frame comb uses two previous visits to the same interlaced picture line.
+// A and C have the same subcarrier phase, B the opposite. Store only the
+// current sample-rate geometry. The spatial decoder is the allocation fallback.
+enum { NTSC_FIELD_ROWS = (CVBS_NTSC_FULL_HEIGHT + 1) / 2 };
+struct cvbs_ntsc_history {
+    int stride;
+    double phase_step;
+    struct {
+        int64_t start;
+        int length;
+        bool restored;
+        double burst_phase, burst_amp;
+    } line[2][2 * NTSC_FIELD_ROWS];
+    uint8_t newest[2 * NTSC_FIELD_ROWS];
+    int16_t aligned[2][FILTERED_LINE_MAX];
+    uint8_t stationary[FILTERED_LINE_MAX];
+    int16_t displayed_y[2 * NTSC_FIELD_ROWS][CVBS_NTSC_FULL_WIDTH_4FSC];
+    _Alignas(double) unsigned char storage[];
+};
+
+static double (*cvbs_ntsc_carrier(struct cvbs_ntsc_history *h, double step))[2] {
+    double (*carrier)[2] = (double (*)[2])h->storage;
+    if (h->phase_step != step) {
+        // Burst and picture use the same line-local reference.
+        for (int k = 0; k < h->stride; k++) {
+            carrier[k][0] = cos(k * step);
+            carrier[k][1] = sin(k * step);
+        }
+        h->phase_step = step;
+    }
+    return carrier;
+}
+
+static void cvbs_align_frame_line(const int16_t *past, int n, int half, double shift, int16_t *aligned) {
+    int offset = (int)floor(shift);
+    double fraction = shift - offset;
+    // Four-tap fractional delay, with fixed-point coefficients for the
+    // sample loop. Only the interior is read by the motion/comb code.
+    double f = fraction;
+    int w0 = (int)lrint(-128 * f * (1 - f) * (1 - f));
+    int w2 = (int)lrint(128 * f * (1 + 4 * f - 3 * f * f));
+    int w3 = (int)lrint(-128 * f * f * (1 - f));
+    int w1 = 256 - w0 - w2 - w3;
+    const int16_t *q = past + half + 1 + offset;
+    int k = half + 1, end = n - half - 2;
+    if (w1 == 256 && !w0 && !w2 && !w3) {
+        memcpy(aligned + k, q, (size_t)(end - k) * sizeof(*q));
+        return;
+    }
+#if defined(__SSE2__)
+    // The signed 8-bit-fraction cubic fits two tap pairs per 32-bit lane.
+    // Pack with saturation, identical to the scalar tail.
+    __m128i w01 = _mm_set_epi16(w1, w0, w1, w0, w1, w0, w1, w0);
+    __m128i w23 = _mm_set_epi16(w3, w2, w3, w2, w3, w2, w3, w2);
+    for (; k + 8 <= end; k += 8, q += 8) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(q - 1));
+        __m128i b = _mm_loadu_si128((const __m128i *)q);
+        __m128i c = _mm_loadu_si128((const __m128i *)(q + 1));
+        __m128i d = _mm_loadu_si128((const __m128i *)(q + 2));
+        __m128i lo = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(a, b), w01),
+                                   _mm_madd_epi16(_mm_unpacklo_epi16(c, d), w23));
+        __m128i hi = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(a, b), w01),
+                                   _mm_madd_epi16(_mm_unpackhi_epi16(c, d), w23));
+        _mm_storeu_si128((__m128i *)(aligned + k),
+                         _mm_packs_epi32(_mm_srai_epi32(lo, 8), _mm_srai_epi32(hi, 8)));
+    }
+#endif
+    for (; k < end; k++, q++) {
+        int v = (w0 * q[-1] + w1 * q[0] + w2 * q[1] + w3 * q[2]) >> 8;
+        aligned[k] = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+    }
+}
+
+static const uint8_t *cvbs_ntsc_frame_comb(cvbs_decoder_t *dec, const int16_t *src, int n, int64_t start,
+                                           int active, int end, int half, int range, bool restored,
+                                           double *chroma) {
+    int row = dec->pll.current_line;
+    if (row < 0 || row >= NTSC_FIELD_ROWS || half < 1 || !dec->vsync.have_field || dec->ntsc_wait_for_anchor) return NULL;
+    row += dec->state.current_field ? NTSC_FIELD_ROWS : 0;
+    int stride = cvbs_us_to_samples(dec, cvbs_profile(dec)->line_us) + 8;
+    if (stride < n || stride > FILTERED_LINE_MAX + 8) return NULL;
+    struct cvbs_ntsc_history *h = dec->ntsc_history;
+    if (!h || h->stride != stride) {
+        free(h);
+        dec->ntsc_history = h =
+            calloc(1, sizeof(*h) + stride * (2 * sizeof(double) + 4u * NTSC_FIELD_ROWS * sizeof(int16_t)));
+        if (!h) return NULL;
+        h->stride = stride;
+    }
+    int b = h->newest[row], c = b ^ 1;
+    int16_t *samples = (int16_t *)(h->storage + 2 * sizeof(double) * stride);
+    int16_t *prev = samples + (b * 2 * NTSC_FIELD_ROWS + row) * stride;
+    int16_t *older = samples + (c * 2 * NTSC_FIELD_ROWS + row) * stride;
+    double period = cvbs_rate(dec) * cvbs_profile(dec)->line_us / 1e6;
+    bool used = false;
+    int limit = n;
+    for (int bank = 0; bank < 2; bank++) {
+        if (h->line[bank][row].restored != restored ||
+            fabs((start - h->line[bank][row].start) / period - (bank == b ? 525 : 1050)) > 0.3)
+            limit = 0;
+        else if (limit > h->line[bank][row].length)
+            limit = h->line[bank][row].length;
+    }
+    int lo = cvbs_us_to_samples(dec, cvbs_profile(dec)->burst_start_us) + half;
+    int hi = cvbs_us_to_samples(dec, cvbs_profile(dec)->burst_end_us) - 2 * half;
+    double step = 2 * M_PI * cvbs_profile(dec)->fsc_hz / cvbs_rate(dec);
+    double (*carrier)[2] = cvbs_ntsc_carrier(h, step);
+    double phase = 0, amp = 0;
+    if (hi > lo && lo >= 0 && hi + half <= n) {
+        double re = 0, im = 0;
+        for (int k = lo; k < hi; k++) {
+            int v = src[k] - src[k + half]; // cancel porch DC
+            re += v * carrier[k][0];
+            im -= v * carrier[k][1];
+        }
+        phase = atan2(im, re);
+        amp = hypot(re, im) / (hi - lo);
+    }
+    if (amp > range / 30 && limit > 4 * half + 4 && h->line[b][row].burst_amp > 0.5 * amp &&
+        h->line[b][row].burst_amp < 2 * amp && h->line[c][row].burst_amp > 0.5 * amp &&
+        h->line[c][row].burst_amp < 2 * amp) {
+        int16_t *prev_line = h->aligned[0], *older_line = h->aligned[1];
+        double db = remainder(phase - h->line[b][row].burst_phase + M_PI, 2 * M_PI) / step;
+        double dc = remainder(phase - h->line[c][row].burst_phase, 2 * M_PI) / step;
+        // Allow sub-sample jitter but never align to a different carrier cycle.
+        if (fabs(db) <= half && fabs(dc) <= half) {
+            cvbs_align_frame_line(prev, limit, half, db, prev_line);
+            cvbs_align_frame_line(older, limit, half, dc, older_line);
+            // Keep a half-cycle guard on both
+            // sides of each motion decision so a moving edge cannot bleed in.
+            memset(h->stationary, 0, n);
+            int stop = limit - 3 * half - 2;
+            if (stop > end) stop = end;
+            for (int i = active; i < stop; i += 8 * half) {
+                int next = i + 8 * half;
+                if (next > stop) next = stop;
+                int same = 0, motion = 0, luma_sum = 0, carrier_peak = 0;
+                for (int k = i - half; k < next + half; k++) {
+                    int diff = src[k] - prev_line[k];
+                    int pair = diff + src[k + half] - prev_line[k + half];
+                    int across = abs(src[k] + prev_line[k] - src[k + half] - prev_line[k + half]);
+                    if (across > carrier_peak) carrier_peak = across;
+                    luma_sum += pair;
+                    int change = abs(src[k] - older_line[k]);
+                    if (change > same) same = change;
+                    if (abs(pair) > motion) motion = abs(pair);
+                }
+                // Detect a coherent luma step below the peak motion threshold.
+                if (same > range / 10 || motion > range / 5 ||
+                    abs(luma_sum) > (next - i + 2 * half) * (range / 40)) continue;
+                // A one-frame hue flash can have unchanged luma and make
+                // A match C exactly. In a spatially flat patch its colour
+                // disagreement would become a carrier in temporal luma.
+                bool flash = false;
+                for (int k = i - half; carrier_peak > range / 5 && k < next + half; k++) {
+                    int across = src[k] + prev_line[k] - src[k + half] - prev_line[k + half];
+                    if (abs(across) > range / 5 &&
+                        fabs((src[k] - chroma[k]) - (src[k + half] - chroma[k + half])) < range / 50) {
+                        flash = true;
+                        break;
+                    }
+                }
+                if (flash) continue;
+                memset(h->stationary + i, 1, next - i);
+                used = true;
+            }
+            // Overlapping guards must all see the original spatial estimate.
+            for (int i = active; i < stop; i += 8 * half) {
+                if (!h->stationary[i]) continue;
+                int next = i + 8 * half;
+                if (next > stop) next = stop;
+                for (int k = i; k < next; k++)
+                    chroma[k] = 0.5 * (src[k] - prev_line[k]);
+            }
+        }
+    }
+    memcpy(older, src, n * sizeof(*src));
+    h->line[c][row].burst_amp = amp;
+    h->line[c][row].burst_phase = phase;
+    h->line[c][row].length = n;
+    h->line[c][row].start = start;
+    h->line[c][row].restored = restored;
+    h->newest[row] = c;
+    return used ? h->stationary : NULL;
+}
+
+static inline double cvbs_ntsc_text_luma(double y, int left, int width, double f, double inv, double limit) {
+    double sum = g_pf_y[left + 2 * width] - g_pf_y[left - width];
+    double next = g_pf_y[left + 2 * width + 1] - g_pf_y[left - width + 1];
+    double surround = (sum + f * (next - sum)) * (inv / 3.0);
+    double detail = 0.28 * (y - surround);
+    return y + (detail < -limit ? -limit : detail > limit ? limit : detail);
+}
+
+// Limit the residual dot crawl at a fixed display pixel only where the
+// waveform motion test agrees. Drop the old value immediately on a step.
+static inline double cvbs_ntsc_settle_y(double y, int16_t *history, bool stationary, int range) {
+    double previous = *history;
+    if (stationary && fabs(y - previous) < range / 30.0) y += 0.80 * (previous - y);
+    *history = (int16_t)(y < -32768 ? -32768 : y > 32767 ? 32767 : y);
+    return y;
+}
+
+// At the panel's NTSC rate, consecutive display pixels normally advance
+// one sample each. Split at the occasional repeated/skipped sample, so the
+// active-picture filter and RGB matrix can read contiguous vectors.
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#define CVBS_NTSC_AVX2 1
+#else
+#define CVBS_NTSC_AVX2 0
+#endif
+
+#if CVBS_NTSC_AVX2
+#include <immintrin.h>
+#define CVBS_AVX2_TARGET __attribute__((target("avx2,no-fma")))
+CVBS_AVX2_TARGET static inline __m256d cvbs_window4(const double *prefix, int width) {
+    return _mm256_loadu_pd(prefix + width) - _mm256_loadu_pd(prefix);
+}
+
+CVBS_AVX2_TARGET static inline __m128i cvbs_code4(__m256d x) {
+    x = _mm256_max_pd(_mm256_setzero_pd(), _mm256_min_pd(_mm256_set1_pd(255), x));
+    return _mm256_cvttpd_epi32(x + _mm256_set1_pd(0.5));
+}
+
+// Four independent output pixels per vector. Prefix differences stay in
+// double precision even on the far right of a bright line.
+CVBS_AVX2_TARGET static int cvbs_ntsc_rgb4(uint8_t *pixels, int run, int ix, int cx, double g0, double ds,
+                                           int half, int wl, int range, int black, double ri, double rq,
+                                           double gi, double gq, double bi, double bq,
+                                           const uint8_t *stationary, int16_t *history) {
+    const __m256d inv = _mm256_set1_pd(1.0 / half), cap = _mm256_set1_pd(range / 64.0);
+    __m256d f = _mm256_set1_pd(g0) + _mm256_setr_pd(0, 1, 2, 3) * _mm256_set1_pd(ds);
+    int j = 0;
+    for (; j + 4 <= run; j += 4) {
+        const double *left = g_pf_y + cx + j - half / 2;
+        __m256d mean = cvbs_window4(left, half);
+        __m256d y = (mean + f * (cvbs_window4(left + 1, half) - mean)) * inv;
+        __m256d wide = cvbs_window4(left - half, 3 * half);
+        wide =
+            (wide + f * (cvbs_window4(left - half + 1, 3 * half) - wide)) * _mm256_set1_pd(1.0 / (3 * half));
+        y += _mm256_max_pd(-cap, _mm256_min_pd(cap, _mm256_set1_pd(0.28) * (y - wide)));
+        if (history) {
+            if (stationary) {
+                uint32_t bits;
+                memcpy(&bits, stationary + ix + j, sizeof(bits));
+                __m256d still = _mm256_castsi256_pd(_mm256_cmpgt_epi64(
+                    _mm256_cvtepu8_epi64(_mm_cvtsi32_si128((int)bits)), _mm256_setzero_si256()));
+                __m256d prev =
+                    _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(history + j))));
+                __m256d delta = prev - y, limit = _mm256_set1_pd(range / 30.0);
+                still = _mm256_and_pd(still, _mm256_and_pd(_mm256_cmp_pd(delta, limit, _CMP_LT_OQ),
+                                                           _mm256_cmp_pd(delta, -limit, _CMP_GT_OQ)));
+                y += _mm256_and_pd(still, _mm256_set1_pd(0.8) * delta);
+            }
+            __m128i values = _mm256_cvttpd_epi32(y);
+            _mm_storel_epi64((__m128i *)(history + j), _mm_packs_epi32(values, values));
+        }
+        __m256d floor = _mm256_set1_pd(RF_DISPLAY_BLACK_255);
+        __m256d level = floor + (y - _mm256_set1_pd(black)) *
+                                    _mm256_set1_pd((RF_DISPLAY_WHITE_255 - RF_DISPLAY_BLACK_255) / range);
+        level = _mm256_max_pd(floor, _mm256_min_pd(_mm256_set1_pd(255), level));
+        __m256d i = cvbs_window4(g_pf_i + cx + j - half, wl), q = cvbs_window4(g_pf_q + cx + j - half, wl);
+        __m128i r = cvbs_code4(level + i * _mm256_set1_pd(ri) + q * _mm256_set1_pd(rq));
+        __m128i g = cvbs_code4(level + i * _mm256_set1_pd(gi) + q * _mm256_set1_pd(gq));
+        __m128i b = cvbs_code4(level + i * _mm256_set1_pd(bi) + q * _mm256_set1_pd(bq));
+        __m128i rgb = _mm_or_si128(r, _mm_or_si128(_mm_slli_epi32(g, 8), _mm_slli_epi32(b, 16)));
+        rgb = _mm_shuffle_epi8(rgb, _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1));
+        _mm_storel_epi64((__m128i *)(pixels + 3 * j), rgb);
+        int tail = _mm_extract_epi32(rgb, 2);
+        memcpy(pixels + 3 * j + 8, &tail, 4);
+        f += _mm256_set1_pd(4 * ds);
+    }
+    return j;
+}
+#endif
+
+static bool cvbs_ntsc_vector_supported(void) {
+#if CVBS_NTSC_AVX2
+    return __builtin_cpu_supports("avx2") != 0;
+#else
+    return false;
+#endif
+}
+
+static void cvbs_ntsc_active_rgb(uint8_t *restrict pixels, int count, int32_t pos, int32_t step,
+                                 double center, double spp, int half, int wl, int range, int black, double ca,
+                                 double sa, double gain, const uint8_t *stationary, int16_t *restrict history,
+                                 bool vectorized) {
+    double chroma_scale = 510.0 * gain / wl;
+    double ri = 1.140 * ca * chroma_scale, rq = -1.140 * sa * chroma_scale;
+    double gi = (-0.395 * sa - 0.581 * ca) * chroma_scale;
+    double gq = (-0.395 * ca + 0.581 * sa) * chroma_scale;
+    double bi = 2.032 * sa * chroma_scale, bq = 2.032 * ca * chroma_scale;
+    double inv_half = 1.0 / half;
+    double ys = (RF_DISPLAY_WHITE_255 - RF_DISPLAY_BLACK_255) / range;
+    while (count > 0) {
+        int ix = pos >> 16, cx = (int)center;
+        int run = count;
+        while (run > 1 && (((pos + (run - 1) * step) >> 16) != ix + run - 1 ||
+                           (int)(center + (run - 1) * spp) != cx + run - 1))
+            run /= 2;
+        double g0 = center - cx;
+        int first = 0;
+#if CVBS_NTSC_AVX2
+        if (vectorized)
+            first = cvbs_ntsc_rgb4(pixels, run, ix, cx, g0, spp - 1, half, wl, range, black, ri, rq, gi, gq,
+                                   bi, bq, stationary, history);
+#else
+        (void)vectorized;
+#endif
+        for (int j = first; j < run; j++) {
+            int k = cx + j, p = ix + j;
+            int left = k - half / 2;
+            double mean = g_pf_y[left + half] - g_pf_y[left];
+            double next = g_pf_y[left + half + 1] - g_pf_y[left + 1];
+            double y = (mean + (g0 + j * (spp - 1)) * (next - mean)) * inv_half;
+            bool still = stationary && stationary[p];
+            y = cvbs_ntsc_text_luma(y, left, half, g0 + j * (spp - 1), inv_half, range / 64.0);
+            if (history) y = cvbs_ntsc_settle_y(y, history + j, still, range);
+            double level = RF_DISPLAY_BLACK_255 + (y - black) * ys;
+            level = level < RF_DISPLAY_BLACK_255 ? RF_DISPLAY_BLACK_255 : level > 255 ? 255 : level;
+            int c0 = k - half;
+            double i = g_pf_i[c0 + wl] - g_pf_i[c0];
+            double q = g_pf_q[c0 + wl] - g_pf_q[c0];
+            double r = level + ri * i + rq * q, g = level + gi * i + gq * q, b = level + bi * i + bq * q;
+            pixels[3 * j] = (uint8_t)((r < 0 ? 0 : r > 255 ? 255 : r) + 0.5);
+            pixels[3 * j + 1] = (uint8_t)((g < 0 ? 0 : g > 255 ? 255 : g) + 0.5);
+            pixels[3 * j + 2] = (uint8_t)((b < 0 ? 0 : b > 255 ? 255 : b) + 0.5);
+        }
+        count -= run;
+        pixels += 3 * run;
+        if (history) history += run;
+        pos += run * step;
+        center += run * spp;
+    }
+}
+
 static void decode_line_to_pixels(cvbs_decoder_t *decoder,
                                   const int16_t *samples, size_t sample_count,
                                   const cvbs_levels_t *levels,
@@ -1806,16 +3980,51 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
     if (n > full_line_samples) n = full_line_samples;
     if (n > FILTERED_LINE_MAX) n = FILTERED_LINE_MAX;
     if (n < 16) return;
+    const int64_t ring0 = (int64_t)decoder->global_sample_pos - (int64_t)sample_count;
+    cvbs_receiver_t *receiver = decoder->receiver;
+    cvbs_levels_t receiver_levels = *levels;
+    bool receiver_restored = false;
+    if (receiver && cvbs_receiver_supported(decoder)) {
+        receiver->comb_index = (receiver->comb_index + 1) % 3;
+        cvbs_corrected_line_t *line = &receiver->comb_lines[receiver->comb_index];
+        int16_t *out = line->samples + CVBS_COMB_PAD;
+        receiver_restored = cvbs_receiver_restore(decoder, src, n, out, &receiver_levels);
+        line->count = receiver_restored ? n : 0;
+        if (receiver_restored) {
+            line->start = ring0;
+            for (int k = 0; k < CVBS_COMB_PAD; k++) {
+                line->samples[k] = out[0];
+                out[n + k] = out[n - 1];
+            }
+            src = out;
+        }
+    }
+
+    // SUB-SAMPLE LINE PLACEMENT (see g_cvbs_subsample_line): the buffer's
+    // offset from this line's own sync origin, bounded so a stream jump or
+    // an unsnapped VBI line can never shift a line by more than a few
+    // samples. The pixel loop places LUMA by it (the fraction interpolated:
+    // kernel output on gray lines, the box mean through the prefix sum on
+    // colour lines); chroma takes the nearest whole-sample window, where a
+    // half-sample position is far below its bandwidth. Ring index of src[0]
+    // = global_sample_pos - sample_count (the loop stores each sample at
+    // its pre-increment index and wraps after the increment).
+    double line_off = 0.0;
+    if (g_cvbs_subsample_line && decoder->pll.locked) {
+        double off = decoder->pll.phase - (double)sample_count;
+        if (off > -4.0 && off < 4.0) line_off = off;
+    }
+
 
     // Pre-calculate level normalization (fixed-point: multiply by 255, divide by range)
     // DC restoration: this line's black is the committed black shifted by
     // the line's own measured back-porch offset (the mid-line clamp in
     // gui_cvbs_process_buffer), so a sagging baseline decodes at the right
     // brightness line by line. The gain (range) is the field's.
-    int32_t black = levels->black_level;
-    int32_t range = levels->white_level - black;
+    int32_t black = receiver_levels.black_level;
+    int32_t range = receiver_levels.white_level - black;
     if (range < 1) range = 1;
-    if (decoder->pll.locked && decoder->dc_offset_valid) {
+    if (!receiver_restored && decoder->pll.locked && decoder->dc_offset_valid) {
         black += (int32_t)lrint(decoder->dc_offset);
     }
     cvbs_luma_kernel_t kernel = cvbs_select_luma_kernel(decoder);
@@ -1837,27 +4046,21 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
         g_filtered_line[i] = (int16_t)(sum >> kernel.shift);
     }
 
-    // Main body: outer loop over taps, inner over samples, so each inner
-    // loop is a plain widening multiply-accumulate the vectoriser maps to
-    // SIMD (the former per-sample inner reduction over a runtime tap count
-    // stayed scalar: ~20k scalar MACs per line).
+    // Main body (cvbs_luma_kernel_body): skipped when the line will decode
+    // in colour - the colour path takes its luma from the chroma window's
+    // box mean and only reads the kernel output within chroma_half + 1 of
+    // the line ends, which the edge passes cover (half_taps >= 5 > 4 + 1).
+    // If the burst gate turns the line gray, the body runs then.
     int end = n - half_taps;
-    if (end > half_taps) {
-        const int body = end - half_taps;
-        int32_t *acc = g_fir_acc;
-        {
-            const int32_t c0 = kernel.coeffs[0];
-            for (int i = 0; i < body; i++) acc[i] = (int32_t)src[i] * c0;
-        }
-        for (int k = 1; k < kernel.taps; k++) {
-            const int32_t ck = kernel.coeffs[k];
-            const int16_t *p = src + k;
-            for (int i = 0; i < body; i++) acc[i] += (int32_t)p[i] * ck;
-        }
-        const int shift = kernel.shift;
-        for (int i = 0; i < body; i++) {
-            g_filtered_line[half_taps + i] = (int16_t)(acc[i] >> shift);
-        }
+    const bool colour_possible = (decoder->colour_mode == CVBS_COLOUR_AUTO) &&
+        !(decoder->state.format == CVBS_FORMAT_SECAM && decoder->pll.locked);
+    // A vectorscope-only feed (pixels_wanted false) needs the sync, porch
+    // and vectorscope work only: no luma kernel, chroma chain or pixel loop.
+    const bool want_pixels = decoder->pixels_wanted;
+    bool luma_body_done = false;
+    if (!colour_possible && want_pixels) {
+        cvbs_luma_kernel_body(src, n, &kernel);
+        luma_body_done = true;
     }
 
     // Handle right edge (last half_taps samples) - clamp to edge
@@ -1888,14 +4091,22 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
     // =========================================================================
     bool pal625 = (decoder->state.format != CVBS_FORMAT_NTSC);
     int line_now = decoder->pll.current_line;
-    bool picture_line = line_now >= profile->picture_start_line &&
-                        line_now < profile->picture_start_line + profile->picture_lines;
+    bool picture_line = cvbs_picture_line(profile, line_now);
     int s0 = cvbs_us_to_samples(decoder, profile->active_start_us)
              - CVBS_SYNC_EDGE_DELAY_SAMPLES;
     int s1 = cvbs_us_to_samples(decoder, profile->active_end_us)
              - CVBS_SYNC_EDGE_DELAY_SAMPLES;
-    int ax0 = (int)(((int64_t)s0 * pixel_width + n - 1) / n);
-    int ax1 = (int)(((int64_t)s1 * pixel_width) / n);
+    // NOMINAL horizontal scale: one line_us across the frame width (the
+    // render crop's mapping, cvbs_render_frame). The buffer's actual count
+    // n walks 908/909 (NTSC at 14.3 MHz; 1145/1146 PAL) as the whole-sample
+    // wrap slides along the 908.84-sample period, so scaling by n stretched
+    // each line by up to 1/909: measured on an exact analytic composite as
+    // +0.7 px spikes at the right of the frame every ~6 lines (+0.25 px at
+    // a quarter width). n is only the read bound below.
+    const double map_n = profile->line_us * cvbs_rate(decoder) * 1e-6;
+    const double spp = map_n / (double)pixel_width;   // samples per pixel
+    int ax0 = (int)ceil((double)s0 / spp);
+    int ax1 = (int)floor((double)s1 / spp);
     if (ax0 < 0) ax0 = 0;
     if (ax1 > pixel_width) ax1 = pixel_width;
     if (ax1 < ax0) ax1 = ax0;
@@ -1918,25 +4129,86 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
     bool secam_active = (decoder->colour_mode == CVBS_COLOUR_AUTO) &&
                         (decoder->state.format == CVBS_FORMAT_SECAM) &&
                         decoder->pll.locked;
+    const uint8_t *stationary = NULL;
     bool pal = pal625;  // PAL/SECAM 625
     bool colour = !secam_active &&
                   (decoder->colour_mode == CVBS_COLOUR_AUTO);
     double burst_phase = 0.0, burst_amp = 0.0;
     int vswitch = 1;
     int secam_dec_count = 0;
-    if (secam_active) {
+    if (secam_active && (want_pixels || decoder->vscope)) {
         // The SECAM line decode fills g_secam_u/g_secam_v per decimated
         // sample (the pixel loop below samples them) and updates the field
         // accumulators. The luma takes the block-notch (no chroma dots).
-        cvbs_secam_notch_line(g_filtered_line, n);
+        if (want_pixels) cvbs_secam_notch_line(g_filtered_line, n);
         cvbs_secam_decode_line(decoder, src, n, profile,
                                decoder->pll.current_line, picture_line);
         secam_dec_count = g_secam_dec_count;
         if (secam_dec_count > CVBS_SECAM_MAX_DEC) {
             secam_dec_count = CVBS_SECAM_MAX_DEC;
         }
+        // Composite vectorscope, SECAM: the decoded colour difference of the
+        // active picture as U/V - this line's own component plus the held
+        // previous line's other one (the receiver's one-line pairing), the
+        // same u01/v01 the picture renders, so 75% bars land on the PAL
+        // 75% targets. SECAM has no burst: the plot is absolute (deviation),
+        // not burst-referenced.
+        // The demod runs decimated (~2.2 MHz, g_secam_decim panel samples
+        // per point): plotted as-is a transition got one point or none and
+        // the scope showed bar dots without the lines between them. Trace it
+        // at the panel rate instead - a Catmull-Rom curve through the
+        // decimated points (the D'x signals are band-limited well inside the
+        // decimated Nyquist), one point per panel sample like PAL/NTSC.
+        if (decoder->vscope && secam_dec_count > 1 &&
+            decoder->vscope->mode == GUI_VSCOPE_MODE_ADVANCED) {
+            cvbs_vscope_secam_advanced(decoder, src, n, picture_line, secam_dec_count);
+        } else if (decoder->vscope && picture_line && secam_dec_count > 1 &&
+                   decoder->secam.line_pair_valid) {
+            int d0 = (s0 > 0 ? s0 : 0) / g_secam_decim;
+            int d1 = (s1 > 0 ? s1 : 0) / g_secam_decim;
+            if (d1 > secam_dec_count - 1) d1 = secam_dec_count - 1;
+            if (cvbs_vscope_secam_points(decoder->vscope, g_secam_u, g_secam_v, d0, d1 + 1,
+                                         0, secam_dec_count - 1, g_secam_decim) > 0) {
+                gui_vectorscope_count_line(decoder->vscope);
+            }
+        }
     }
-    if (colour) {
+    // Composite vectorscope: this picture line's line-locked chroma
+    // demod (PAL/NTSC quadrature only - SECAM's FM chroma has no burst).
+    // The Advanced mode runs every line (its flywheel and oscillator stay
+    // continuous through the VBI; the field range picks what plots).
+    if (decoder->vscope && colour &&
+        (picture_line || decoder->vscope->mode == GUI_VSCOPE_MODE_ADVANCED)) {
+        cvbs_vscope_ll_line(decoder, samples, sample_count, carrier_anchor, range,
+                            picture_line);
+    }
+    // Waveform monitor: this line on the monitor's fixed time grid. The
+    // line buffer's 0H (the sync leading edge's 50% point) sits at
+    // -CVBS_SYNC_EDGE_DELAY_SAMPLES - line_off (the pixel loop's placement);
+    // the monitor reads the line, and the previous line's front porch, from
+    // the raw-sample ring (src[0] = ring0).
+    if (decoder->wfm && decoder->pll.locked) {
+        gui_wfm_line_t wl = {
+            .ring = decoder->vsync.h_ring,
+            .ring_mask = CVBS_H_RING - 1,
+            .ring0 = ring0,
+            .off0h = -(double)CVBS_SYNC_EDGE_DELAY_SAMPLES - line_off,
+            .rate = cvbs_rate(decoder),
+            .line_us = profile->line_us,
+            .burst_end_us = profile->burst_end_us,
+            .active_start_us = profile->active_start_us,
+            .active_end_us = profile->active_end_us,
+            .swing_nom = decoder->adaptive.porch_valid
+                ? (double)decoder->adaptive.porch_level - (double)decoder->levels.sig_min
+                : 0.0,
+            .system = decoder->state.format == CVBS_FORMAT_NTSC ? GUI_WFM_SYS_NTSC
+                    : decoder->state.format == CVBS_FORMAT_SECAM ? GUI_WFM_SYS_SECAM
+                    : GUI_WFM_SYS_PAL,
+            .picture = picture_line,
+        };
+        gui_wfm_add_line(decoder->wfm, &wl);
+    }
+    if (colour && want_pixels) {
         double rate = cvbs_rate(decoder);
         double dphase = 2.0 * M_PI * profile->fsc_hz / rate;
 
@@ -1972,28 +4244,110 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
         // One pass over the line: the incremental carrier rotation feeds the
         // five prefix sums directly (no per-sample table store; every
         // window below reads prefix differences).
-        double acc_s = 0.0, acc_c = 0.0, acc_n = 0.0, acc_i = 0.0, acc_q = 0.0;
-        g_pf_s[0] = g_pf_c[0] = g_pf_n[0] = g_pf_i[0] = g_pf_q[0] = 0.0;
-        for (int k = 0; k < n; k++) {
-            if ((k & 255) == 0) {
-                double ph = (double)(table_anchor + (uint64_t)k) * dphase;
-                c = cos(ph);
-                s = sin(ph);
+        // Picture chroma chain (see g_cvbs_pic_comb): comb, then bandpass,
+        // into xc. The ring index of src[0] is global_sample_pos -
+        // sample_count (the loop stores each sample at its pre-increment
+        // index and wraps after the increment).
+        const double spc = rate / profile->fsc_hz;
+        const int bpd = (int)(spc * 0.5 + 0.5);
+        double *xc = g_chroma_a, *bp = g_chroma_b;
+        bool combed = false;
+        if (g_cvbs_pic_comb && decoder->pll.locked) {
+            const double D = (pal ? 2.0 : 1.0) * cvbs_effective_line_period(decoder);
+            const int64_t gsp = (int64_t)decoder->global_sample_pos;
+            // src[k] sits at ring position ring0 + k; its partner is D earlier.
+            const double first = (double)ring0 - D;
+            const double flr = floor(first);
+            const int64_t fl = (int64_t)flr;
+            // Each history below validates the delayed span against its own storage.
+            if (fl - 1 >= 0 && D >= 8.0) {
+                const double f = first - flr, f2 = f * f, f3 = f2 * f;
+                const double w0 = -0.5 * f3 + f2 - 0.5 * f;
+                const double w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+                const double w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+                const double w3 = 0.5 * f3 - 0.5 * f2;
+                // Contiguous copy of the partner span, then a plain 4-tap
+                // (vectorisable; four masked ring loads per sample were not).
+                const int16_t *hr = decoder->vsync.h_ring;
+                const uint64_t m = CVBS_H_RING - 1;
+                const int16_t *sp = NULL;
+                if (receiver_restored) {
+                    const cvbs_corrected_line_t *past_line =
+                        &receiver->comb_lines[(receiver->comb_index + (pal ? 1 : 2)) % 3];
+                    int64_t offset = fl - 1 - past_line->start;
+                    if (past_line->count && offset >= -CVBS_COMB_PAD &&
+                        offset + n + 3 <= past_line->count + CVBS_COMB_PAD) {
+                        sp = past_line->samples + (CVBS_COMB_PAD + offset);
+                    }
+                } else if (fl - 1 >= gsp - (int64_t)CVBS_H_RING) {
+                    for (int k = 0; k < n + 3; k++) g_comb_span[k] = hr[(uint64_t)(fl - 1 + k) & m];
+                    sp = g_comb_span;
+                }
+                if (sp) {
+                    for (int k = 0; k < n; k++) {
+                        double past = w0 * sp[k] + w1 * sp[k + 1] + w2 * sp[k + 2] + w3 * sp[k + 3];
+                        xc[k] = 0.5 * ((double)src[k] - past);
+                    }
+                    combed = true;
+                }
             }
-            double v = (double)src[k];
-            acc_s += v;
-            acc_c += c;
-            acc_n += s;
-            acc_i += v * c;
-            acc_q += v * s;
-            g_pf_s[k + 1] = acc_s;
-            g_pf_c[k + 1] = acc_c;
-            g_pf_n[k + 1] = acc_n;
-            g_pf_i[k + 1] = acc_i;
-            g_pf_q[k + 1] = acc_q;
-            double nc = c * cd - s * sd;
-            s = s * cd + c * sd;
-            c = nc;
+        }
+        if (!combed) {
+            for (int k = 0; k < n; k++) xc[k] = (double)src[k];
+        }
+        if (!pal && picture_line && decoder->pll.locked && g_cvbs_pic_comb &&
+            decoder->decoder_mode == CVBS_DECODER_MODE_CVBS && s0 > 3 * bpd)
+            stationary = cvbs_ntsc_frame_comb(decoder, src, n, ring0, s0, s1, bpd,
+                                              range, receiver_restored, xc);
+        // Two cascaded half-cycle stages x[k] - (x[k-d] + x[k+d]) / 2, as one
+        // 5-tap pass (gain 1 at fsc; exact zero for DC and for ramps, so the
+        // output is mean-free and no window-mean term is needed below).
+        {
+            const int d2 = 2 * bpd;
+            for (int k = 0; k < d2 && k < n; k++) bp[k] = 0.0;
+            for (int k = d2; k + d2 < n; k++) {
+                bp[k] = 0.375 * xc[k] - 0.25 * (xc[k - bpd] + xc[k + bpd])
+                      + 0.0625 * (xc[k - d2] + xc[k + d2]);
+            }
+            for (int k = (n - d2 > d2 ? n - d2 : d2); k < n; k++) bp[k] = 0.0;
+        }
+
+        double acc_i = 0.0, acc_q = 0.0, acc_y = 0.0;
+        g_pf_i[0] = g_pf_q[0] = g_pf_y[0] = 0.0;
+        struct cvbs_ntsc_history *h = decoder->ntsc_history;
+        if (!pal && h && n <= h->stride) {
+            double (*carrier)[2] = cvbs_ntsc_carrier(h, dphase);
+            for (int k = 0; k < n; k++) {
+                acc_i += bp[k] * carrier[k][0];
+                acc_q += bp[k] * carrier[k][1];
+                acc_y += src[k] - bp[k];
+                g_pf_i[k + 1] = acc_i;
+                g_pf_q[k + 1] = acc_q;
+                g_pf_y[k + 1] = acc_y;
+            }
+        } else {
+            for (int k = 0; k < n; k++) {
+                if ((k & 255) == 0) {
+                    double ph = (double)(table_anchor + (uint64_t)k) * dphase;
+                    c = cos(ph);
+                    s = sin(ph);
+                }
+                double v = bp[k];
+                acc_i += v * c;
+                acc_q += v * s;
+                // Luma = composite minus the separated chroma (comb Y, or the
+                // notch when the comb has no history): the raw box mean left a
+                // partial cycle wherever the chroma amplitude changed inside
+                // the window, a dot column at every colour edge alternating
+                // with the carrier's per-line phase.
+                acc_y += (double)src[k] - v;
+                g_pf_i[k + 1] = acc_i;
+                g_pf_q[k + 1] = acc_q;
+                g_pf_y[k + 1] = acc_y;
+                double nc = c * cd - s * sd;
+                s = s * cd + c * sd;
+                c = nc;
+            }
         }
 
         // Burst window from the profile (trim one settling sample at each
@@ -2030,11 +4384,10 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
             // sum (src - mean) * carrier = sum src*carrier - mean * sum carrier,
             // all four sums as prefix differences.
             double wlen = (double)(b1 - b0);
-            double wmean = (g_pf_s[b1] - g_pf_s[b0]) / wlen;
-            double sum_i = (g_pf_i[b1] - g_pf_i[b0])
-                           - wmean * (g_pf_c[b1] - g_pf_c[b0]);
-            double sum_q = (g_pf_q[b1] - g_pf_q[b0])
-                           - wmean * (g_pf_n[b1] - g_pf_n[b0]);
+            // The chain output is mean-free (see the bandpass), so the
+            // window-mean term that the raw composite needed is gone.
+            double sum_i = g_pf_i[b1] - g_pf_i[b0];
+            double sum_q = g_pf_q[b1] - g_pf_q[b0];
             double norm = 2.0 / wlen;
             double bi = sum_i * norm, bq = sum_q * norm;
             burst_amp = sqrt(bi * bi + bq * bq);
@@ -2063,6 +4416,10 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
     }
     if (!colour) {
         decoder->prev_burst_valid = 0;  // a gray line breaks the V-switch chain
+        if (!luma_body_done && want_pixels) {
+            cvbs_luma_kernel_body(src, n, &kernel);
+            luma_body_done = true;
+        }
     }
 
     // Back-porch mean (burst end .. active start, trimmed two samples at
@@ -2084,7 +4441,7 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
         if (p1 > n) p1 = n;
         if (p1 - p0 >= 8) {
             int64_t psum = 0;
-            for (int k = p0; k < p1; k++) psum += src[k];
+            for (int k = p0; k < p1; k++) psum += samples[k];
             decoder->adaptive.porch_sum += psum;
             decoder->adaptive.porch_count += (p1 - p0);
             // Clean subset: lines on the committed baseline (the per-line
@@ -2124,6 +4481,8 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
     // inversion, so the vswitch-detected expected angle is -90 + vswitch*45.
     // The recovered (uc, vc) is then (V, U): the U/V assignment below swaps
     // them back, and vswitch unflips PAL's alternating transmitted V.
+    if (!want_pixels) return;   // vectorscope-only feed: no picture pass
+
     double alpha = 0.0, gain = 0.0;
     if (colour) {
         double psi_expected = pal
@@ -2172,7 +4531,10 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
     // per-length reciprocals (mean and 2/len correlation norm).
     enum { CVBS_WIN_TABLE = 256 };
     int snap_len[CVBS_WIN_TABLE];
-    double snap_inv[CVBS_WIN_TABLE];
+    // One carrier cycle rejects residual subcarrier in Y while preserving
+    // finer horizontal detail. I/Q still integrate over two cycles.
+    int luma_width = chroma_half < n ? chroma_half : n - 1;
+    double luma_inv = 1.0 / luma_width;
     double snap_norm[CVBS_WIN_TABLE];
     int win_nominal = 2 * chroma_half;
     if (win_nominal > CVBS_WIN_TABLE - 1) win_nominal = CVBS_WIN_TABLE - 1;
@@ -2183,27 +4545,42 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
             int snapped = (n_cyc >= 1) ? (int)(n_cyc * cyc + 0.5) : 0;
             if (snapped > len) snapped = len;
             snap_len[len] = snapped;
-            snap_inv[len] = snapped > 0 ? 1.0 / (double)snapped : 0.0;
             snap_norm[len] = snapped > 0 ? 2.0 / (double)snapped : 0.0;
         }
     }
 
-    // Exact integer window centre per pixel, x_center(px) =
-    // floor(((2px+1) * n) / (2W)), advanced incrementally (Bresenham) -
-    // bit-identical to the former per-pixel 64-bit division.
-    const int64_t xc_den = 2 * (int64_t)pixel_width;
-    const int64_t xc_inc_q = (2 * (int64_t)n) / xc_den;
-    const int64_t xc_inc_r = (2 * (int64_t)n) % xc_den;
-    int64_t xc = (int64_t)n / xc_den;
-    int64_t xc_rem = (int64_t)n % xc_den;
+    // Pixel -> sample on the NOMINAL scale, placed by the line's sub-sample
+    // offset (16.16): luma reads the fraction, chroma the nearest window.
+    const int32_t step = (int32_t)(spp * 65536.0);
+    int32_t pos = (int32_t)(-line_off * 65536.0);
+    double xcf = 0.5 * spp - line_off;   // chroma window centre (samples)
 
-    // Fixed-point position tracking (16.16 format)
-    int32_t pos = 0;
-    int32_t step = (n << 16) / pixel_width;
-
+    int16_t *history_y = NULL;
+    if (!pal && picture_line && decoder->ntsc_history && line_now >= 0 && line_now < NTSC_FIELD_ROWS &&
+        pixel_width == CVBS_NTSC_FULL_WIDTH_4FSC)
+        history_y = decoder->ntsc_history
+                        ->displayed_y[line_now + (decoder->state.current_field ? NTSC_FIELD_ROWS : 0)];
+    bool ntsc_cvbs = !pal && decoder->decoder_mode == CVBS_DECODER_MODE_CVBS;
+    bool contiguous_ntsc = ntsc_cvbs && colour && picture_line && fabs(spp - 1.0) < 0.02 && ax1 > ax0 &&
+                           xcf + ax0 * spp >= 2 * chroma_half + 2 &&
+                           xcf + ax1 * spp < n - 2 * chroma_half - 2 && snap_len[win_nominal] > 0;
     for (int px = 0; px < pixel_width; px++) {
-        int idx = pos >> 16;
-        if (idx >= n) idx = n - 1;
+        if (contiguous_ntsc && px == ax0) {
+            int count = ax1 - ax0;
+            cvbs_ntsc_active_rgb(pixels + 3 * px, count, pos, step, xcf, spp, chroma_half,
+                                     snap_len[win_nominal], range, black, ca, sa, gain, stationary,
+                                     history_y ? history_y + px : NULL, cvbs_ntsc_vector_supported());
+            pos += count * step;
+            xcf += count * spp;
+            px += count - 1;
+            continue;
+        }
+        int idx = pos >> 16;              // arithmetic shift: floor
+        int32_t frac = pos & 0xFFFF;
+        if (idx < 0) { idx = 0; frac = 0; }
+        if (idx >= n - 1) { idx = n - 1; frac = 0; }
+        const int idx1 = idx + 1 < n ? idx + 1 : idx;
+        const double ft = (double)frac * (1.0 / 65536.0);
 
         // Hybrid split (see the setup above): leveled studio-swing mapping
         // for the active window of picture lines, the fixed IRE-domain
@@ -2215,7 +4592,9 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
         // unchanged, only the level transfer differs from the legacy raw
         // 0..255 mapping.
         bool leveled = picture_line && px >= ax0 && px < ax1;
-        double ire = (double)(g_filtered_line[idx] - black) * ire_per_count;
+        double ire = ((double)g_filtered_line[idx]
+                      + ft * (double)(g_filtered_line[idx1] - g_filtered_line[idx])
+                      - (double)black) * ire_per_count;
 
         // Chroma: integrate I/Q over a window of TWO carrier periods
         // centered on the pixel (chroma_half each side), clamped to the
@@ -2241,7 +4620,7 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
                 v01 = g_secam_v[dec];
             }
         } else if (colour) {
-            int x_center = (int)xc;
+            int x_center = (int)xcf;
             int c0 = x_center - chroma_half;
             int c1 = x_center + chroma_half;
             if (c0 < 1) c0 = 1;
@@ -2251,22 +4630,22 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
             int wl = len > 0 ? snap_len[len] : 0;
             if (wl > 0) {
                 c1 = c0 + wl;
-                // Same mean subtraction as the burst measurement: the local
-                // luma DC (up to 100 IRE at the white bar) leaks into a
-                // non-integer-cycle window and shifts u/v by up to ~0.2
-                // (bar-dependent hue error). Removing the window mean makes
-                // the chroma measurement luma-independent. Colour-path
-                // luma: the SAME box window's mean (the +-2-carrier-period
-                // box rejects the subcarrier to ~2-3%, while the 17-tap
-                // luma kernel still passes ~10% of it - measured: every
-                // strongly-coloured bar's luma lifted by ~10% of its chroma
-                // amplitude). All sums are prefix differences.
-                double cmean = (g_pf_s[c1] - g_pf_s[c0]) * snap_inv[len];
-                ire = (cmean - (double)black) * ire_per_count;
-                double sum_i = (g_pf_i[c1] - g_pf_i[c0])
-                               - cmean * (g_pf_c[c1] - g_pf_c[c0]);
-                double sum_q = (g_pf_q[c1] - g_pf_q[c0])
-                               - cmean * (g_pf_n[c1] - g_pf_n[c0]);
+                // Interpolate the moving average at the pixel position.
+                int y0 = x_center - luma_width / 2;
+                if (y0 < 0) y0 = 0;
+                if (y0 >= n - luma_width) y0 = n - luma_width - 1;
+                int y1 = y0 + luma_width;
+                double mean = g_pf_y[y1] - g_pf_y[y0];
+                double next = g_pf_y[y1 + 1] - g_pf_y[y0 + 1];
+                double y = (mean + (xcf - x_center) * (next - mean)) * luma_inv;
+                if (ntsc_cvbs && leveled && y0 >= luma_width && y0 + 2 * luma_width + 1 <= n) {
+                    bool still = stationary && stationary[idx];
+                    y = cvbs_ntsc_text_luma(y, y0, luma_width, xcf - x_center, luma_inv, range / 64.0);
+                    if (history_y) y = cvbs_ntsc_settle_y(y, history_y + px, still, range);
+                }
+                ire = (y - (double)black) * ire_per_count;
+                double sum_i = g_pf_i[c1] - g_pf_i[c0];
+                double sum_q = g_pf_q[c1] - g_pf_q[c0];
                 double norm = snap_norm[len];
                 double ic = sum_i * norm, qc = sum_q * norm;
                 // Correlation algebra for the REAL encoder convention
@@ -2284,10 +4663,7 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
                 u01 = vc * gain;
                 v01 = uc * vsw_gain;
             }
-            // Advance the exact window centre to the next pixel.
-            xc += xc_inc_q;
-            xc_rem += xc_inc_r;
-            if (xc_rem >= xc_den) { xc_rem -= xc_den; xc++; }
+            xcf += spp;
         }
 
         // Display luma through the hybrid split: studio-swing mapping for
@@ -2316,7 +4692,6 @@ static void decode_line_to_pixels(cvbs_decoder_t *decoder,
         pixels[px * 3 + 2] = (uint8_t)(b01 * 255.0 + 0.5);
         pos += step;
     }
-
 }
 
 //-----------------------------------------------------------------------------
@@ -2332,6 +4707,7 @@ bool gui_cvbs_init(cvbs_decoder_t *decoder) {
     // burst decode the exact legacy grayscale anyway; the Off mode is one
     // button click away).
     decoder->colour_mode = CVBS_COLOUR_AUTO;
+    decoder->pixels_wanted = true;
 
     // Allocate field buffers (each field is half the frame height).
     // RGB24 rows (3 bytes per pixel) since the colour decode writes full
@@ -2507,6 +4883,10 @@ bool gui_cvbs_init(cvbs_decoder_t *decoder) {
 
 void gui_cvbs_cleanup(cvbs_decoder_t *decoder) {
     if (!decoder) return;
+    cvbs_ntsc_break_sequence(decoder);
+    cvbs_receiver_destroy(decoder->receiver);
+    decoder->receiver = NULL;
+    cvbs_vscope_ll_free(decoder);
 
     if (decoder->texture_valid) {
         UnloadTexture(decoder->frame_texture);
@@ -2536,36 +4916,73 @@ void gui_cvbs_cleanup(cvbs_decoder_t *decoder) {
     decoder->adaptive.level_sample_buf = NULL;
 }
 
-void gui_cvbs_reset(cvbs_decoder_t *decoder) {
-    if (!decoder) return;
+typedef enum { CVBS_RESET_FULL, CVBS_RESET_RECEIVER_SWITCH, CVBS_RESET_SYNC_LOSS } cvbs_reset_reason_t;
+
+static bool cvbs_recent_adc_h(const cvbs_decoder_t *decoder, size_t now);
+
+static void cvbs_reset_stream(cvbs_decoder_t *decoder, cvbs_reset_reason_t reason) {
+    cvbs_ntsc_break_sequence(decoder);
+    // An independent horizontal train can keep the raw picture rolling
+    // while the slicer and vertical detector reacquire from scratch.
+    bool rolling = reason == CVBS_RESET_SYNC_LOSS && !decoder->receiver &&
+                   !decoder->vsync.raw_h_probe.reslice_on_train &&
+                   decoder->decoder_mode == CVBS_DECODER_MODE_CVBS &&
+                   cvbs_recent_adc_h(decoder, decoder->global_sample_pos);
+    cvbs_receiver_reset(decoder->receiver, reason == CVBS_RESET_SYNC_LOSS);
 
     // Clear field buffers (RGB24)
     size_t field_size = (size_t)CVBS_MAX_WIDTH * 3u *
                         (size_t)((CVBS_MAX_HEIGHT + 1) / 2);
-    if (decoder->field_buffer[0]) {
-        memset(decoder->field_buffer[0], 0, field_size);
-    }
-    if (decoder->field_buffer[1]) {
-        memset(decoder->field_buffer[1], 0, field_size);
-    }
+    if (!rolling) {
+        if (decoder->field_buffer[0]) {
+            memset(decoder->field_buffer[0], 0, field_size);
+        }
+        if (decoder->field_buffer[1]) {
+            memset(decoder->field_buffer[1], 0, field_size);
+        }
 
-    // Clear frame buffers (RGB24)
-    if (decoder->frame_buffer) {
-        memset(decoder->frame_buffer, 0, (size_t)CVBS_MAX_WIDTH * 3u * (size_t)CVBS_MAX_HEIGHT);
+        // Clear frame buffers (RGB24)
+        if (decoder->frame_buffer) {
+            memset(decoder->frame_buffer, 0, (size_t)CVBS_MAX_WIDTH * 3u * (size_t)CVBS_MAX_HEIGHT);
+        }
+
+        decoder->field_ready[0] = false;
+        decoder->field_ready[1] = false;
+        decoder->field_line_count[0] = 0;
+        decoder->field_line_count[1] = 0;
+        decoder->field_sequence = 0;
+        decoder->field_last_update_seq[0] = 0;
+        decoder->field_last_update_seq[1] = 0;
+
+        decoder->line_buffer_count = 0;
+        decoder->global_sample_pos = 0;
+        decoder->pll.phase = 0;
+        decoder->pll.current_line = 0;
+        decoder->pll.samples_in_line = 0;
+        decoder->lines_since_vsync = 0;
+        decoder->state.current_line = 0;
+        decoder->state.current_field = 0;
     }
-    // Clear both display buffers
-    if (decoder->display_front) {
-        memset(decoder->display_front, 0, (size_t)CVBS_MAX_WIDTH * 3u * (size_t)CVBS_MAX_HEIGHT);
+    // Reacquisition runs on the display worker. Keep the last published
+    // picture and leave the render thread's display buffers alone.
+    if (reason == CVBS_RESET_FULL) {
+        if (decoder->display_front) {
+            memset(decoder->display_front, 0, (size_t)CVBS_MAX_WIDTH * 3u * (size_t)CVBS_MAX_HEIGHT);
+        }
+        if (decoder->display_back) {
+            memset(decoder->display_back, 0, (size_t)CVBS_MAX_WIDTH * 3u * (size_t)CVBS_MAX_HEIGHT);
+        }
+        atomic_store(&decoder->display_ready, 0);
+        decoder->hold_frame_for_relock = decoder->receiver != NULL;
+    } else {
+        memset(&decoder->levels, 0, sizeof(decoder->levels));
     }
-    if (decoder->display_back) {
-        memset(decoder->display_back, 0, (size_t)CVBS_MAX_WIDTH * 3u * (size_t)CVBS_MAX_HEIGHT);
-    }
-    atomic_store(&decoder->display_ready, 0);
 
     // Reset the chroma reference chain (a stale V-switch would poison the
     // first post-reset line) and keep the colour MODE as configured.
     decoder->prev_burst_phase = 0.0;
     decoder->prev_burst_valid = 0;
+    cvbs_vscope_ll_reset(decoder);
 
     // Reset the SECAM FM-chroma state (calibration, ident, rings) and the
     // file-scope filter cache (a format/rate switch rebuilds it lazily).
@@ -2578,19 +4995,17 @@ void gui_cvbs_reset(cvbs_decoder_t *decoder) {
     decoder->secam.for_ = CVBS_SECAM_FOR_HZ;
     decoder->secam.dr_on_even = true;
     g_secam_coeffs_valid = false;
-    g_secam_hold_count[0] = 0;
-    g_secam_hold_count[1] = 0;
-
-    // Reset line buffer
-    decoder->line_buffer_count = 0;
 
     // Reset adaptive levels (preserve allocated buffer pointer)
     int16_t *level_buf = decoder->adaptive.level_sample_buf;
     memset(&decoder->adaptive, 0, sizeof(decoder->adaptive));
     decoder->adaptive.level_sample_buf = level_buf;
 
+    if (!rolling) {
+        decoder->measured_rate_hz = 0;
+        decoder->measured_rate_valid = false;
+    }
     // Reset software PLL (keep line period consistent with selected system)
-    decoder->pll.phase = 0;
     decoder->pll.line_period = cvbs_nominal_line_period(decoder);
     decoder->pll.freq_adjust = 0;
     decoder->pll.phase_error = 0;
@@ -2598,8 +5013,6 @@ void gui_cvbs_reset(cvbs_decoder_t *decoder) {
     decoder->pll.good_sync_count = 0;
     decoder->pll.bad_sync_count = 0;
     decoder->pll.locked = false;
-    decoder->pll.current_line = 0;
-    decoder->pll.samples_in_line = 0;
     // Don't reset total_samples - keep for debug
 
     // Reset lowpass filter state
@@ -2607,7 +5020,6 @@ void gui_cvbs_reset(cvbs_decoder_t *decoder) {
 
     // Reset edge detection state (uses filtered signal)
     decoder->last_filtered_above = true;
-    decoder->global_sample_pos = 0;
 
     // Reset H-sync pulse tracking
     decoder->in_hsync_pulse = false;
@@ -2617,38 +5029,40 @@ void gui_cvbs_reset(cvbs_decoder_t *decoder) {
     decoder->vsync_last_edge_pos = 0;
 
     // Reset V-sync detection state
-    memset(&decoder->vsync, 0, sizeof(decoder->vsync));
+    cvbs_vsync_state_t fresh_vsync = {0};
+    if (reason == CVBS_RESET_SYNC_LOSS) {
+        // A signal interruption is part of the same playback session.
+        fresh_vsync.vsync_candidates = decoder->vsync.vsync_candidates;
+        fresh_vsync.fields_accepted = decoder->vsync.fields_accepted;
+        fresh_vsync.fields_rejected = decoder->vsync.fields_rejected;
+        fresh_vsync.reject_cadence = decoder->vsync.reject_cadence;
+        fresh_vsync.reject_parity = decoder->vsync.reject_parity;
+        memcpy(fresh_vsync.last_reject_reason, decoder->vsync.last_reject_reason,
+               sizeof(fresh_vsync.last_reject_reason));
+    }
+    if (rolling) {
+        fresh_vsync.raw_h_probe = decoder->vsync.raw_h_probe;
+        fresh_vsync.raw_h_probe.reacquiring_slice = true;
+    }
+    decoder->vsync = fresh_vsync;
 
-    // Reset field ready flags (important when switching modes)
-    decoder->field_ready[0] = false;
-    decoder->field_ready[1] = false;
-    decoder->field_line_count[0] = 0;
-    decoder->field_line_count[1] = 0;
-    decoder->field_sequence = 0;
-    decoder->field_last_update_seq[0] = 0;
-    decoder->field_last_update_seq[1] = 0;
-    decoder->fixed_levels_valid = false;
-    decoder->fixed_black_level = 0;
-    decoder->fixed_white_level = 0;
-    // Self-calibrated rate state: a reset stream re-measures from scratch.
-    decoder->measured_rate_hz = 0;
-    decoder->measured_rate_valid = false;
+    if (reason != CVBS_RESET_SYNC_LOSS) {
+        decoder->fixed_levels_valid = false;
+        decoder->fixed_black_level = 0;
+        decoder->fixed_white_level = 0;
+    }
     decoder->hh_ring_count = 0;
     decoder->hh_period_samples = 0.0;
     decoder->hh_reject_streak = 0;
     cvbs_reset_fixed_sync_lock(decoder);
 
     // Reset legacy state
-    decoder->lines_since_vsync = 0;
     decoder->dc_offset = 0.0;
     decoder->dc_offset_valid = false;
 
     // Reset frame state (preserve decoder->state.format set by gui_cvbs_set_format)
-    decoder->state.current_line = 0;
-    decoder->state.current_field = 0;
     decoder->state.in_vsync = false;
     decoder->state.frame_complete = false;
-    // Note: display_ready already cleared atomically above
 
     // Reset statistics
     decoder->sync_errors = 0;
@@ -2657,6 +5071,10 @@ void gui_cvbs_reset(cvbs_decoder_t *decoder) {
 
     // Reset debug statistics
     memset(&decoder->debug, 0, sizeof(decoder->debug));
+}
+
+void gui_cvbs_reset(cvbs_decoder_t *decoder) {
+    if (decoder) cvbs_reset_stream(decoder, CVBS_RESET_FULL);
 }
 
 //-----------------------------------------------------------------------------
@@ -3132,8 +5550,20 @@ static void complete_field_pll(cvbs_decoder_t *decoder) {
 
     // Only accept if we got a reasonable field (at least 80% of expected lines)
     // This prevents accepting partial/corrupted fields after format switch
-    if (line_count < (expected_lines * 4 / 5)) {
-        return;
+    int min_lines = expected_lines * 4 / 5;
+    if (line_count < min_lines) return;
+
+    if (decoder->hold_frame_for_relock) {
+        if (!decoder->pll.locked || decoder->debug.hsyncs_last_field < min_lines) return;
+        const cvbs_receiver_t *receiver = decoder->receiver;
+        // Give the new separator a field to settle after the scout. If
+        // scouting fails, the regular PLL may still lock on the raw signal.
+        if (receiver) {
+            bool scouting = !receiver->sync_valid && receiver->sync_attempt_pos == 0;
+            double elapsed = (double)(decoder->global_sample_pos - receiver->sync_attempt_pos);
+            if (scouting || elapsed < expected_lines * cvbs_nominal_line_period(decoder)) return;
+        }
+        decoder->hold_frame_for_relock = false;
     }
 
     // Mark this field as received
@@ -3143,27 +5573,35 @@ static void complete_field_pll(cvbs_decoder_t *decoder) {
     decoder->field_line_count[field_idx] = line_count;
     decoder->field_sequence++;
     decoder->field_last_update_seq[field_idx] = decoder->field_sequence;
+    if (decoder->vscope) gui_vectorscope_end_field_parity(decoder->vscope, field_idx);
+    // WFM locked to this decoder's fields: a frame is field 1 + field 2 of
+    // one frame; in the Video panel's Field view, each field alone.
+    if (decoder->wfm)
+        gui_wfm_end_field_locked(decoder->wfm, field_idx, gui_cvbs_field1_parity(decoder),
+                                 decoder->field_view == CVBS_FIELD_VIEW_FIELD);
 
     // Deinterlace and display - works with one or both fields
     // Bob mode is used until both fields are available, then weave takes over
-    deinterlace_fields(decoder);
-
-    // Copy deinterlaced frame to back buffer (display thread writes here)
     int frame_h = decoder->frame_height;
     int frame_w = decoder->frame_width;
     if (frame_h > CVBS_MAX_HEIGHT) frame_h = CVBS_MAX_HEIGHT;
     if (frame_w > CVBS_MAX_WIDTH) frame_w = CVBS_MAX_WIDTH;
     if (frame_w < 1) return;
+    if (decoder->pixels_wanted) {
+        deinterlace_fields(decoder);
 
-    memcpy(decoder->display_back, decoder->frame_buffer,
-           (size_t)frame_w * 3u * (size_t)frame_h);
-    // Signal that new frame is ready for the render thread
-    atomic_store(&decoder->display_ready, 1);
-    /* No network or encoder work here: optional bounded frame handoff only.
-     * The decoder owns display_back; callback must copy before returning. */
-    if (decoder->monitor_frame_sink)
-        decoder->monitor_frame_sink(decoder->monitor_frame_sink_context,
-            decoder->display_back, (unsigned)frame_w, (unsigned)frame_h, get_time_us());
+        // Copy deinterlaced frame to back buffer (display thread writes here)
+        memcpy(decoder->display_back, decoder->frame_buffer,
+               (size_t)frame_w * 3u * (size_t)frame_h);
+        decoder->display_back_field = field_idx;
+        // Signal that new frame is ready for the render thread
+        atomic_store(&decoder->display_ready, 1);
+        /* No network or encoder work here: optional bounded frame handoff only.
+         * The decoder owns display_back; callback must copy before returning. */
+        if (decoder->monitor_frame_sink)
+            decoder->monitor_frame_sink(decoder->monitor_frame_sink_context,
+                decoder->display_back, (unsigned)frame_w, (unsigned)frame_h, get_time_us());
+    }
     decoder->state.frame_complete = true;
     decoder->state.frames_decoded++;
     decoder->debug.fields_decoded++;
@@ -3174,6 +5612,23 @@ static void complete_field_pll(cvbs_decoder_t *decoder) {
 #endif
 }
 
+static bool cvbs_history_has_hits(uint32_t history, int minimum) {
+    while (history) {
+        if (--minimum == 0) return true;
+        history &= history - 1;
+    }
+    return false;
+}
+
+static bool cvbs_recent_adc_h(const cvbs_decoder_t *decoder, size_t now) {
+    const cvbs_raw_h_probe_t *probe = &decoder->vsync.raw_h_probe;
+    double rate = cvbs_rate(decoder);
+    if (now - probe->last_match >= 0.002 * rate) return false;
+    // Require coverage across 8 ms and one of the last two windows. Stale
+    // votes from before a dropout must not publish a field of sparse pulses.
+    return (probe->matched_windows & 3u) && cvbs_history_has_hits(probe->matched_windows, 7);
+}
+
 // Commit a verified field boundary (the ported RF-decoder model; see
 // cvbs_vbi_first_eq below). The previous field is completed, the new field
 // is anchored at its exact boundary (first EQ - boundary*line), and the PLL
@@ -3182,17 +5637,23 @@ static void complete_field_pll(cvbs_decoder_t *decoder) {
 // expressed in the PLL's streaming form.
 // parity: 0 = first/odd field (buffer 0), 1 = second/even field (buffer 1).
 static void cvbs_start_field_anchored(cvbs_decoder_t *decoder, int parity,
-                                      size_t global_pos, double new_field_start) {
+                                      size_t global_pos, double new_field_start,
+                                      bool publish_previous) {
     cvbs_pll_state_t *pll = &decoder->pll;
     double period = pll->line_period + pll->freq_adjust;
     if (period < 1.0) period = cvbs_nominal_line_period(decoder);
 
-    complete_field_pll(decoder);
-    commit_adaptive_levels(decoder);
-    // SECAM: lock the previous field's calibration/identification for the
-    // new field (one field behind - the reference's last-good-reuse
-    // semantics in a live stream).
-    cvbs_secam_field_commit(decoder);
+    // The free-running line counter can reach a field boundary without
+    // any input sync. A 2 ms allowance covers the normal gap across VBI.
+    size_t last_h = decoder->vsync.last_h_pos;
+    bool sliced_h = last_h && global_pos - last_h < 0.002 * cvbs_rate(decoder);
+    if (publish_previous && (sliced_h || cvbs_recent_adc_h(decoder, global_pos)))
+        complete_field_pll(decoder);
+    if (sliced_h) {
+        commit_adaptive_levels(decoder);
+        if (cvbs_receiver_supported(decoder)) cvbs_receiver_field(decoder);
+        cvbs_secam_field_commit(decoder);
+    }
 
     // Anchor line 0 at the field start. The detection happens at the first
     // EQ pulse, which sits boundary lines (0.5/1.0) INTO the new field.
@@ -3205,8 +5666,12 @@ static void cvbs_start_field_anchored(cvbs_decoder_t *decoder, int parity,
         size_t clear_bytes = (size_t)decoder->frame_width * 3u * (size_t)decoder->field_height;
         memset(decoder->field_buffer[field_idx], 0, clear_bytes);
     }
+    if (!publish_previous) {
+        decoder->field_ready[0] = decoder->field_ready[1] = false;
+    }
     decoder->field_ready[field_idx] = false;
     decoder->field_line_count[field_idx] = 0;
+    decoder->ntsc_wait_for_anchor = false;
     pll->current_line = line;
     pll->phase = phase;
     pll->samples_in_line = 0;
@@ -3217,6 +5682,276 @@ static void cvbs_start_field_anchored(cvbs_decoder_t *decoder, int parity,
     decoder->debug.vsync_found++;
 }
 
+// Compare the raw leading and trailing edges when the sliced train
+// disagrees with the established sequence. A missing initial EQ or broad
+// pulse can shift that train by half a line and invert its parity.
+static int cvbs_raw_pulse(const int16_t *ring, double pos, double width, int flank) {
+    size_t a = (size_t)llround(pos), b = (size_t)llround(pos + width);
+    const size_t mask = CVBS_VBLANK_SAMPLES - 1;
+    return ring[(a - flank) & mask] - ring[(a + flank) & mask] +
+           ring[(b + flank) & mask] - ring[(b - flank) & mask];
+}
+
+// Weakest of the leading and trailing edge swings at a raw sync pulse.
+static int cvbs_raw_edge_strength(const int16_t *ring, size_t a, size_t b, int flank) {
+    const size_t mask = CVBS_VBLANK_SAMPLES - 1;
+    int down = ring[(a - flank) & mask] - ring[(a + flank) & mask];
+    int up = ring[(b + flank) & mask] - ring[(b - flank) & mask];
+    return down < up ? down : up;
+}
+
+static int cvbs_raw_parity(const cvbs_baseband_profile_t *p, const int16_t *ring, double first,
+                           double period, double us, int flank, int train_score) {
+    int n = p->eq_count;
+    double half = period / 2;
+    int pre[2] = {0}, post[2] = {0};
+    for (int parity = 0; parity < 2; parity++) {
+        double before = first - p->boundary_lines[parity] * period;
+        double after = first + (3 * n + parity) * half;
+        for (int j = 0; j < 3; j++) {
+            pre[parity] += cvbs_raw_pulse(ring, before - j * period, p->h_pulse_us * us, flank);
+            post[parity] += cvbs_raw_pulse(ring, after + j * period, p->h_pulse_us * us, flank);
+        }
+    }
+    int parity = pre[1] > pre[0];
+    if (post[parity] <= post[1 - parity] || pre[parity] <= 0 || post[parity] <= 0 ||
+        pre[parity] - pre[1 - parity] < train_score / (3 * n) ||
+        post[parity] - post[1 - parity] < train_score / (3 * n)) return -1;
+    return parity;
+}
+
+// Edges alone can coincide with an interferer's zero crossings. After the
+// two broads used by the early handshake, verify the low sync level
+// persists across the interior of the remaining broads into their porch.
+static bool cvbs_raw_late_broads(const cvbs_receiver_t *r, const cvbs_baseband_profile_t *p,
+                                 double eq, double period) {
+    const int16_t *ring = r->raw_vblank;
+    const size_t mask = CVBS_VBLANK_SAMPLES - 1;
+    double half = period / 2, width = p->broad_pulse_us * period / p->line_us;
+    double porch = half - width;
+    int hits = 0;
+    for (int j = 2; j < p->eq_count; j++) {
+        double start = eq + (p->eq_count + j) * half;
+        int baseline = INT16_MAX;
+        for (int k = 1; k <= 3; k++) {
+            int sample = ring[(size_t)llround(start + width + k * porch / 4) & mask];
+            if (sample < baseline) baseline = sample;
+        }
+        int low = 0;
+        for (int k = 1; k <= 9; k++) {
+            int sample = ring[(size_t)llround(start + k * width / 10) & mask];
+            if (baseline - sample > 0.08 * r->sync_span) low++;
+        }
+        if (low >= 7) hits++;
+    }
+    return hits >= p->eq_count - 3;
+}
+
+static bool cvbs_raw_boundary(cvbs_decoder_t *decoder, double eq, double period,
+                              size_t now, cvbs_vblank_match_t *match, double min_edge) {
+    const cvbs_baseband_profile_t *p = cvbs_profile(decoder);
+    const double us = period / p->line_us;
+    const int n = p->eq_count, flank = (int)fmax(1, round(.6 * us));
+    const double half = period / 2;
+    const int16_t *ring = decoder->receiver->raw_vblank;
+    double oldest = eq - 5 * period;
+    if (oldest < 0 || now - oldest >= CVBS_VBLANK_SAMPLES ||
+        eq + (3 * n + 1) * half + 3.2 * period >= now) return false;
+    int best = 0;
+    double first = 0;
+    for (int shift = -2; shift <= 2; shift++) {
+        for (int tick = -8; tick <= 8; tick++) {
+            double start = eq + shift * half + tick * .25 * us;
+            int score = 0;
+            for (int j = 0; j < 3 * n; j++) {
+                double width = j >= n && j < 2 * n ? p->broad_pulse_us : p->eq_pulse_us;
+                double pos = start + j * half;
+                if (min_edge > 0 && cvbs_raw_edge_strength(ring, (size_t)llround(pos),
+                    (size_t)llround(pos + width * us), flank) <= min_edge) {
+                    score = 0;
+                    break;
+                }
+                score += cvbs_raw_pulse(ring, pos, width * us, flank);
+            }
+            // For an unsliced train, rank only candidates whose surrounding
+            // H pulses agree on parity. A stronger unverified phase can
+            // otherwise hide a complete train in the same search window.
+            if (score > best && cvbs_raw_late_broads(decoder->receiver, p, start, period) && (min_edge <= 0 ||
+                cvbs_raw_parity(p, ring, start, period, us, flank, score) >= 0)) {
+                best = score;
+                first = start;
+            }
+        }
+    }
+    if (!best) return false;
+    int parity = cvbs_raw_parity(p, ring, first, period, us, flank, best);
+    if (parity < 0) return false;
+    *match = (cvbs_vblank_match_t){first, first - p->boundary_lines[parity] * period, parity};
+    return true;
+}
+
+// Fold both flanks of the post-EQ pulses at half-line cadence. A weak
+// train has a peak confined to the EQ slot. Periodic interference also
+// produces peaks in the quiet interval between successive pulses.
+static double cvbs_post_eq_score(const cvbs_receiver_t *r, int count, double start,
+                                 double half_line, double width, double min_pulse) {
+    const size_t mask = CVBS_VBLANK_SAMPLES - 1;
+    const int16_t *ring = r->raw_vblank;
+    int down = 0, up = 0, hits = 0;
+    // Integrate the tip and its neighbouring porches. A single noisy
+    // sample on either edge should not determine an entire pulse's vote.
+    for (int j = 0; j < count; j++) {
+        double pulse = start + j * half_line;
+        int leading = 0, trailing = 0;
+        for (int k = 0; k < 8; k++) {
+            double pos = pulse + (k + 0.5) * width / 8;
+            int tip = ring[(size_t)llround(pos) & mask];
+            leading += ring[(size_t)llround(pos - width) & mask] - tip;
+            trailing += ring[(size_t)llround(pos + width) & mask] - tip;
+        }
+        down += leading;
+        up += trailing;
+        if (leading > 8 * min_pulse && trailing > 8 * min_pulse) hits++;
+    }
+    // Do not let one surviving full-height pulse stand in for a weak train.
+    if (min_pulse > 0 && hits < count - 2) return 0;
+    return fmin(down, up) / (8 * count);
+}
+
+static bool cvbs_raw_post_eq(const cvbs_receiver_t *r, const cvbs_baseband_profile_t *p,
+                             double first_eq, double period) {
+    double us = period / p->line_us;
+    double tail = first_eq + p->eq_count * period;
+    double width = p->eq_pulse_us * us, half_line = 0.5 * period;
+    double peak = 0;
+    for (int tick = -8; tick <= 8; tick++) {
+        double score = cvbs_post_eq_score(r, p->eq_count, tail + tick * 0.25 * us,
+                                          half_line, width, 0.01 * r->sync_span);
+        peak = fmax(peak, score);
+    }
+    if (peak <= 0.03 * r->sync_span || !cvbs_raw_late_broads(r, p, first_eq, period)) return false;
+    // A lone noise excursion is not evidence of periodicity. Look for
+    // comparable peaks in two non-overlapping off-slot pulse windows.
+    double first_off = 0;
+    for (double offset = 4 * us; offset < half_line - 5 * us; offset += 0.25 * us) {
+        if (cvbs_post_eq_score(r, p->eq_count, tail + offset, half_line, width, 0) >= 0.8 * peak) {
+            if (first_off > 0 && offset - first_off > 2 * width) return false;
+            if (!first_off) first_off = offset;
+        }
+    }
+    return true;
+}
+
+// If the slice has drifted outside the waveform, locate two consecutive H
+// pulses directly in the recent ADC samples. Replay from the last H edge
+// so the new slice and the live inverse filter use the same baseline.
+static bool cvbs_reslice_horizontal(cvbs_decoder_t *decoder, cvbs_receiver_t *r, double rate) {
+    const size_t mask = CVBS_VBLANK_SAMPLES - 1;
+    size_t now = decoder->global_sample_pos;
+    double us = rate / 1e6, period = cvbs_effective_line_period(decoder);
+    size_t line = (size_t)llround(period);
+    if (!line || now < 3 * line || 3 * line >= CVBS_VBLANK_SAMPLES) return false;
+    const cvbs_baseband_profile_t *p = cvbs_profile(decoder);
+    int flank = (int)fmax(1, round(0.5 * us));
+    size_t width = (size_t)llround(p->h_pulse_us * us);
+    size_t porch = (size_t)llround((p->burst_end_us + 0.4) * us);
+    size_t best_edge = 0;
+    double best = 0.4 * r->sync_span;
+    for (size_t edge = now - porch - line - 1; edge < now - porch; edge += flank) {
+        int current = cvbs_raw_edge_strength(r->raw_vblank, edge, edge + width, flank);
+        int prior = cvbs_raw_edge_strength(r->raw_vblank, edge - line, edge - line + width, flank);
+        int strength = current < prior ? current : prior;
+        if (strength > best) {
+            best = strength;
+            best_edge = edge;
+        }
+    }
+    if (!best_edge) return false;
+
+    double alpha = 1 - exp(-2 * M_PI * 300000 / rate);
+    double inverse = 2 * M_PI * r->applied_corner;
+    double lowpass = r->raw_vblank[(best_edge - flank) & mask], integral = 0;
+    double tip = 0, midpoint = 0, restored = 0;
+    size_t tip_at = best_edge + width / 2;
+    for (size_t pos = best_edge; pos < now; pos++) {
+        lowpass += alpha * (r->raw_vblank[pos & mask] - lowpass);
+        integral += (lowpass - r->sync_center - 2 * M_PI * 80 * integral) / rate;
+        restored = lowpass + inverse * integral;
+        if (pos == tip_at) tip = restored;
+        if (pos == best_edge + porch) {
+            double span = restored - tip;
+            if (span < 0.6 * r->sync_span || span > 1.5 * r->sync_span) return false;
+            midpoint = (tip + restored) * 0.5;
+        }
+    }
+    r->sync_integral = integral;
+    r->sync_lowpass = lowpass;
+    r->last_sync_sample = restored;
+    r->sync_threshold = midpoint;
+    r->sync_slice_step = 0;
+    r->sync_porch_pos = best_edge + porch;
+    decoder->last_filtered_above = restored > midpoint;
+    decoder->vsync.in_pulse = false;
+    return true;
+}
+
+// A DC step can carry the inverse-filter slice past the vertical train.
+// Look behind the current H phase for the actual leading AND trailing
+// edges of all three sections. A predicted field time alone is insufficient.
+static bool cvbs_raw_train(cvbs_decoder_t *decoder, size_t now, double period,
+                           cvbs_vblank_match_t *match) {
+    cvbs_receiver_t *r = decoder->receiver;
+    const cvbs_baseband_profile_t *p = cvbs_profile(decoder);
+    // A slipped slicer can move the horizontal PLL away from an intact
+    // vertical train. Use the previous measured boundary for a second phase
+    // reference, then require actual EQ, broad and flanking H edges in ADC.
+    if (r->sync_valid && decoder->vsync.have_field) {
+        int next = !decoder->vsync.field_parity;
+        double expected = decoder->vsync.field_start +
+            (p->field_cadence_lines + p->boundary_lines[next]) * period;
+        double age = (now - expected) / period;
+        if (age >= CVBS_RAW_TRAIN_DELAY_LINES - 1 && age < CVBS_RAW_TRAIN_DELAY_LINES + 1 &&
+            cvbs_raw_boundary(decoder, expected, period, now, match, 0.15 * r->sync_span))
+            return true;
+    }
+    if (!r->sync_valid || !decoder->pll.locked || now < 23 * period ||
+        (decoder->vsync.have_field && now - decoder->vsync.field_start <
+         (p->field_cadence_lines - 2) * period)) return false;
+    double eq = now - CVBS_RAW_TRAIN_DELAY_LINES * period;
+    double us = period / p->line_us;
+    int flank = (int)fmax(1, round(0.6 * us));
+    int n = p->eq_count;
+    // At least one interior broad must straddle the predicted line or
+    // half-line phase before running the full raw parity search.
+    bool broad = false;
+    for (int phase = 0; phase < 2 && !broad; phase++) {
+        double pos = eq + (n + 2 + phase) * period * 0.5;
+        for (int tick = -3; tick <= 3; tick++) {
+            if (cvbs_raw_pulse(r->raw_vblank, pos + tick * 0.5 * us,
+                               p->broad_pulse_us * us, flank) > r->sync_span) {
+                broad = true;
+                break;
+            }
+        }
+    }
+    return broad && cvbs_raw_boundary(decoder, eq, period, now, match, 0.25 * r->sync_span);
+}
+
+// A displaced train must repeat at H cadence before moving a locked PLL.
+static bool cvbs_receiver_h_confirmed(cvbs_receiver_t *r, double start,
+                                      double phase, double period) {
+    if (fabs(remainder(phase, period)) <= 0.15 * period) {
+        r->unconfirmed_h = 0;
+        return true;
+    }
+    double last = r->unconfirmed_h;
+    r->unconfirmed_h = start;
+    if (last <= 0) return false;
+    double spacing = (start - last) / period;
+    return fabs(spacing - 1) < 0.075 ||
+           (last == r->last_wide_h && fabs(spacing - 2) < 0.075);
+}
+
 // The first EQ pulse of a pre-EQ train: derive the field parity from the
 // EQ-to-last-H phase (half-line vs integer-line), place the field boundary
 // exactly (first_eq - boundary*line), and validate the previous field's
@@ -3225,7 +5960,7 @@ static void cvbs_start_field_anchored(cvbs_decoder_t *decoder, int parity,
 // half-line counting and the >=15-half-lines parity guess, which mis-framed
 // whenever the EQ train was noisy.
 static void cvbs_vbi_first_eq(cvbs_decoder_t *decoder, size_t first_eq_pos,
-                              size_t global_pos) {
+                              size_t before_h, size_t global_pos) {
     cvbs_vsync_state_t *vs = &decoder->vsync;
     cvbs_pll_state_t *pll = &decoder->pll;
     const cvbs_baseband_profile_t *profile = cvbs_profile(decoder);
@@ -3233,18 +5968,24 @@ static void cvbs_vbi_first_eq(cvbs_decoder_t *decoder, size_t first_eq_pos,
     double period = pll->line_period + pll->freq_adjust;
     if (period < 1.0) period = cvbs_nominal_line_period(decoder);
 
-    vs->vsync_candidates++;
+    // Raw slicing can mistake picture transitions for a vertical train
+    // during initial 50-ohm acquisition. Keep rendering via the PLL while
+    // the scout collects its first window. If it fails, allow raw VBI again.
+    const cvbs_receiver_t *receiver = decoder->receiver;
+    if (receiver && cvbs_receiver_supported(decoder) &&
+        !receiver->sync_valid && receiver->sync_attempt_pos == 0) return;
 
     // Stream acquisition: no H pulse has ever been classified, so no parity
     // can be derived and no field is pending - this is not signal damage,
     // so it is not counted as a rejection. The next train establishes
     // everything (the RF decoder starts the same way).
-    if (vs->last_h_pos == 0) {
+    if (before_h == 0) {
         return;
     }
     // A valid first EQ needs a recent H reference (the pulse before the
     // train must be a normal H sync within ~2 lines).
-    if ((double)(first_eq_pos - vs->last_h_pos) > period * 2.1) {
+    if ((double)(first_eq_pos - before_h) > period * 2.1) {
+        vs->vsync_candidates++;
         vs->fields_rejected++;
         vs->reject_parity++;
         snprintf(vs->last_reject_reason, sizeof(vs->last_reject_reason),
@@ -3256,16 +5997,18 @@ static void cvbs_vbi_first_eq(cvbs_decoder_t *decoder, size_t first_eq_pos,
         // against a two-field-old reference (measured: two to three
         // rejected fields per gap before this - each reject anchoring via
         // the overflow fallback, shifting the picture's line numbering).
+        cvbs_ntsc_break_sequence(decoder);
         vs->have_field = false;
         return;
     }
 
     // Parity from the EQ-to-last-H phase: half-line vs integer-line.
-    double relative = (double)(first_eq_pos - vs->last_h_pos) / period;
+    double relative = (double)(first_eq_pos - before_h) / period;
     double half_distance = fabs(relative - (floor(relative) + 0.5));
     double integer_distance = fabs(relative - floor(relative + 0.5));
     bool half = half_distance < integer_distance;
     if (fmin(half_distance, integer_distance) > 0.18) {
+        vs->vsync_candidates++;
         vs->fields_rejected++;
         vs->reject_parity++;
         snprintf(vs->last_reject_reason, sizeof(vs->last_reject_reason),
@@ -3277,16 +6020,29 @@ static void cvbs_vbi_first_eq(cvbs_decoder_t *decoder, size_t first_eq_pos,
     double boundary = pal ? (parity == 0 ? 0.5 : 1.0)
                           : (parity == 0 ? 1.0 : 0.5);
     double new_field_start = (double)first_eq_pos - boundary * period;
+    cvbs_vblank_match_t raw;
+    if (receiver && vs->have_field &&
+        cvbs_raw_boundary(decoder, first_eq_pos, period, global_pos, &raw,
+                          parity == vs->field_parity ? 0 : 0.15 * receiver->sync_span)) {
+        parity = raw.parity;
+        new_field_start = raw.line_zero;
+    }
 
     if (vs->have_field) {
+        vs->vsync_candidates++;
         double elapsed_lines =
             (new_field_start - (double)vs->field_start) / period;
         if (fabs(elapsed_lines - profile->field_cadence_lines) < 2.0 &&
             parity != vs->field_parity) {
             // Verified boundary: commit the completed field, anchor the new.
-            cvbs_start_field_anchored(decoder, parity, global_pos, new_field_start);
+            cvbs_start_field_anchored(decoder, parity, global_pos, new_field_start, true);
+            if (decoder->receiver) {
+                decoder->receiver->anchored_pos = global_pos;
+                decoder->receiver->tried_corners = 0;
+            }
             vs->fields_accepted++;
         } else {
+            cvbs_ntsc_break_sequence(decoder);
             vs->fields_rejected++;
             if (fabs(elapsed_lines - profile->field_cadence_lines) >= 2.0) {
                 vs->reject_cadence++;
@@ -3297,8 +6053,7 @@ static void cvbs_vbi_first_eq(cvbs_decoder_t *decoder, size_t first_eq_pos,
                 // whose SEQUENCE broke - a stream jump (a display-buffer
                 // drop splicing the sample stream) shifted the elapsed
                 // sample count by the gap. Anchor the new field at the
-                // MEASURED boundary anyway (complete the old field short or
-                // long): the overflow fallback would instead re-anchor at
+                // MEASURED boundary anyway. The overflow fallback would otherwise re-anchor at
                 // the line-count cap with a GUESSED parity and misplaced
                 // line numbering - measured on the gap tests as the
                 // shifted-top/weaving picture for a full field per gap.
@@ -3306,7 +6061,11 @@ static void cvbs_vbi_first_eq(cvbs_decoder_t *decoder, size_t first_eq_pos,
                 // sequence reference below still tracks this candidate, so
                 // the next train's cadence validates normally.
                 cvbs_start_field_anchored(decoder, parity, global_pos,
-                                          new_field_start);
+                                          new_field_start, decoder->receiver == NULL && !decoder->hold_frame_for_relock);
+                if (decoder->receiver) {
+                    decoder->receiver->anchored_pos = global_pos;
+                    decoder->receiver->tried_corners = 0;
+                }
             } else {
                 vs->reject_parity++;
                 snprintf(vs->last_reject_reason, sizeof(vs->last_reject_reason),
@@ -3317,6 +6076,8 @@ static void cvbs_vbi_first_eq(cvbs_decoder_t *decoder, size_t first_eq_pos,
                 // fallback and the next train re-establishes.
             }
         }
+    } else if (decoder->hold_frame_for_relock) {
+        cvbs_start_field_anchored(decoder, parity, global_pos, new_field_start, false);
     }
     // The boundary state tracks the newest candidate whether accepted or
     // rejected (the RF decoder's behavior): a bad candidate never poisons
@@ -3324,6 +6085,64 @@ static void cvbs_vbi_first_eq(cvbs_decoder_t *decoder, size_t first_eq_pos,
     vs->field_start = (size_t)new_field_start;
     vs->field_parity = parity;
     vs->have_field = true;
+}
+
+// Validate the full train against its pre- and post-blanking H syncs.
+// Run the matcher only in the few lines when both sides can be present.
+static bool cvbs_receiver_recover_vblank(cvbs_decoder_t *decoder, cvbs_receiver_t *r,
+                                        double start, double width, double period,
+                                        size_t global_pos, cvbs_vblank_match_t *match) {
+    bool broad = width >= 18 && width <= 31;
+    if (!broad && (width < 1.35 || width > 13)) return false;
+    r->pulses[r->pulse_head] = (cvbs_sync_pulse_t){start, width};
+    r->pulse_head = (r->pulse_head + 1) % CVBS_LIVE_VBLANK_PULSES;
+    if (r->pulse_count < CVBS_LIVE_VBLANK_PULSES) r->pulse_count++;
+    if (broad) r->last_broad = start;
+    if (broad || width < 3.5 || r->last_broad == 0) return false;
+
+    double age = start - r->last_broad;
+    if (age < 7.75 * period || age > 11 * period ||
+        (r->anchored_pos && global_pos - r->anchored_pos < 20 * period)) return false;
+
+    cvbs_sync_pulse_t ordered[CVBS_LIVE_VBLANK_PULSES];
+    unsigned first = (r->pulse_head + CVBS_LIVE_VBLANK_PULSES - r->pulse_count) % CVBS_LIVE_VBLANK_PULSES;
+    for (unsigned i = 0; i < r->pulse_count; i++) {
+        ordered[i] = r->pulses[(first + i) % CVBS_LIVE_VBLANK_PULSES];
+    }
+    return cvbs_match_vblank(ordered, (int)r->pulse_count, period, cvbs_profile(decoder),
+                             start - 16 * period, match);
+}
+
+static void cvbs_recover_field(cvbs_decoder_t *decoder, cvbs_receiver_t *r,
+                               const cvbs_vblank_match_t *match, double period, size_t pos) {
+    cvbs_vsync_state_t *vs = &decoder->vsync;
+    const cvbs_baseband_profile_t *profile = cvbs_profile(decoder);
+    bool publish_previous = false;
+    if (vs->have_field) {
+        vs->vsync_candidates++;
+        double lines = (match->line_zero - vs->field_start) / period;
+        if (fabs(lines - profile->field_cadence_lines) >= 2) {
+            vs->fields_rejected++;
+            vs->reject_cadence++;
+            snprintf(vs->last_reject_reason, sizeof(vs->last_reject_reason),
+                     "vertical field cadence outside profile");
+        } else if (match->parity == vs->field_parity) {
+            vs->fields_rejected++;
+            vs->reject_parity++;
+            snprintf(vs->last_reject_reason, sizeof(vs->last_reject_reason),
+                     "vertical fields repeat parity");
+        } else {
+            vs->fields_accepted++;
+            publish_previous = r->anchored_pos != 0 && decoder->state.current_field == vs->field_parity;
+        }
+    }
+    if (!publish_previous) cvbs_ntsc_break_sequence(decoder);
+    cvbs_start_field_anchored(decoder, match->parity, pos, match->line_zero, publish_previous);
+    vs->field_start = (size_t)match->line_zero;
+    vs->field_parity = match->parity;
+    vs->have_field = true;
+    r->anchored_pos = pos;
+    r->tried_corners = 0;
 }
 
 // Process a detected H-sync edge - update PLL
@@ -3369,6 +6188,7 @@ static void pll_process_hsync(cvbs_decoder_t *decoder, double phase_at_sync) {
         pll->bad_sync_count++;
         pll->good_sync_count = 0;
         if (pll->bad_sync_count >= PLL_UNLOCK_COUNT) {
+            cvbs_ntsc_break_sequence(decoder);
             pll->locked = false;
         }
     }
@@ -3445,6 +6265,7 @@ static void pll_process_hsync(cvbs_decoder_t *decoder, double phase_at_sync) {
             }
 
             if (decoder->fixed_bad_syncs >= PLL_FIXED_UNLOCK_COUNT) {
+                cvbs_ntsc_break_sequence(decoder);
                 cvbs_reset_fixed_sync_lock(decoder);
                 pll->locked = false;
                 pll->good_sync_count = 0;
@@ -3647,6 +6468,7 @@ static void decode_current_line(cvbs_decoder_t *decoder) {
     }
 
     // Clear line buffer for next line
+    if (decoder->receiver) decoder->receiver->wide_h_end = 0;
     decoder->line_buffer_count = 0;
 }
 
@@ -3731,15 +6553,15 @@ static inline int16_t cvbs_get_sync_threshold(cvbs_decoder_t *decoder,
             if (decoder->levels.range < 100) {
                 decoder->levels.sig_min = mn;
                 decoder->levels.sig_max = mx;
-                decoder->levels.range = (int16_t)span;
+                decoder->levels.range = (int16_t)(span > INT16_MAX ? INT16_MAX : span);
                 decoder->levels.sync_threshold = threshold;
-                decoder->levels.black_level = threshold;
-                decoder->levels.white_level = mx;
-                if (decoder->level_mode == CVBS_LEVEL_MODE_FIXED) {
+                if (decoder->level_mode == CVBS_LEVEL_MODE_FIXED && !decoder->fixed_levels_valid) {
                     decoder->fixed_black_level = threshold;
                     decoder->fixed_white_level = mx;
                     decoder->fixed_levels_valid = true;
                 }
+                decoder->levels.black_level = decoder->fixed_levels_valid ? decoder->fixed_black_level : threshold;
+                decoder->levels.white_level = decoder->fixed_levels_valid ? decoder->fixed_white_level : mx;
             }
         }
     }
@@ -3750,6 +6572,449 @@ static inline int16_t cvbs_get_sync_threshold(cvbs_decoder_t *decoder,
     }
 
     return threshold;
+}
+
+// Leave margin for quantization when tracking a ~62-count sync tip.
+enum { CVBS_ADC_MIN_TRAIN_DEPTH = 32 };
+
+// Compare both transitions with the depth of the same pulse so a moving DC
+// level does not hide H. A real tip stays low between its sharp edges and
+// has returned towards picture level beyond the back porch.
+static bool cvbs_adc_h_pulse(const int16_t *edge, int width, int flank, int swing) {
+    int before = edge[-flank], after = edge[width + flank];
+    int middle = edge[width / 2];
+    int porch = before < after ? before : after;
+    int depth = porch - middle;
+    int fall = before - edge[flank], rise = after - edge[width - flank];
+    int recovery = edge[2 * width + width / 2] - middle;
+    if (depth < swing || fall < swing || rise < swing || recovery < swing ||
+        2 * recovery < depth || 10 * fall < 7 * (before - middle) ||
+        10 * rise < 7 * (after - middle)) return false;
+    for (int i = flank; i <= width - flank; i++) {
+        if (2 * (porch - edge[i]) < depth) return false;
+    }
+    return true;
+}
+
+// Locate the trailing edge across the same width range as the H slicer.
+static int cvbs_adc_h_width(const int16_t *edge, int nominal, int narrow, int wide,
+                            int flank, int swing) {
+    if (edge[-flank] - edge[flank] < swing) return 0;
+    if (cvbs_adc_h_pulse(edge, nominal, flank, swing)) return nominal;
+    for (int width = narrow; width <= wide; width++) {
+        if (edge[width + flank] - edge[width - flank] >= swing &&
+            cvbs_adc_h_pulse(edge, width, flank, swing)) return width;
+    }
+    return 0;
+}
+
+// A multiple of H also repeats at H. Compare the waveform at the shorter
+// period with its opposite phase. Flat samples alone give no evidence.
+static unsigned cvbs_adc_subperiods(const int16_t *samples, double period, int shortest, int length) {
+    unsigned mask = 0;
+    for (int multiple = 2; multiple * shortest <= period; multiple++) {
+        int lag = (int)round(period / multiple);
+        int half = (int)round(period / (2 * multiple));
+        // Edge differences suppress slow baseline motion between pulse copies.
+        int difference = 0, opposite = 0;
+        int edge_difference = 0, edge_opposite = 0;
+        int span = shortest / 2;
+        for (int i = 0; i < length; i += 2) {
+            difference += abs(samples[i] - samples[i + lag]);
+            opposite += abs(samples[i] - samples[i + half]);
+            int slope = samples[i + span] - samples[i];
+            edge_difference += abs(slope - (samples[i + lag + span] - samples[i + lag]));
+            edge_opposite += abs(slope - (samples[i + half + span] - samples[i + half]));
+        }
+        if (4 * difference < opposite || 4 * edge_difference < edge_opposite) mask |= 1u << multiple;
+    }
+    return mask;
+}
+
+static bool cvbs_adc_tip_repeats(const int16_t *samples, int count, int tip, int ceiling,
+                                 double period, unsigned subperiods) {
+    for (int m = 2; subperiods >> m; m++) {
+        if (!(subperiods & (1u << m))) continue;
+        int lag = (int)round(period / m);
+        if ((tip + lag < count && samples[tip + lag] <= ceiling) ||
+            (tip >= lag && samples[tip - lag] <= ceiling)) return true;
+    }
+    return false;
+}
+
+// At a free-running boundary the multi-line vote still describes the
+// preceding picture. Check the completed line for a pulse before publishing.
+// Wrap the small porch window so a tip split by the PLL wrap is visible.
+typedef enum { CVBS_NO_EDGE, CVBS_FALLING_EDGE, CVBS_H_PULSE } cvbs_line_evidence_t;
+
+// Independent noise can contain both edges by chance. Corroborate a
+// damaged or displaced pulse with structure shared by adjacent lines.
+// Positive squared correlation cancels line DC and gain differences.
+static double cvbs_terminal_line_correlation(cvbs_raw_h_probe_t *probe, const int16_t *samples,
+                                          int n, size_t start_pos, size_t end_pos, bool final_line) {
+    const int bins = (int)(sizeof(probe->previous_line_means) / sizeof(probe->previous_line_means[0]));
+    if (n < bins || (final_line && start_pos != probe->previous_line_end)) return 0;
+    if (!final_line) probe->previous_line_end = end_pos;
+    double x = 0, y = 0, xx = 0, yy = 0, xy = 0;
+    int start = 0;
+    for (int k = 0; k < bins; k++) {
+        int end = (k + 1) * n / bins, sum = 0;
+        for (int j = start; j < end; j++) sum += samples[j];
+        int value = sum / (end - start);
+        start = end;
+        if (!final_line) {
+            probe->previous_line_means[k] = (int16_t)value;
+            continue;
+        }
+        double a = probe->previous_line_means[k], b = value;
+        x += a; y += b;
+        xx += a * a; yy += b * b; xy += a * b;
+    }
+    double covariance = bins * xy - x * y;
+    double variance = (bins * xx - x * x) * (bins * yy - y * y);
+    return covariance > 0 && variance > 0 ? covariance * covariance / variance : 0;
+}
+
+// A degraded pulse may lack a sharp trailing edge. Both porches must
+// still stand above the tip across the width measured in the H train.
+static int cvbs_terminal_tip_contrast(const int16_t *samples, int n, int i, int width, int flank) {
+    int tip_sum = 0;
+    for (int j = flank; j <= width - flank; j++) tip_sum += samples[i + j];
+    int before = 0, after = 0;
+    for (int j = 0; j < 2 * flank; j++) {
+        before += samples[(n + i - flank - j) % n];
+        after += samples[i + width + flank + j];
+    }
+    int porch_sum = before < after ? before : after;
+    return porch_sum / (2 * flank) - tip_sum / (width - 2 * flank + 1);
+}
+
+// Check the learned H width against the current line even when adjacent
+// pictures differ. A sync tip sits below both porches and the active video.
+// Average over half a tip so that an isolated noise excursion does not count.
+static bool cvbs_terminal_tip_isolated(const int16_t *samples, int n, int i, int width,
+                                       int flank, int minimum_depth, int train_depth) {
+    int contrast = cvbs_terminal_tip_contrast(samples, n, i, width, flank);
+    if (contrast < minimum_depth) return false;
+    int span = width / 2;
+    int tip = 0, other = 0;
+    for (int j = 0; j < span; j++) {
+        tip += samples[i + width / 4 + j];
+        other += samples[(i + width + flank + j) % n];
+    }
+    int ceiling = tip + span * contrast / 4;
+    // A sync tip separates from the blanking level even in a black picture.
+    // Require most of the line to clear half the learned pulse depth.
+    int above_tip = 0, blank = tip + span * (train_depth / 2);
+    for (int j = width + flank; j <= n - flank - span; j++) {
+        if (other <= ceiling) return false;
+        if (other >= blank) above_tip++;
+        other += samples[(i + j + span) % n] - samples[(i + j) % n];
+    }
+    return above_tip >= n / 2;
+}
+
+// Even a detailed picture has a quiet interval in its horizontal blanking.
+// Flag lines where even the quietest pulse-width interval varies by more
+// than 1/64 of the full line swing per sample.
+static bool cvbs_terminal_line_is_rough(const int16_t *samples, int count, int span) {
+    int low = samples[0], high = low, variation = 0, quietest = INT_MAX;
+    // The caller mirrors the prefix after the line so a quiet sync tip
+    // split at the PLL wrap contributes the same window as any other tip.
+    for (int i = 1; i < count + span; i++) {
+        if (samples[i] < low) low = samples[i];
+        if (samples[i] > high) high = samples[i];
+        variation += abs(samples[i] - samples[i - 1]);
+        if (i > span) variation -= abs(samples[i - span] - samples[i - span - 1]);
+        if (i >= span && variation < quietest) {
+            if (!variation) return false;
+            quietest = variation;
+        }
+    }
+    return 64 * quietest > span * (high - low);
+}
+
+static cvbs_line_evidence_t cvbs_raw_last_line_h(cvbs_decoder_t *decoder, int count,
+                                                const cvbs_baseband_profile_t *profile, bool final_line) {
+    double rate = cvbs_rate(decoder);
+    unsigned stride = (unsigned)ceil(rate / 4e6);
+    double us = rate / (stride * 1e6);
+    // A PLL phase snap can leave only active video in line_buffer. Inspect
+    // the last physical line (including its H) when the raw history spans it.
+    int line_samples = (int)lround(profile->line_us * rate / 1e6);
+    bool use_history = abs(count - line_samples) > (int)stride && line_samples <= CVBS_H_RING &&
+                       decoder->global_sample_pos >= (size_t)line_samples;
+    if (use_history) count = line_samples;
+    size_t start = decoder->global_sample_pos - (size_t)count;
+    int n = (int)ceil((double)count / stride);
+    int flank = (int)fmax(1, round(0.6 * us));
+    int narrow = (int)round(3.5 * us), wide = (int)round(8.0 * us);
+    int nominal = (int)round(profile->h_pulse_us * us);
+    int suffix = 2 * wide + wide / 2 + 1;
+    int16_t line[512];
+    if (n <= suffix || flank + n + suffix > (int)(sizeof(line) / sizeof(*line))) return CVBS_NO_EDGE;
+    int16_t *samples = line + flank;
+    for (int i = 0; i < n; i++) {
+        unsigned offset = i * stride;
+        samples[i] = use_history ? decoder->vsync.h_ring[(start + offset) & (CVBS_H_RING - 1)] :
+                                   decoder->line_buffer[offset];
+    }
+    memcpy(line, samples + n - flank, flank * sizeof(*line));
+    memcpy(samples + n, samples, suffix * sizeof(*line));
+    cvbs_raw_h_probe_t *probe = &decoder->vsync.raw_h_probe;
+    double correlation = cvbs_terminal_line_correlation(probe, samples, n, start,
+                                                        decoder->global_sample_pos, final_line);
+    bool corroborated = correlation > 0.25 * 0.25;
+    // Noisy video can still retain the previous line's picture and sync.
+    bool same_picture = correlation >= 0.75 * 0.75;
+    bool rough = final_line && !same_picture && cvbs_terminal_line_is_rough(samples, n, narrow);
+    // Estimate the sample-to-sample noise floor before accepting an edge.
+    int variation = 0;
+    for (int i = 1; i < n; i++) variation += abs(samples[i] - samples[i - 1]);
+    int edge_noise = 4 * variation / (n - 1);
+    // A dropout can leave only band-limited noise, with a much smaller
+    // amplitude than the train that is still authorizing free-run.
+    int floor = 64;
+    bool anchored = probe->last_depth && decoder->global_sample_pos - probe->last_depth_pos < 0.002 * rate;
+    if (anchored)
+        floor = (int)fmax(floor, probe->last_depth / 8);
+    double period = profile->line_us * us;
+    int length = n - (int)ceil(period / 2) - (narrow + flank) / 2;
+    unsigned subperiods = UINT_MAX;
+    cvbs_line_evidence_t evidence = CVBS_NO_EDGE;
+    for (int i = 0; i < n; i++) {
+        int fall = samples[i - flank] - samples[i + flank];
+        if (fall < CVBS_ADC_MIN_TRAIN_DEPTH) continue;
+        size_t pos = start + i * stride;
+        bool in_phase = anchored &&
+            fabs(remainder((double)(pos - probe->last_edge), period * stride)) <= 1.25 * us * stride;
+        if (!in_phase && (rough || fall < floor)) continue;
+        // Detailed active video can dominate whole-line variation. For a
+        // complete pulse, measure noise inside its tip instead.
+        int tip_variation = 0;
+        for (int j = flank + 1; j <= narrow - flank; j++)
+            tip_variation += abs(samples[i + j] - samples[i + j - 1]);
+        int tip_noise = 4 * tip_variation / (narrow - 2 * flank);
+        int width = cvbs_adc_h_width(samples + i, nominal, narrow, wide, flank,
+                                     (int)fmax(in_phase ? CVBS_ADC_MIN_TRAIN_DEPTH : floor, tip_noise));
+        if (in_phase && final_line && (rough || !width)) {
+            int depth = (int)fmax(3 * probe->last_depth / 8, edge_noise / 2);
+            int lo = (int)fmax(narrow, probe->tip_width - flank - 1);
+            int hi = (int)fmin(wide, probe->tip_width + flank + 1);
+            int candidate = lo;
+            for (; candidate <= hi; candidate++)
+                if (cvbs_terminal_tip_isolated(samples, n, i, candidate, flank, depth, probe->last_depth)) break;
+            if (candidate <= hi) width = candidate;
+            else if (rough) continue;
+        }
+        // Admit a gain step immediately only when both edge timing and
+        // width agree with the independent train.
+        if (fall < floor && (!width || abs(width - probe->tip_width) > flank + 1)) continue;
+        if (anchored && final_line && !in_phase && (!corroborated || fall < probe->last_depth / 2)) continue;
+        if (!width) {
+            if (anchored && !in_phase) continue;
+            // In a noisy but coherent picture a single edge sample can be
+            // weaker than the variation across the line. Confirm the learned
+            // tip against both averaged porches before trusting that edge.
+            bool noisy_edge = fall < edge_noise;
+            if (noisy_edge && (!in_phase || !same_picture || fall < edge_noise / 2)) continue;
+            if (anchored) {
+                int contrast = noisy_edge || (final_line && !corroborated) ? probe->last_depth / 2 : floor;
+                if (noisy_edge && contrast < edge_noise / 2) contrast = edge_noise / 2;
+                if (cvbs_terminal_tip_contrast(samples, n, i, probe->tip_width, flank) < contrast) continue;
+            }
+        }
+        if (subperiods == UINT_MAX)
+            subperiods = length > 0 ? cvbs_adc_subperiods(samples, period, narrow + flank, length) : 0;
+        // A repeated picture edge need not veto a distinct sync tip.
+        int tip = (i + (width ? width : nominal) / 2) % n;
+        int ceiling = (samples[i - flank] + samples[tip]) / 2;
+        if (cvbs_adc_tip_repeats(samples, n, tip, ceiling, period, subperiods)) continue;
+        if (width) return CVBS_H_PULSE;
+        if (in_phase || (i >= flank && i + flank < n)) evidence = CVBS_FALLING_EDGE;
+    }
+    return evidence;
+}
+
+// A sync tip is below blanking. If much of the rest of the line is
+// already at the candidate tip level, a dark stripe can mimic both edges.
+static bool cvbs_adc_tip_below_picture(const int16_t *edge, int width, int flank,
+                                       int period, int depth) {
+    int ceiling = edge[width / 2] + depth / 3;
+    // A smooth baseline can carry the whole picture below the sampled tip.
+    // Count low shelves entered by a picture edge, ignoring smooth crossings.
+    int dark = 0;
+    bool shelf = false;
+    for (int i = width + flank; i < period - flank; i++) {
+        if (edge[i] > ceiling) shelf = false;
+        else {
+            if (edge[i - 2 * flank] - edge[i] > depth / 2) shelf = true;
+            if (shelf) dark++;
+        }
+    }
+    return dark * 8 < period - width;
+}
+
+// Require the same pulse phase on three of five lines, then exclude clocks
+// whose fundamental period is shorter than H. Return its tip depth in ADC
+// counts, or zero when the window contains no credible horizontal train.
+static int cvbs_adc_h_train(const int16_t *s, int count, double period, double us,
+                             const cvbs_baseband_profile_t *profile, bool *picture,
+                            int *edge_offset, int *tip_width) {
+    int low = s[0], high = s[0];
+    for (int i = 1; i < count; i++) {
+        if (s[i] < low) low = s[i];
+        if (s[i] > high) high = s[i];
+    }
+    if (high - low < CVBS_ADC_MIN_TRAIN_DEPTH) return 0;
+    int swing = (high - low) / 8;
+    if (swing < CVBS_ADC_MIN_TRAIN_DEPTH) swing = CVBS_ADC_MIN_TRAIN_DEPTH;
+    int flank = (int)fmax(1, round(0.6 * us));
+    int nominal = (int)round(profile->h_pulse_us * us);
+    int narrow = (int)round(3.5 * us), wide = (int)round(8.0 * us);
+    int offsets[5];
+    for (int i = 0; i < 5; i++) offsets[i] = (int)round(i * period);
+    unsigned subperiods = UINT_MAX;
+    int phases = (int)ceil(period);
+    for (int phase = 0; phase < phases; phase++) {
+        int hits = 0, matched_width = 0;
+        const int16_t *matched = NULL;
+        for (int i = 0; i < 5; i++) {
+            const int16_t *edge = s + flank + phase + offsets[i];
+            int width = cvbs_adc_h_width(edge, nominal, narrow, wide, flank, swing);
+            if (width) {
+                // The middle match has room on both sides for the lag check.
+                if (hits == 1) {
+                    matched = edge;
+                    matched_width = width;
+                }
+                if (++hits == 3) break;
+            }
+            if (hits + 4 - i < 3) break;
+        }
+        if (hits < 3) continue;
+        int porch = matched[-flank] < matched[matched_width + flank] ? matched[-flank] : matched[matched_width + flank];
+        const int16_t *tip = matched + matched_width / 2;
+        if (!cvbs_adc_tip_below_picture(matched, matched_width, flank, phases, porch - *tip)) {
+            *picture = true;
+            continue;
+        }
+        if (subperiods == UINT_MAX)
+            subperiods = cvbs_adc_subperiods(s, period, narrow + flank, (int)round(2 * period));
+
+        // Bright repeating bars can dominate the shorter-period comparison.
+        // Require that the candidate tip itself repeats.
+        int ceiling = (*tip + porch) / 2;
+        if (!cvbs_adc_tip_repeats(s, count, (int)(tip - s), ceiling, period, subperiods)) {
+            *edge_offset = (int)(matched - s);
+            *tip_width = matched_width;
+            return porch - *tip;
+        }
+    }
+    return 0;
+}
+
+// Copy short windows from the lines already buffered for display. Preserve
+// absolute sample spacing even when the PLL snaps between two line wraps.
+static void cvbs_probe_adc_h(cvbs_decoder_t *decoder, size_t now, int count,
+                             const cvbs_baseband_profile_t *profile) {
+    cvbs_raw_h_probe_t *probe = &decoder->vsync.raw_h_probe;
+    if (count <= 0) return;
+    double rate = cvbs_rate(decoder);
+    double window_interval = 8 * profile->line_us * rate / 1e6;
+    if (probe->last_end != now - (size_t)count || count == CVBS_LINE_BUFFER_SIZE) {
+        probe->count = 0;
+        probe->skip = 0;
+    }
+    probe->last_end = now;
+    if (count == CVBS_LINE_BUFFER_SIZE) return;
+    unsigned stride = (unsigned)ceil(rate / 4e6);
+    double us = rate / (1e6 * stride);
+    double period = profile->line_us * us;
+    int target = (int)ceil(5.5 * period);
+
+    unsigned pos = probe->skip;
+    while (pos < (unsigned)count) {
+        probe->samples[probe->count++] = decoder->line_buffer[pos];
+        pos += stride;
+        if (probe->count < target) continue;
+        // Age by physical time if intervening clean sliced lines skipped the probe.
+        size_t elapsed = now - probe->last_window;
+        unsigned slots = (unsigned)fmin(16, fmax(1, round(elapsed / window_interval)));
+        probe->matched_windows = (uint16_t)((unsigned)probe->matched_windows << slots);
+        probe->noisy_windows = (uint16_t)((unsigned)probe->noisy_windows << slots);
+        probe->last_window = now;
+        bool picture = false;
+        int edge_offset, tip_width;
+        int depth = cvbs_adc_h_train(probe->samples, target, period, us, profile, &picture, &edge_offset, &tip_width);
+        bool rough_window = !depth && cvbs_terminal_line_is_rough(probe->samples, (int)round(period), (int)round(3.5 * us));
+        // An established train may be visible through picture noise even
+        // when individual ADC samples obscure one side of the pulse. A
+        // symmetric filter preserves the edge position of the tracked train.
+        if (!depth && !picture && probe->last_depth && now - probe->last_depth_pos < 0.002 * rate) {
+            int previous = probe->samples[0];
+            for (int j = 1; j + 1 < target; j++) {
+                int sample = probe->samples[j];
+                probe->samples[j] = (int16_t)((previous + 2 * sample + probe->samples[j + 1]) / 4);
+                previous = sample;
+            }
+            bool filtered_picture = false;
+            depth = cvbs_adc_h_train(probe->samples, target, period, us, profile,
+                                     &filtered_picture, &edge_offset, &tip_width);
+            if (depth) {
+                size_t edge = now - (size_t)count + pos - (target - edge_offset) * stride;
+                if (fabs(remainder((double)(edge - probe->last_edge), period * stride)) > 1.25 * us * stride)
+                    depth = 0;
+            }
+        }
+        if (depth > 0) {
+            // pos is one stride beyond the last ADC sample copied.
+            probe->last_edge = now - (size_t)count + pos - (target - edge_offset) * stride;
+            probe->tip_width = tip_width;
+            probe->last_depth = depth;
+            probe->last_depth_pos = now;
+            probe->picture_windows = 0;
+            // The slicer already covers clean cadence. Do not bank ADC
+            // credits from it that could outlive a subsequent signal loss.
+            if (decoder->vsync.lines_at_h_cadence != UINT32_MAX) {
+                probe->matched_windows |= 1u;
+                probe->last_match = now;
+            }
+        } else {
+            probe->picture_windows = (uint16_t)(((unsigned)probe->picture_windows << slots) | picture);
+            // The rest of this 5.5-line window supplies the lookahead.
+            if (rough_window)
+                probe->noisy_windows |= 1u;
+        }
+        probe->count = 0;
+        pos += (unsigned)round(2.5 * period * stride);
+    }
+    probe->skip = pos - (unsigned)count;
+}
+
+// For raw rolling preview, require H on at least half of the last 32
+// lines (about 2 ms, including VBI). Counting lines avoids mistaking a
+// cluster of crossings in one line for sustained horizontal sync.
+static bool cvbs_raw_h_present(const cvbs_decoder_t *decoder,
+                               const cvbs_baseband_profile_t *profile) {
+    // A short burst cannot validate a mostly empty field. Conversely, when
+    // competing crossings dominate an unlocked PLL, use the waveform probe.
+    int pulses = decoder->debug.hsyncs_last_field;
+    if (pulses < profile->field_cadence_lines * 0.25 ||
+        (!decoder->pll.locked && pulses > profile->field_cadence_lines * 1.5)) return false;
+    return !cvbs_history_has_hits(decoder->vsync.raw_h_probe.picture_windows, 3) &&
+           cvbs_history_has_hits(decoder->vsync.lines_with_h, 16) &&
+           cvbs_history_has_hits(decoder->vsync.lines_at_h_cadence, 8);
+}
+
+static bool cvbs_raw_can_free_run(const cvbs_decoder_t *decoder, const cvbs_baseband_profile_t *profile,
+                                  cvbs_line_evidence_t terminal_h) {
+    if (terminal_h == CVBS_NO_EDGE) return false;
+    if (cvbs_raw_h_present(decoder, profile)) return true;
+    // With no sliced cadence, allow one damaged tip when the previous line
+    // still had a complete H and the current line has a falling edge.
+    return (terminal_h == CVBS_H_PULSE || decoder->vsync.raw_h_probe.previous_line_h) &&
+           cvbs_recent_adc_h(decoder, decoder->global_sample_pos);
 }
 
 void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
@@ -3770,6 +7035,7 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
         // sample-domain state on any rate change; a stable capture only
         // fires this once, and acquisition re-locks within a few lines.
         cvbs_rederive_sample_domain(decoder);
+        cvbs_receiver_reset(decoder->receiver, true);
     }
     double rate_hz = cvbs_rate(decoder);
     const cvbs_baseband_profile_t *profile = cvbs_profile(decoder);
@@ -3778,11 +7044,68 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
     // Start timing for this buffer processing
     uint64_t start_time = get_time_us();
 
-    // Check for minimum signal strength (skip until first V-sync commits levels)
-    if (decoder->levels.range < 100 && decoder->debug.vsync_found > 0) {
-        decoder->sync_errors++;
-        return;
+    // PLL lock changes only when edges are classified. After a prolonged
+    // lack of H-sync, discard the stale threshold and reacquire from the
+    // incoming samples, which may return at a different DC level.
+    cvbs_receiver_t *configured_receiver = cvbs_receiver_supported(decoder) ? decoder->receiver : NULL;
+    const double loss_samples = configured_receiver
+        ? cvbs_profile(decoder)->field_cadence_lines * cvbs_nominal_line_period(decoder)
+        : 0.050 * rate_hz;
+    size_t last_h = decoder->vsync.last_h_pos;
+    size_t since_h = decoder->global_sample_pos - last_h;
+    bool resliced = false;
+    if (last_h && configured_receiver && configured_receiver->sync_valid && decoder->pll.locked) {
+        double line = cvbs_nominal_line_period(decoder);
+        size_t last_try = configured_receiver->last_reslice_try;
+        // A normal vertical train fits inside 24 lines. Allow one attempt
+        // per line afterwards, and retain the loss timeout if H never returns.
+        if (since_h > 24 * line && decoder->global_sample_pos - last_try >= line &&
+            (since_h < loss_samples || last_try <= last_h)) {
+            configured_receiver->last_reslice_try = decoder->global_sample_pos;
+            resliced = cvbs_reslice_horizontal(decoder, configured_receiver, rate_hz);
+        }
     }
+    // Following a rejected noise field, restart the slicer and its PLL
+    // together once the ADC sees a train at the returning signal level.
+    bool train_returned = decoder->vsync.raw_h_probe.reslice_on_train &&
+                          since_h >= 0.002 * rate_hz &&
+                          cvbs_recent_adc_h(decoder, decoder->global_sample_pos);
+    if (train_returned || (!resliced && last_h && since_h >= loss_samples) ||
+        (decoder->vsync.raw_h_probe.reacquiring_slice &&
+         !cvbs_recent_adc_h(decoder, decoder->global_sample_pos))) {
+        cvbs_reset_stream(decoder, CVBS_RESET_SYNC_LOSS);
+        if (configured_receiver && decoder->state.frames_decoded > 0) {
+            decoder->hold_frame_for_relock = true;
+        }
+        rate_hz = cvbs_rate(decoder);
+    }
+
+    if (configured_receiver) cvbs_receiver_adopt_scout(decoder, configured_receiver, rate_hz);
+    cvbs_receiver_t *receiver = configured_receiver && configured_receiver->sync_valid
+        ? configured_receiver : NULL;
+    double inverse = 0;
+    if (receiver) {
+        double corner = receiver->sync_corner;
+        if (receiver->sync_fitted_corner > 0) {
+            // The scout verifies separator pulse widths while the fit
+            // measures raw droop. Retain some of the scout's margin so a
+            // high fit cannot merge consecutive broad pulses.
+            corner += 0.75 * (receiver->sync_fitted_corner - corner);
+        }
+        // Keep the slice level continuous as the field-calibrated corner
+        // replaces the startup estimate. The next porch updates the level.
+        double shift = 2 * M_PI * (corner - receiver->applied_corner) * receiver->sync_integral;
+        receiver->sync_threshold += shift;
+        receiver->last_sync_sample += shift;
+        receiver->line_tip += shift;
+        receiver->applied_corner = corner;
+        inverse = 2 * M_PI * corner;
+    }
+    const double seconds_per_sample = 1.0 / rate_hz;
+    const double leak = 2 * M_PI * 80 * seconds_per_sample;
+    // A causal single pole needs a tighter corner than the scout's
+    // downsampled separator to suppress active-video transitions.
+    const double sync_alpha = receiver ? 1.0 - exp(-2 * M_PI * 300000 * seconds_per_sample) : 0;
 
     // Cache frequently accessed values in local variables
     const int16_t base_threshold = cvbs_get_sync_threshold(decoder, buf, count);
@@ -3828,10 +7151,14 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
 
     // Cached VBI pulse state (same write-back pattern as the other locals).
     cvbs_vsync_state_t *vs = &decoder->vsync;
+    // Field-period detector leak: 1% of the span per 64 us line.
+    const double fp_leak = 0.01 / (64e-6 * rate_hz);
 
     // Process each sample
     for (size_t i = 0; i < count; i++) {
         int16_t sample = buf[i];
+        if (configured_receiver) configured_receiver->raw_vblank[global_sample_pos & (CVBS_VBLANK_SAMPLES - 1)] = sample;
+        vs->h_ring[global_sample_pos & (CVBS_H_RING - 1)] = sample;
 
         // Apply lowpass filter for cleaner sync detection (fixed-point).
         // prev_filtered is the filter's PREVIOUS output, read from the Q8
@@ -3839,6 +7166,7 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
         // interpolation below.
         int16_t prev_filtered = (int16_t)(decoder->lpf_state >> LPF_SHIFT);
         int16_t filtered = apply_lowpass(decoder, sample);
+        cvbs_field_detect(vs, (double)filtered, global_sample_pos, rate_hz, fp_leak);
 
         // Accumulate samples for histogram-based level detection (raw
         // domain - the peak picker's historical domain: sync tip + max).
@@ -3913,6 +7241,46 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
 #endif
         }
 
+        // The recovered separator is independent of the raw video levels.
+        // A small leak bounds the integral on a continuous stream.
+        double sync_sample = filtered, previous_sync = prev_filtered;
+        double slice = threshold;
+        if (receiver) {
+            previous_sync = receiver->last_sync_sample;
+            receiver->sync_lowpass += sync_alpha * (sample - receiver->sync_lowpass);
+            receiver->sync_integral += (receiver->sync_lowpass - receiver->sync_center) *
+                seconds_per_sample - leak * receiver->sync_integral;
+            sync_sample = receiver->sync_lowpass + inverse * receiver->sync_integral;
+            receiver->last_sync_sample = sync_sample;
+            if (pll->locked && dc_windows_ok) {
+                if (line_buffer_count == dc_t1) receiver->line_tip = sync_sample;
+                if (line_buffer_count == dc_p1) {
+                    double span = sync_sample - receiver->line_tip;
+                    if (span > 0.60 * receiver->sync_span && span < 1.5 * receiver->sync_span) {
+                        double midpoint = (sync_sample + receiver->line_tip) * 0.5;
+                        size_t elapsed = global_sample_pos - receiver->sync_porch_pos;
+                        receiver->sync_slice_step = 0;
+                        // ADC offset becomes a ramp in the inverse filter. A
+                        // midpoint held from the back porch can miss the next
+                        // H pulse entirely. Follow a measured line-to-line
+                        // shift for at most one line, only in active video.
+                        if (fabs(midpoint - receiver->sync_threshold) > 0.12 * receiver->sync_span &&
+                            elapsed > 0.9 * effective_period && elapsed < 1.1 * effective_period &&
+                            cvbs_picture_line(profile, pll->current_line)) {
+                            receiver->sync_slice_step = (midpoint - receiver->sync_threshold) / elapsed;
+                        }
+                        receiver->sync_threshold = midpoint;
+                        receiver->sync_porch_pos = global_sample_pos;
+                    }
+                }
+            }
+            slice = receiver->sync_threshold;
+            if (receiver->sync_slice_step != 0) {
+                double elapsed = (double)(global_sample_pos - receiver->sync_porch_pos);
+                slice += receiver->sync_slice_step * fmin(elapsed, effective_period);
+            }
+        }
+
         // Advance PLL phase
         pll->phase += 1.0;
         pll->samples_in_line++;
@@ -3920,7 +7288,7 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
         global_sample_pos++;
 
         // Check for edge transitions (pulse classifier + PLL)
-        bool is_above = (filtered > threshold);
+        bool is_above = (sync_sample > slice);
         bool falling_edge = last_filtered_above && !is_above;
         bool rising_edge = !last_filtered_above && is_above;
 
@@ -3941,9 +7309,8 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
             // and the carrier reference slipped against the real signal,
             // scrambling the hues; the 40 MSPS direct path hid it because a
             // half sample there is only ~20 degrees of carrier phase).
-            double frac = (prev_filtered > filtered)
-                ? (double)(prev_filtered - threshold) /
-                  (double)(prev_filtered - filtered)
+            double frac = (previous_sync > sync_sample)
+                ? (previous_sync - slice) / (previous_sync - sync_sample)
                 : 0.0;
             if (frac < 0.0) frac = 0.0;
             if (frac > 1.0) frac = 1.0;
@@ -3961,9 +7328,8 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
             vs->in_pulse = false;
             // Sub-sample pulse end (same interpolation as the start): the
             // width and the PLL snap both carry sub-sample resolution.
-            double frac_end = (filtered > prev_filtered)
-                ? (double)(threshold - prev_filtered) /
-                  (double)(filtered - prev_filtered)
+            double frac_end = (sync_sample > previous_sync)
+                ? (slice - previous_sync) / (sync_sample - previous_sync)
                 : 0.0;
             if (frac_end < 0.0) frac_end = 0.0;
             if (frac_end > 1.0) frac_end = 1.0;
@@ -3976,6 +7342,33 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
                 : 0.0;
             bool half_line_cadence = vs->last_pulse_pos != 0 &&
                 fabs(spacing - effective_period * 0.5) < effective_period * 0.12;
+            cvbs_vblank_match_t recovered_blank;
+            bool recovered = configured_receiver &&
+                (configured_receiver->sync_valid || configured_receiver->sync_attempt_pos != 0) &&
+                cvbs_receiver_recover_vblank(decoder, configured_receiver, vs->pulse_start_sub,
+                                             pulse_us, effective_period, global_sample_pos, &recovered_blank);
+            // A widened tip must repeat at line cadence. An isolated
+            // picture edge or vertical pulse must not steer the PLL.
+            bool wide_h = false;
+            if (configured_receiver && pulse_us > 8 && pulse_us <= 13) {
+                double start = vs->pulse_start_sub;
+                // A wide pulse on the old phase cancels a displaced candidate.
+                // A wide pulse on the candidate phase extends it; wait for
+                // the next narrow H before steering the PLL onto that grid.
+                double candidate_lines = (start - configured_receiver->unconfirmed_h) / effective_period;
+                bool follows_displaced = receiver && receiver->unconfirmed_h > 0 &&
+                    (fabs(candidate_lines - 1) < 0.075 || fabs(candidate_lines - 2) < 0.075);
+                if (follows_displaced) receiver->unconfirmed_h = start;
+                else if (receiver && fabs(remainder(pll->phase - (global_sample_pos - start),
+                                                     effective_period)) <= 0.15 * effective_period)
+                    receiver->unconfirmed_h = 0;
+                wide_h = configured_receiver->sync_attempt_pos != 0 &&
+                    global_sample_pos - configured_receiver->last_narrow_h > 6 * effective_period &&
+                    configured_receiver->last_wide_h > 0 &&
+                    fabs(start - configured_receiver->last_wide_h - effective_period) < 0.075 * effective_period &&
+                    (!vs->last_h_pos || start - vs->last_h_pos > 0.9 * effective_period);
+                configured_receiver->last_wide_h = start;
+            }
             // CADENCE-ASSISTED TRAIN RECLASSIFICATION (measured on the
             // real HackDAC captures, 2026-10-21, the classifier diag): the
             // AC-coupling baseline sag through the vertical blanking
@@ -4018,6 +7411,10 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
                        vs->eq_run >= 1 && half_line_cadence) {
                 pulse_us = 2.5;   // reclassified: a sag-inflated train EQ
             }
+            if (receiver && pll->locked && pulse_us >= 3.5 && pulse_us <= 8 &&
+                !cvbs_receiver_h_confirmed(receiver, vs->pulse_start_sub,
+                    pll->phase - (global_sample_pos - vs->pulse_start_sub), effective_period))
+                pulse_us = 0;
             if (pulse_us >= 0.6 && pulse_us < 3.5) {
                 // Equalizing pulse: part of a vertical-blanking train. The
                 // FIRST Eq after a normal H pulse starts a candidate train,
@@ -4032,15 +7429,36 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
                 vs->v_run = 0;
                 vs->last_kind = 1;
                 vs->last_pulse_pos = vs->pulse_start;
-            } else if (pulse_us >= 3.5 && pulse_us <= 8.0) {
+            } else if ((pulse_us >= 3.5 && pulse_us <= 8.0) || wide_h) {
                 // Normal H-sync tip: feeds the PLL (with the phase
                 // reconstructed at the pulse START) and the VBI H reference.
                 vs->eq_run = 0;
                 vs->v_run = 0;
+                double h_edge = vs->pulse_start_sub;
+                double refined;
+                if (g_cvbs_h_refine &&
+                    cvbs_refine_h_edge(vs, rate_hz, (int64_t)global_sample_pos,
+                                       vs->pulse_start_sub, &refined)) {
+                    h_edge = refined;
+                }
                 double phase_at_start = pll->phase -
-                    ((double)global_sample_pos - vs->pulse_start_sub);
+                    ((double)global_sample_pos - h_edge);
                 pll_process_hsync(decoder, phase_at_start);
+                vs->lines_with_h |= 1u;
+                // Multiple H-width edges per line cannot establish line cadence.
+                if (vs->last_h_pos && vs->pulse_start - vs->last_h_pos >= 0.85 * effective_period &&
+                    vs->pulse_start - vs->last_h_pos <= 1.15 * effective_period)
+                    vs->lines_at_h_cadence |= 1u;
                 vs->last_h_pos = vs->pulse_start;
+                if (vs->raw_h_probe.reslice_on_train && cvbs_history_has_hits(vs->lines_at_h_cadence, 16))
+                    vs->raw_h_probe.reslice_on_train = false;
+                vs->raw_h_probe.reacquiring_slice = false;
+                if (configured_receiver) {
+                    configured_receiver->unconfirmed_h = 0;
+                    if (wide_h) configured_receiver->wide_h_end = line_buffer_count;
+                    else configured_receiver->last_narrow_h = vs->pulse_start;
+                }
+                cvbs_vscope_ll_on_hsync(decoder, h_edge);
                 vs->last_kind = 2;
                 vs->last_pulse_pos = vs->pulse_start;
                 // Update effective period after PLL adjustment
@@ -4077,9 +7495,18 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
                         decoder->line_buffer_count = line_buffer_count;
                         decoder->global_sample_pos = global_sample_pos;
                         decoder->last_filtered_above = is_above;
-                        cvbs_vbi_first_eq(decoder, vs->first_eq_pos, global_sample_pos);
-                        effective_period = cvbs_effective_line_period(decoder);
-                        line_buffer_count = decoder->line_buffer_count;
+                        if (configured_receiver) {
+                            // Give the post-blanking H syncs time to confirm
+                            // parity before falling back to the early candidate.
+                            configured_receiver->pending_vbi_pos = global_sample_pos;
+                            configured_receiver->pending_eq = vs->first_eq_pos;
+                            configured_receiver->pending_h = vs->last_h_pos;
+                        } else {
+                            cvbs_vbi_first_eq(decoder, vs->first_eq_pos, vs->last_h_pos,
+                                              global_sample_pos);
+                            effective_period = cvbs_effective_line_period(decoder);
+                            line_buffer_count = decoder->line_buffer_count;
+                        }
                     }
                 } else {
                     vs->v_run = 0;
@@ -4090,6 +7517,20 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
             // Broad pulses (19-36us) and anything unclassified: neither an H
             // reference nor a PLL correction - exactly the RF decoder's model.
 
+            if (recovered) {
+                decoder->line_buffer_count = line_buffer_count;
+                decoder->global_sample_pos = global_sample_pos;
+                configured_receiver->pending_vbi_pos = 0;
+                if (vs->have_field && vs->field_parity == recovered_blank.parity) {
+                    cvbs_raw_boundary(decoder, recovered_blank.equalizing_start, effective_period,
+                                      global_sample_pos, &recovered_blank, 0);
+                }
+                cvbs_recover_field(decoder, configured_receiver, &recovered_blank,
+                                   effective_period, global_sample_pos);
+                effective_period = cvbs_effective_line_period(decoder);
+                line_buffer_count = decoder->line_buffer_count;
+            }
+
             // Rate self-calibration spacing (see cvbs_measure_hh_spacing):
             // fed from ANY EQ-or-H classified pulse, not just H - at a wrong
             // declared rate (e.g. 40 MSPS declared on a 20 MSPS stream, the
@@ -4099,7 +7540,7 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
             // measured rate). The active-area "EQs" still sit at FULL line
             // spacing, while the true train EQs sit at half-line spacing,
             // which the acceptance band rejects.
-            if (pulse_us >= 0.6 && pulse_us <= 8.0) {
+            if (wide_h || (pulse_us >= 0.6 && pulse_us <= 8.0)) {
                 if (vs->last_classified_pos != 0) {
                     double hh = (double)(vs->pulse_start)
                               - (double)(vs->last_classified_pos);
@@ -4116,6 +7557,26 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
 
         last_filtered_above = is_above;
 
+        // A field-end step can hide the last H before EQ. Let the raw
+        // matcher search through its +/- one-line window around first EQ
+        // before a stale sliced H reference can reject the same field.
+        if (configured_receiver && configured_receiver->pending_vbi_pos &&
+            pll->phase >= effective_period &&
+            (double)(global_sample_pos - configured_receiver->pending_vbi_pos) >= 12 * effective_period &&
+            (!receiver || (double)(global_sample_pos - receiver->pending_eq) >=
+                          (CVBS_RAW_TRAIN_DELAY_LINES + 2) * effective_period)) {
+            decoder->line_buffer_count = line_buffer_count;
+            decoder->global_sample_pos = global_sample_pos;
+            decoder->last_filtered_above = last_filtered_above;
+            configured_receiver->pending_vbi_pos = 0;
+            if (cvbs_raw_post_eq(configured_receiver, cvbs_profile(decoder),
+                                 configured_receiver->pending_eq, effective_period))
+                cvbs_vbi_first_eq(decoder, configured_receiver->pending_eq, configured_receiver->pending_h,
+                                  global_sample_pos);
+            effective_period = cvbs_effective_line_period(decoder);
+            line_buffer_count = decoder->line_buffer_count;
+        }
+
         // Check if PLL indicates line complete (phase >= line_period)
         if (pll->phase >= effective_period) {
             // Write back line_buffer_count (and the global position, which
@@ -4124,6 +7585,16 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
             decoder->line_buffer_count = line_buffer_count;
             decoder->global_sample_pos = global_sample_pos;
 
+            // Clean sliced cadence needs a picture check only near free-run
+            // publication. Leave six probe intervals before the deadline.
+            if (!configured_receiver && decoder->decoder_mode == CVBS_DECODER_MODE_CVBS &&
+                (vs->lines_at_h_cadence != UINT32_MAX || pll->current_line >= max_lines - 48))
+                cvbs_probe_adc_h(decoder, global_sample_pos, line_buffer_count, profile);
+
+            cvbs_line_evidence_t terminal_h = CVBS_NO_EDGE;
+            if (!configured_receiver && decoder->decoder_mode == CVBS_DECODER_MODE_CVBS &&
+                pll->current_line >= max_lines - 1)
+                terminal_h = cvbs_raw_last_line_h(decoder, line_buffer_count, profile, pll->current_line >= max_lines);
             // Line complete - decode it
             {
                 uint64_t t_line = get_time_us();
@@ -4141,6 +7612,14 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
             pll->samples_in_line = 0;
             decoder->lines_since_vsync++;
 
+            cvbs_vblank_match_t raw_train;
+            if (receiver && cvbs_raw_train(decoder, global_sample_pos, effective_period, &raw_train)) {
+                receiver->pending_vbi_pos = 0;
+                cvbs_recover_field(decoder, receiver, &raw_train, effective_period, global_sample_pos);
+                effective_period = cvbs_effective_line_period(decoder);
+                line_buffer_count = decoder->line_buffer_count;
+            }
+
             // Check for field overflow (safety net: the VBI model normally
             // re-anchors long before this fires; alternates parity as the
             // best fallback without a verified boundary)
@@ -4148,11 +7627,38 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
                 int next_parity = decoder->state.current_field ? 0 : 1;
                 decoder->global_sample_pos = global_sample_pos;
                 decoder->last_filtered_above = last_filtered_above;
+                bool horizontal_lock = pll->locked &&
+                    decoder->debug.hsyncs_last_field >= (max_lines - 24) * 4 / 5;
+                bool can_free_run = configured_receiver ? horizontal_lock :
+                    decoder->decoder_mode != CVBS_DECODER_MODE_CVBS ||
+                    cvbs_raw_can_free_run(decoder, profile, terminal_h);
+                // Bridge one missed VBI while H is stable. An overflow is
+                // never a measured anchor for the next predicted field.
+                if (configured_receiver && (!horizontal_lock || !configured_receiver->anchored_pos ||
+                    global_sample_pos - configured_receiver->anchored_pos >=
+                        2 * profile->field_cadence_lines * effective_period)) {
+                    decoder->hold_frame_for_relock = true;
+                    vs->have_field = false;
+                    configured_receiver->anchored_pos = 0;
+                }
+                // Noise can leave spurious timing in the PLL. A flat picture
+                // that merely lost H can still keep its rolling field clock.
+                if (!configured_receiver && decoder->decoder_mode == CVBS_DECODER_MODE_CVBS &&
+                    !can_free_run && (vs->raw_h_probe.noisy_windows & 3u) &&
+                    global_sample_pos - vs->raw_h_probe.last_window < 0.002 * rate_hz &&
+                    !cvbs_recent_adc_h(decoder, global_sample_pos))
+                    vs->raw_h_probe.reslice_on_train = true;
                 cvbs_start_field_anchored(decoder, next_parity,
-                                          global_sample_pos, (double)global_sample_pos);
+                                          global_sample_pos, (double)global_sample_pos,
+                                          !decoder->hold_frame_for_relock && can_free_run);
+                // A line-count fallback establishes no measured frame reference.
+                cvbs_ntsc_break_sequence(decoder);
                 effective_period = cvbs_effective_line_period(decoder);
                 line_buffer_count = decoder->line_buffer_count;
             }
+            vs->raw_h_probe.previous_line_h = terminal_h == CVBS_H_PULSE;
+            vs->lines_with_h <<= 1;
+            vs->lines_at_h_cadence <<= 1;
         }
     }
 
@@ -4160,6 +7666,7 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
     decoder->line_buffer_count = line_buffer_count;
     decoder->global_sample_pos = global_sample_pos;
     decoder->last_filtered_above = last_filtered_above;
+    if (configured_receiver) cvbs_receiver_feed_scout(decoder, configured_receiver, buf, count, rate_hz);
 
     // Accumulate total decode time for this field
     {
@@ -4197,6 +7704,7 @@ void gui_cvbs_swap_buffers(cvbs_decoder_t *decoder) {
         if (frame_w < 1) return;
         memcpy(decoder->display_front, decoder->display_back,
                (size_t)frame_w * 3u * (size_t)frame_h);
+        decoder->display_front_field = decoder->display_back_field;
     }
 }
 
@@ -4318,6 +7826,38 @@ static void cvbs_blit_rgb24_to_color(const uint8_t *src, Color *dst,
     }
 }
 
+// ITU field 1's parity in this decoder's numbering (field_buffer index),
+// the Spectro's f1 (gui_field_locate.c). Measured on the Test Gen (every
+// frame opens with field 1's pre-EQ train) by gui_cvbs_field_order_test:
+// parity 0 for PAL and NTSC (cvbs_vbi_first_eq's half-line phase rule).
+int gui_cvbs_field1_parity(const cvbs_decoder_t *decoder) {
+    (void)decoder;
+    return 0;
+}
+
+// The weave (deinterlace_fields): field_buffer[1] fills frame rows 0,2,4..,
+// field_buffer[0] rows 1,3,5..
+int gui_cvbs_row_parity(int row) {
+    return (row & 1) ? 0 : 1;
+}
+
+// Split / Field row order: frame row -> texture row, with the rows of
+// top_parity's field as the top block (in order) and the other field's rows
+// below. *top_rows (optional) receives the top block's height.
+int gui_cvbs_split_row(int row, int frame_rows, int top_parity, int *top_rows) {
+    const int odd_rows = frame_rows / 2, even_rows = frame_rows - odd_rows;
+    const int top = top_parity == 1 ? even_rows : odd_rows;   // parity 1 = even rows
+    if (top_rows) *top_rows = top;
+    const int in_field = row >> 1;
+    return gui_cvbs_row_parity(row) == top_parity ? in_field : top + in_field;
+}
+
+// The parity whose rows the Split view draws on top: field 1 (harrypm
+// 2026-11-19: first field on top, second below - enforced by the test).
+int gui_cvbs_split_top_parity(const cvbs_decoder_t *decoder) {
+    return gui_cvbs_field1_parity(decoder);
+}
+
 // Render core shared by the public render (always with OSD) and the panel
 // chrome-hide path: draw_osd=false keeps the decoded picture but hides the
 // OSD text chrome with the rest of the controls.
@@ -4378,9 +7918,27 @@ static void gui_cvbs_render_frame_impl(cvbs_decoder_t *decoder,
     // incident (dev/gui_output_verification_rules.md). The row pitch is the
     // image width (MAX_WIDTH) so NTSC (frame_w < MAX_WIDTH) does not shear.
     // Grayscale mode decoded R=G=B so the layout is shared.
-    cvbs_blit_rgb24_to_color(decoder->display_front,
-                             (Color *)decoder->frame_image.data,
-                             frame_w, field_h, decoder->frame_image.width);
+    // Split / Field view (like tbc-analyse): the same blit writes the woven
+    // rows in field order - field 1's rows (the Spectro's f1) as the top
+    // block, field 2's below (gui_cvbs_split_row; enforced by
+    // gui_cvbs_field_order_test) - so the views cost nothing over the frame.
+    const int field_view = decoder->field_view;
+    const int top_parity = gui_cvbs_split_top_parity(decoder);   // field 1 on top
+    int top_rows = 0;
+    (void)gui_cvbs_split_row(0, field_h, top_parity, &top_rows);
+    if (field_view == CVBS_FIELD_VIEW_FRAME) {
+        cvbs_blit_rgb24_to_color(decoder->display_front,
+                                 (Color *)decoder->frame_image.data,
+                                 frame_w, field_h, decoder->frame_image.width);
+    } else {
+        Color *img = (Color *)decoder->frame_image.data;
+        const int pitch = decoder->frame_image.width;
+        for (int r = 0; r < field_h; r++) {
+            const int dr = gui_cvbs_split_row(r, field_h, top_parity, NULL);
+            cvbs_blit_rgb24_to_color(decoder->display_front + (size_t)r * (size_t)frame_w * 3u,
+                                     img + (size_t)dr * (size_t)pitch, frame_w, 1, pitch);
+        }
+    }
 
     // Upload to GPU
     UpdateTexture(decoder->frame_texture, decoder->frame_image.data);
@@ -4416,7 +7974,25 @@ static void gui_cvbs_render_frame_impl(cvbs_decoder_t *decoder,
         src = (Rectangle){0.0f, 0.0f, (float)frame_w, (float)field_h};
     }
     Rectangle dst = {draw_x, draw_y, draw_w, draw_h};
-    DrawTexturePro(decoder->frame_texture, src, dst, (Vector2){0, 0}, 0, WHITE);
+    if (field_view == CVBS_FIELD_VIEW_FRAME) {
+        DrawTexturePro(decoder->frame_texture, src, dst, (Vector2){0, 0}, 0, WHITE);
+    } else {
+        // The same picture window in field rows: top block / bottom block.
+        const float fy = src.y * 0.5f, fh = src.height * 0.5f;
+        const Rectangle top = {src.x, fy, src.width, fh};
+        const Rectangle bottom = {src.x, (float)top_rows + fy, src.width, fh};
+        if (field_view == CVBS_FIELD_VIEW_SPLIT) {
+            DrawTexturePro(decoder->frame_texture, top,
+                           (Rectangle){dst.x, dst.y, dst.width, dst.height * 0.5f}, (Vector2){0, 0}, 0, WHITE);
+            DrawTexturePro(decoder->frame_texture, bottom,
+                           (Rectangle){dst.x, dst.y + dst.height * 0.5f, dst.width, dst.height * 0.5f},
+                           (Vector2){0, 0}, 0, WHITE);
+        } else {
+            // Field: the newest field, stretched to the frame height.
+            const bool top_field = decoder->display_front_field == top_parity;
+            DrawTexturePro(decoder->frame_texture, top_field ? top : bottom, dst, (Vector2){0, 0}, 0, WHITE);
+        }
+    }
 
     // Draw OSD overlay (mode-controlled)
     if (draw_osd) gui_cvbs_render_osd(decoder, draw_x, draw_y, draw_w, draw_h);
@@ -4514,12 +8090,16 @@ static void gui_cvbs_set_frame_view_mode(cvbs_decoder_t *decoder, cvbs_frame_vie
 
 void gui_cvbs_set_format(cvbs_decoder_t *decoder, int format_select) {
     if (!decoder) return;
+    // A 625-line SECAM source still needs PAL timing in the 50-ohm receiver.
+    if (format_select == 2 && decoder->receiver) format_select = 0;
 
     // format_select: 0=PAL, 1=NTSC, 2=SECAM
     cvbs_format_t new_format = CVBS_FORMAT_NTSC;
     if (format_select == 0) new_format = CVBS_FORMAT_PAL;
     else if (format_select == 2) new_format = CVBS_FORMAT_SECAM;
 
+    decoder->overlay.selected_system = (new_format == CVBS_FORMAT_PAL) ? 0 :
+                                       (new_format == CVBS_FORMAT_SECAM) ? 2 : 1;
     if (decoder->state.format != new_format) {
         decoder->state.format = new_format;
         gui_cvbs_apply_geometry(decoder);
@@ -4527,6 +8107,41 @@ void gui_cvbs_set_format(cvbs_decoder_t *decoder, int format_select) {
         // Reset decode state after changing system
         gui_cvbs_reset(decoder);
     }
+}
+
+static cvbs_receiver_t *cvbs_switch_receiver(cvbs_decoder_t *decoder,
+                                               cvbs_receiver_t *replacement) {
+    cvbs_receiver_t *retired = decoder->receiver;
+    decoder->receiver = replacement;
+    if (replacement && decoder->state.format == CVBS_FORMAT_SECAM) {
+        // PAL is the supported 625-line mode and shares SECAM's
+        // frame geometry, so the existing front buffer remains valid.
+        decoder->overlay.selected_system = 0;
+        decoder->state.format = CVBS_FORMAT_PAL;
+        gui_cvbs_apply_geometry(decoder);
+    }
+
+    cvbs_reset_stream(decoder, CVBS_RESET_RECEIVER_SWITCH);
+    // The corrected receiver waits for verified fields. Returning to raw
+    // preview must also allow its ordinary H-timed display when VBI is lost.
+    decoder->hold_frame_for_relock = replacement != NULL;
+    // Keep the frame already on screen, even if the old mode has another
+    // frame queued. The panel lock serializes this with sample processing.
+    atomic_store(&decoder->display_ready, 0);
+    return retired;
+}
+
+// DdD source query (gui_source_meta.c, registered by the app): gates the
+// 50 Ω control. NULL (tests, tools): no DdD source, control hidden.
+static bool (*s_ddd_query)(gui_app_t *app, int channel);
+
+bool gui_cvbs_set_50ohms(cvbs_decoder_t *decoder, bool enabled) {
+    if (!decoder || (enabled && decoder->decoder_mode != CVBS_DECODER_MODE_CVBS)) return false;
+    if (enabled == (decoder->receiver != NULL)) return true;
+    cvbs_receiver_t *replacement = enabled ? cvbs_receiver_create() : NULL;
+    if (enabled && !replacement) return false;
+    cvbs_receiver_destroy(cvbs_switch_receiver(decoder, replacement));
+    return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -4547,7 +8162,8 @@ void gui_cvbs_set_format(cvbs_decoder_t *decoder, int format_select) {
 //                                  [Sync]
 //                                  [System]
 static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
-                                        float panel_x, float panel_y, float panel_w) {
+                                        float panel_x, float panel_y, float panel_w,
+                                        bool allow_50ohm) {
     if (!decoder) return;
 
     decoder->overlay.is_visible = true;
@@ -4561,6 +8177,7 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     decoder->overlay.tape_btn_rect = (Rectangle){0};
     decoder->overlay.tape_format_btn_rect = (Rectangle){0};
     decoder->overlay.tape_mode_btn_rect = (Rectangle){0};
+    decoder->overlay.receiver_btn_rect = (Rectangle){0};
 
     // Button dimensions
     float btn_h = 18.0f;
@@ -4597,6 +8214,9 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     const char *frame_label = (decoder->frame_view_mode == CVBS_FRAME_VIEW_FULL)
                               ? "Frame: Full"
                               : "Frame: Active";
+    static const char *const field_view_labels[3] = {"View: Frame", "View: Split", "View: Field"};
+    const char *fields_label = field_view_labels[decoder->field_view >= 0 && decoder->field_view <= 2
+                                                 ? decoder->field_view : 0];
     char level_label[40];
     char sync_label[40];
     char colour_label[40];
@@ -4627,6 +8247,9 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     float frame_text_w = (float)gui_text_measure(frame_label, FONT_SIZE_DROPDOWN_OPT);
     float frame_btn_w = frame_text_w + 16.0f;
     if (frame_btn_w < 110.0f) frame_btn_w = 110.0f;
+    float fields_text_w = (float)gui_text_measure(fields_label, FONT_SIZE_DROPDOWN_OPT);
+    float fields_btn_w = fields_text_w + 16.0f;
+    if (fields_btn_w < 110.0f) fields_btn_w = 110.0f;
     float level_text_w = (float)gui_text_measure(level_label, FONT_SIZE_DROPDOWN_OPT);
     float level_btn_w = level_text_w + 16.0f;
     if (level_btn_w < 120.0f) level_btn_w = 120.0f;
@@ -4662,6 +8285,7 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     if (show_tape_controls && tape_mode_btn_w > col_btn_w) col_btn_w = tape_mode_btn_w;
     if (osd_btn_w > col_btn_w) col_btn_w = osd_btn_w;
     if (frame_btn_w > col_btn_w) col_btn_w = frame_btn_w;
+    if (fields_btn_w > col_btn_w) col_btn_w = fields_btn_w;
     if (level_btn_w > col_btn_w) col_btn_w = level_btn_w;
     if (sync_btn_w > col_btn_w) col_btn_w = sync_btn_w;
     if (colour_btn_w > col_btn_w) col_btn_w = colour_btn_w;
@@ -4669,9 +8293,13 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
 
     float col_x = x_right - col_btn_w;
 
+    // Column order (harrypm 2026-11-19): Decoder, then the TV System box
+    // right under it, ..., OSD last.
     int row = 0;
     float dec_btn_x = col_x + (col_btn_w - dec_btn_w);
     float dec_btn_y = btn_y0 + row_step * row++;
+    float sys_btn_x = col_x + (col_btn_w - sys_btn_w);
+    float sys_btn_y = btn_y0 + row_step * row++;
 
     float tape_btn_x = col_x + (col_btn_w - tape_btn_w);
     float tape_btn_y = btn_y0 + row_step * row;
@@ -4685,18 +8313,24 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     float tape_mode_btn_y = btn_y0 + row_step * row;
     if (show_tape_controls) row++;
 
-    float osd_btn_x = col_x + (col_btn_w - osd_btn_w);
-    float osd_btn_y = btn_y0 + row_step * row++;
     float frame_btn_x = col_x + (col_btn_w - frame_btn_w);
     float frame_btn_y = btn_y0 + row_step * row++;
+    float fields_btn_x = col_x + (col_btn_w - fields_btn_w);
+    float fields_btn_y = btn_y0 + row_step * row++;
     float level_btn_x = col_x + (col_btn_w - level_btn_w);
     float level_btn_y = btn_y0 + row_step * row++;
     float sync_btn_x = col_x + (col_btn_w - sync_btn_w);
     float sync_btn_y = btn_y0 + row_step * row++;
     float colour_btn_x = col_x + (col_btn_w - colour_btn_w);
     float colour_btn_y = btn_y0 + row_step * row++;
-    float sys_btn_x = col_x + (col_btn_w - sys_btn_w);
-    float sys_btn_y = btn_y0 + row_step * row++;
+    // 50 Ω (DdD input correction): only for a DdD device or a DdD file
+    // (harrypm 2026-11-25; gui_source_meta.c), never Test Gen / other inputs.
+    if (!show_tape_controls && allow_50ohm) {
+        decoder->overlay.receiver_btn_rect =
+            (Rectangle){colour_btn_x, btn_y0 + row_step * row++, colour_btn_w, btn_h};
+    }
+    float osd_btn_x = col_x + (col_btn_w - osd_btn_w);
+    float osd_btn_y = btn_y0 + row_step * row++;
 
     // Store hit boxes for click detection
     decoder->overlay.decoder_btn_rect = (Rectangle){dec_btn_x, dec_btn_y, dec_btn_w, btn_h};
@@ -4707,6 +8341,7 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     }
     decoder->overlay.osd_btn_rect     = (Rectangle){osd_btn_x, osd_btn_y, osd_btn_w, btn_h};
     decoder->overlay.frame_btn_rect   = (Rectangle){frame_btn_x, frame_btn_y, frame_btn_w, btn_h};
+    decoder->overlay.fields_btn_rect  = (Rectangle){fields_btn_x, fields_btn_y, fields_btn_w, btn_h};
     decoder->overlay.level_btn_rect   = (Rectangle){level_btn_x, level_btn_y, level_btn_w, btn_h};
     decoder->overlay.sync_btn_rect    = (Rectangle){sync_btn_x, sync_btn_y, sync_btn_w, btn_h};
     decoder->overlay.colour_btn_rect  = (Rectangle){colour_btn_x, colour_btn_y, colour_btn_w, btn_h};
@@ -4793,6 +8428,12 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     float frame_text_y = frame_btn_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) / 2.0f;
     gui_text_draw(frame_label, frame_text_x, frame_text_y, FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
 
+    // Field view button (Frame / Split / Field)
+    DrawRectangleRounded(decoder->overlay.fields_btn_rect, 0.15f, 4,
+                         decoder->field_view != CVBS_FIELD_VIEW_FRAME ? COLOR_BUTTON_HOVER : COLOR_BUTTON);
+    gui_text_draw(fields_label, fields_btn_x + (fields_btn_w - fields_text_w) / 2.0f,
+                  fields_btn_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) / 2.0f, FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
+
     // Levels mode button (Auto/Fixed)
     Color level_bg = COLOR_BUTTON;
     DrawRectangleRounded(decoder->overlay.level_btn_rect, 0.15f, 4, level_bg);
@@ -4813,6 +8454,16 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     float colour_text_x = colour_btn_x + (colour_btn_w - colour_text_w) / 2.0f;
     float colour_text_y = colour_btn_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) / 2.0f;
     gui_text_draw(colour_label, colour_text_x, colour_text_y, FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
+
+    if (decoder->overlay.receiver_btn_rect.width > 0.0f) {
+        const char *label = decoder->receiver ? "50 \xCE\xA9: On" : "50 \xCE\xA9: Off";
+        Rectangle button = decoder->overlay.receiver_btn_rect;
+        float text_w = (float)gui_text_measure(label, FONT_SIZE_DROPDOWN_OPT);
+        DrawRectangleRounded(button, 0.15f, 4, decoder->receiver ? COLOR_BUTTON_HOVER : COLOR_BUTTON);
+        gui_text_draw(label, button.x + (button.width - text_w) / 2.0f,
+                      button.y + (btn_h - FONT_SIZE_DROPDOWN_OPT) / 2.0f,
+                      FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
+    }
 
     // System selector button with dropdown arrow
     bool is_open = decoder->overlay.system_dropdown_open;
@@ -4848,18 +8499,18 @@ static void render_cvbs_system_overlay(cvbs_decoder_t *decoder,
     if (is_open) {
         float opt_y = sys_btn_y + btn_h;
         const char *options[] = {"PAL", "NTSC", "SECAM"};
-        int sys_values[] = {0, 1, 2};
+        int option_count = cvbs_system_option_count(decoder);
         float opt_h = 20.0f;
 
         // Background for dropdown container
-        DrawRectangleRounded((Rectangle){sys_btn_rect.x, opt_y, sys_btn_rect.width, opt_h * 3.0f},
+        DrawRectangleRounded((Rectangle){sys_btn_rect.x, opt_y, sys_btn_rect.width, opt_h * option_count},
                              0.1f, 4, COLOR_PANEL_BG);
 
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < option_count; i++) {
             Rectangle opt_rect = {sys_btn_rect.x, opt_y + i * opt_h, sys_btn_rect.width, opt_h};
             decoder->overlay.system_options_rect[i] = opt_rect;
 
-            bool is_selected = (sys == sys_values[i]);
+            bool is_selected = (sys == i);
             Vector2 mouse = gui_ui_get_mouse_position();
             bool hover = CheckCollisionPointRec(mouse, opt_rect);
 
@@ -4948,12 +8599,14 @@ typedef enum {
 
 typedef struct {
     cvbs_decoder_t decoder;
+#if LIBSOXR_ENABLED
     // Fixed-rate decode input resampler (see cvbs_panel_target_rate and
     // video_cvbs_plugin_process): streaming soxr state + scratch.
     soxr_t resample;
     uint32_t resample_in_rate;
     uint32_t resample_out_rate;
     bool resample_failed;
+    bool resample_stale;      // Skipped own resampling (cache hit): clear soxr before resuming
     int16_t *resample_scratch;
     size_t resample_scratch_cap;
     // FLOAT staging for the resampler output: soxr's INT16 output path
@@ -4964,6 +8617,7 @@ typedef struct {
     // here, deterministically (cvbs_plugin_resample_block).
     float *resample_f32;
     size_t resample_f32_cap;
+#endif
 } video_cvbs_plugin_t;
 
 typedef struct {
@@ -4989,6 +8643,26 @@ typedef struct {
         float last_click_x, last_click_y;
     } chrome;
 } video_panel_state_t;
+
+bool gui_video_panel_sync_source(const void *state, int *mode, int *lines_per_frame) {
+    video_panel_state_t *p = (video_panel_state_t *)state;
+    if (!p) return false;
+    const int plugin = atomic_load(&p->active_plugin);
+    int lines = 625;
+    int m = GUI_FIELD_LOCATE_CVBS;
+    if (plugin == VIDEO_PLUGIN_VHS_FM) {
+        m = GUI_FIELD_LOCATE_FM;
+        lines = p->vhs_fm.decoder.overlay.selected_system == 1 ? 525 : 625;
+    } else if (plugin == VIDEO_PLUGIN_TAPE_DECODE) {
+        m = GUI_FIELD_LOCATE_FM;
+        lines = p->tape_decode.decoder.state.format == CVBS_FORMAT_NTSC ? 525 : 625;
+    } else {
+        lines = p->cvbs.decoder.state.format == CVBS_FORMAT_NTSC ? 525 : 625;
+    }
+    if (mode) *mode = m;
+    if (lines_per_frame) *lines_per_frame = lines;
+    return true;
+}
 
 static const char *video_plugin_name(video_plugin_kind_t plugin) {
     switch (plugin) {
@@ -5059,13 +8733,15 @@ static bool video_panel_init_decoder_common(cvbs_decoder_t *decoder,
     if (!decoder) return false;
     if (!gui_cvbs_init(decoder)) return false;
 
-    decoder->osd_mode = CVBS_OSD_MINIMAL;
+    // CVBS opens with its OSD off (harrypm 2026-11-19); Tape Decode keeps Minimal.
+    decoder->osd_mode = mode == CVBS_DECODER_MODE_CVBS ? CVBS_OSD_OFF : CVBS_OSD_MINIMAL;
     decoder->frame_view_mode = CVBS_FRAME_VIEW_ACTIVE;
     decoder->decoder_mode = mode;
     decoder->tape_format = CVBS_TAPE_FORMAT_VHS;
     decoder->tape_mode = CVBS_TAPE_MODE_SP;
     decoder->level_mode = CVBS_LEVEL_MODE_AUTO;
-    decoder->sync_mode = CVBS_SYNC_MODE_FIXED;
+    // CVBS opens in Sync: Auto (harrypm 2026-11-19); Tape Decode keeps Fixed.
+    decoder->sync_mode = mode == CVBS_DECODER_MODE_CVBS ? CVBS_SYNC_MODE_AUTO : CVBS_SYNC_MODE_FIXED;
     decoder->fixed_levels_valid = false;
     cvbs_reset_fixed_sync_lock(decoder);
 
@@ -5247,6 +8923,173 @@ static bool video_panel_chrome_toggle_on_click(video_panel_state_t *panel, Vecto
 
 static void video_detach_rf(vhs_fm_decoder_t *decoder);
 
+static void video_panel_activate_plugin(video_panel_state_t *panel, video_plugin_kind_t plugin);
+
+static int s_default_field_view = CVBS_FIELD_VIEW_FRAME;
+// Frame (Active / Full) of new Video panels: Full by default (harrypm
+// 2026-11-26); --video-frame active|full. A saved panel keeps its own.
+static bool s_default_frame_full = true;
+
+bool gui_video_apply_frame_arg(const char *value) {
+    if (value && (strcmp(value, "active") == 0 || strcmp(value, "full") == 0)) {
+        s_default_frame_full = strcmp(value, "full") == 0;
+        fprintf(stderr, "[AUTO] --video-frame: %s\n", value);
+        return true;
+    }
+    fprintf(stderr, "--video-frame: expected active|full (got '%s')\n", value ? value : "");
+    return false;
+}
+
+bool gui_video_apply_field_view_arg(const char *value) {
+    static const char *const names[3] = {"frame", "split", "field"};
+    for (int i = 0; i < 3; i++) {
+        if (value && strcmp(value, names[i]) == 0) {
+            s_default_field_view = i;
+            fprintf(stderr, "[AUTO] --video-fields: %s\n", names[i]);
+            return true;
+        }
+    }
+    fprintf(stderr, "--video-fields: expected frame|split|field (got '%s')\n", value ? value : "");
+    return false;
+}
+
+int gui_video_panel_get_decoder(const void *state) {
+    if (!state) return -1;
+    return (int)atomic_load(&((const video_panel_state_t *)state)->active_plugin);
+}
+
+static const char *const s_video_sys_names[4] = { "pal", "ntsc", "secam", "mesecam" };
+static const char *const s_video_family_names[GUI_RF_FAMILY_COUNT] = { "vhs", "betamax", "laserdisc" };
+static const char *const s_video_view_names[3] = { "frame", "split", "field" };
+static const char *const s_video_decoder_names[3] = { "cvbs", "tape", "rf" };
+static const char *const s_video_frame_names[2] = { "active", "full" };
+
+static struct { int decoder, system, family; bool set; } s_video_launch = { -1, -1, -1, false };
+
+bool gui_video_apply_decoder_arg(const char *value) {
+    static const char *usage = "--video: expected comma-separated key=value pairs: decoder=cvbs|rf, "
+                               "system=pal|ntsc|secam|mesecam, format=vhs|betamax|laserdisc";
+    const char *p = value;
+    if (!p || !*p) goto bad;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        const size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        char kv[32];
+        if (len == 0 || len >= sizeof(kv)) goto bad;
+        memcpy(kv, p, len);
+        kv[len] = 0;
+        if (strcmp(kv, "decoder=cvbs") == 0) s_video_launch.decoder = VIDEO_PLUGIN_CVBS;
+        else if (strcmp(kv, "decoder=rf") == 0) s_video_launch.decoder = VIDEO_PLUGIN_VHS_FM;
+        else if (strcmp(kv, "system=pal") == 0) s_video_launch.system = 0;
+        else if (strcmp(kv, "system=ntsc") == 0) s_video_launch.system = 1;
+        else if (strcmp(kv, "system=secam") == 0) s_video_launch.system = 2;
+        else if (strcmp(kv, "system=mesecam") == 0) s_video_launch.system = 3;
+        else if (strcmp(kv, "format=vhs") == 0) s_video_launch.family = GUI_RF_FAMILY_VHS;
+        else if (strcmp(kv, "format=betamax") == 0) s_video_launch.family = GUI_RF_FAMILY_BETAMAX;
+        else if (strcmp(kv, "format=laserdisc") == 0) s_video_launch.family = GUI_RF_FAMILY_LASERDISC;
+        else goto bad;
+        p += len + (comma ? 1 : 0);
+    }
+    s_video_launch.set = true;
+    fprintf(stderr, "[AUTO] --video: decoder=%d system=%d format=%d\n",
+            s_video_launch.decoder, s_video_launch.system, s_video_launch.family);
+    return true;
+bad:
+    fprintf(stderr, "%s (got '%s')\n", usage, value ? value : "");
+    return false;
+}
+
+void gui_video_panel_apply_launch(void *state) {
+    if (!state || !s_video_launch.set) return;
+    video_panel_state_t *panel = (video_panel_state_t *)state;
+    const int d = s_video_launch.decoder >= 0 ? s_video_launch.decoder : (int)atomic_load(&panel->active_plugin);
+    const int sys = s_video_launch.system == 3 && d != VIDEO_PLUGIN_VHS_FM ? 2 : s_video_launch.system;
+    const int fam = d == VIDEO_PLUGIN_VHS_FM ? s_video_launch.family : -1;
+    char spec[64];
+    snprintf(spec, sizeof(spec), "%s:%s:%s", s_video_decoder_names[d],
+             sys >= 0 ? s_video_sys_names[sys] : "-", fam >= 0 ? s_video_family_names[fam] : "-");
+    (void)gui_video_panel_restore(panel, spec, strlen(spec));
+    fprintf(stderr, "[AUTO] Video panel: %s\n", spec);
+}
+
+
+void gui_video_panel_describe(const void *state, char *buf, size_t size) {
+    if (!buf || size == 0) return;
+    buf[0] = '\0';
+    if (!state) return;
+    const video_panel_state_t *panel = (const video_panel_state_t *)state;
+    int d = (int)atomic_load(&panel->active_plugin);
+    if (d < 0 || d > 2) d = 0;
+    if (d == VIDEO_PLUGIN_VHS_FM) {
+        const vhs_fm_decoder_t *v = &panel->vhs_fm.decoder;
+        int sys = v->overlay.selected_system, fam = (int)v->overlay.selected_tape, view = v->overlay.field_view;
+        snprintf(buf, size, "rf:%s:%s:%s:%s", s_video_sys_names[sys >= 0 && sys <= 3 ? sys : 0],
+                 s_video_family_names[fam >= 0 && fam < GUI_RF_FAMILY_COUNT ? fam : 0],
+                 s_video_view_names[view >= 0 && view <= 2 ? view : 0],
+                 s_video_frame_names[v->overlay.frame_mode == 1 ? 1 : 0]);
+    } else {
+        const cvbs_decoder_t *c = d == VIDEO_PLUGIN_TAPE_DECODE ? &panel->tape_decode.decoder : &panel->cvbs.decoder;
+        int sys = c->overlay.selected_system, view = c->field_view;
+        snprintf(buf, size, "%s:%s:-:%s:%s", s_video_decoder_names[d], s_video_sys_names[sys >= 0 && sys <= 2 ? sys : 0],
+                 s_video_view_names[view >= 0 && view <= 2 ? view : 0],
+                 s_video_frame_names[c->frame_view_mode == CVBS_FRAME_VIEW_FULL ? 1 : 0]);
+    }
+}
+
+static int video_spec_lookup(const char *tok, size_t len, const char *const *names, int count) {
+    for (int i = 0; i < count; i++)
+        if (strlen(names[i]) == len && strncmp(tok, names[i], len) == 0) return i;
+    return -1;
+}
+
+bool gui_video_panel_restore(void *state, const char *spec, size_t len) {
+    if (!state || !spec) return false;
+    video_panel_state_t *panel = (video_panel_state_t *)state;
+    const char *tok[5] = {0};
+    size_t tl[5] = {0};
+    int n = 0;
+    for (size_t i = 0, b = 0; i <= len && n < 5; i++) {
+        if (i == len || spec[i] == ':') { tok[n] = spec + b; tl[n] = i - b; n++; b = i + 1; }
+    }
+    const int d = n > 0 ? video_spec_lookup(tok[0], tl[0], s_video_decoder_names, 3) : -1;
+    if (d < 0) return false;
+    video_panel_activate_plugin(panel, (video_plugin_kind_t)d);
+    const int sys = n > 1 ? video_spec_lookup(tok[1], tl[1], s_video_sys_names, 4) : -1;
+    const int fam = n > 2 ? video_spec_lookup(tok[2], tl[2], s_video_family_names, GUI_RF_FAMILY_COUNT) : -1;
+    const int view = n > 3 ? video_spec_lookup(tok[3], tl[3], s_video_view_names, 3) : -1;
+    const int frame = n > 4 ? video_spec_lookup(tok[4], tl[4], s_video_frame_names, 2) : -1;
+    if (d == VIDEO_PLUGIN_VHS_FM) {
+        vhs_fm_decoder_t *v = &panel->vhs_fm.decoder;
+        if (fam >= 0) v->overlay.selected_tape = (gui_rf_family_t)fam;
+        if (sys >= 0 || fam >= 0) gui_vhs_fm_set_format(v, sys >= 0 ? sys : v->overlay.selected_system);
+        if (view >= 0) v->overlay.field_view = view;
+        if (frame >= 0) gui_vhs_fm_set_frame_mode(v, frame);
+    } else if (d == VIDEO_PLUGIN_TAPE_DECODE) {
+        cvbs_decoder_t *c = &panel->tape_decode.decoder;
+        if (sys >= 0 && sys <= 2) {
+            c->overlay.selected_system = sys;
+            c->overlay.selected_tape_format = sys;
+            video_tape_apply_runtime_args(&panel->tape_decode, "saved_panels");
+        }
+        if (view >= 0) c->field_view = view;
+        if (frame >= 0) gui_cvbs_set_frame_view_mode(c, frame ? CVBS_FRAME_VIEW_FULL : CVBS_FRAME_VIEW_ACTIVE);
+    } else {
+        cvbs_decoder_t *c = &panel->cvbs.decoder;
+        if (sys >= 0 && sys <= 2) {
+            c->overlay.selected_system = sys;
+            gui_cvbs_set_format(c, sys);
+        }
+        if (view >= 0) c->field_view = view;
+        if (frame >= 0) gui_cvbs_set_frame_view_mode(c, frame ? CVBS_FRAME_VIEW_FULL : CVBS_FRAME_VIEW_ACTIVE);
+    }
+    return true;
+}
+
+void gui_video_panel_set_decoder(void *state, int decoder) {
+    if (!state || decoder < VIDEO_PLUGIN_CVBS || decoder > VIDEO_PLUGIN_VHS_FM) return;
+    video_panel_activate_plugin((video_panel_state_t *)state, (video_plugin_kind_t)decoder);
+}
+
 static void video_panel_activate_plugin(video_panel_state_t *panel, video_plugin_kind_t plugin) {
     if (!panel) return;
     if (atomic_load(&panel->active_plugin) == (int)plugin) return;
@@ -5271,14 +9114,27 @@ static _Atomic(gui_rf_preview_worker_t *) s_rf_routes[2][GUI_RF_PROFILE_COUNT];
 static unsigned s_rf_references[2][GUI_RF_PROFILE_COUNT];
 static vhs_fm_decoder_t *s_rf_bindings[4];
 static gui_rf_preview_worker_t *s_rf_audio_source;
+static bool s_rf_audio_audible;
+// Hi-Fi on CH3/4 hooks (set once at startup, before capture threads run).
+static gui_video_rf_tap_fn s_rf_tap;
+static gui_video_radio_tap_fn volatile s_radio_tap;   // Radio panel feed (gui_demod.c)
+// Scopes on the RF Preview output (gui_rf_scopes.c): the channel's sink while used.
+static const gui_rf_scope_sink_t *(*s_rf_scope_provider)(int channel);
+static gui_rf_preview_worker_t *(*s_rf_monitor_override)(gui_app_t *app);
 static void video_rf_audio(void *context, const float *stereo, size_t frames, uint64_t end_sample) {
-    (void)end_sample; // Audio and video consume the same continuous RF worker.
-    if (stereo && frames) gui_audio_push_hifi(context, stereo, frames);
-    else gui_audio_reset_hifi(context);
+    if (!stereo || !frames) {
+        gui_audio_reset_hifi(context);
+    } else if (gui_rf_preview_worker_audio_is_ld(context)) {
+        gui_audio_push_ld(context, stereo, frames, end_sample,
+                          gui_rf_preview_worker_audio_is_current);
+    } else {
+        gui_audio_push_rf_checked(context, stereo, frames, end_sample,
+                                  gui_rf_preview_worker_audio_is_current);
+    }
 }
 static atomic_uint s_rf_route_readers;
 static atomic_bool s_rf_pressure_paused;
-static bool s_rf_input_supported = true; // Extraction producer owns this.
+static bool s_rf_input_supported = true; // The active RF producer owns this.
 static gui_rf_preview_pressure_t s_rf_pressure;
 static void video_detach_rf(vhs_fm_decoder_t *decoder) {
     if (!decoder || !decoder->worker) return;
@@ -5290,6 +9146,7 @@ static void video_detach_rf(vhs_fm_decoder_t *decoder) {
                 gui_rf_preview_worker_set_audio_enabled(worker,false);
                 gui_audio_set_hifi_source(NULL);
                 s_rf_audio_source = NULL;
+                s_rf_audio_audible = false;
             }
             while (atomic_load(&s_rf_route_readers)) thrd_sleep_ms(1);
             gui_rf_preview_worker_destroy(worker);
@@ -5374,25 +9231,155 @@ void gui_video_update_rf_routes(gui_app_t *app) {
         }
         s_rf_bindings[i]=decoder;
     }
-    // One monitor source: first visible Hi-Fi-capable panel (A before B).
-    gui_rf_preview_worker_t *audio_source = NULL;
-    for (int i=0; i<4; ++i) if (desired[i] && desired[i]->worker &&
-        gui_rf_profile_has_hifi(gui_vhs_fm_get_profile(desired[i]))) {
-        audio_source=desired[i]->worker;
-        break;
+    // Scope feed: the channel's first RF Video panel's worker gets the
+    // channel's sink while a Vectorscope / WFM there uses it; every other
+    // worker none (re-set each frame: cheap, and survives worker swaps).
+    for (int ch=0; ch<2; ++ch) {
+        const gui_rf_scope_sink_t *sink = s_rf_scope_provider ? s_rf_scope_provider(ch) : NULL;
+        gui_rf_preview_worker_t *chosen = NULL;
+        for (int i=ch*2; i<ch*2+2 && !chosen; ++i)
+            if (desired[i] && desired[i]->worker) chosen = desired[i]->worker;
+        for (int sys=0; sys<GUI_RF_PROFILE_COUNT; ++sys) {
+            gui_rf_preview_worker_t *worker = atomic_load(&s_rf_routes[ch][sys]);
+            if (worker) gui_rf_preview_worker_set_scope_sink(worker, worker == chosen ? sink : NULL);
+        }
     }
+    // Prefer the first playing RF audio panel (A before B). If all candidates
+    // are paused, keep the first selected so monitoring stays on the RF route.
+    const bool file_playback = gui_playback_is_running(app);
+    const bool can_drain_ld = file_playback && !gui_audio_rf_output_unavailable();
+    const bool rtl_input = atomic_load(&app->rf_source_is_rtlsdr);
+    const uint32_t rtl_center_hz = (uint32_t)atomic_load(&app->rf_source_rtlsdr_tuning);
+    const uint32_t rtl_rate_hz = (uint32_t)atomic_load(&app->sample_rate);
+    struct {
+        playback_rf_end_t state;
+        uint64_t token;
+        unsigned panels;
+        bool video_done;
+    } tails[2] = {0};
+    unsigned ld_video_channels = 0;
+    if (file_playback) {
+        for (int i = 0; i < 4; ++i) {
+            if (!desired[i] || !desired[i]->worker) continue;
+            gui_rf_profile_t profile = gui_vhs_fm_get_profile(desired[i]);
+            int channel = i / 2;
+            unsigned bit = 1u << channel;
+            if (!gui_rf_profile_is_laserdisc(profile) ||
+                !gui_rf_preview_worker_rate_supported(profile, atomic_load(&app->rf_source_rate_hz[channel])))
+                continue;
+            tails[channel].panels |= 1u << i;
+            if (!(ld_video_channels & bit)) {
+                tails[channel].state = gui_playback_get_channel_rf_end(app, channel, &tails[channel].token);
+                tails[channel].video_done = true;
+                ld_video_channels |= bit;
+            } else if (desired[i - 1] && desired[i - 1]->worker == desired[i]->worker) {
+                continue; // Two panels can share a worker on the same channel.
+            }
+            if (tails[channel].state == PLAYBACK_RF_END_READY &&
+                !gui_rf_preview_worker_finish_ld_video(desired[i]->worker))
+                tails[channel].video_done = false;
+        }
+        gui_playback_set_ld_video_channels(app, ld_video_channels);
+    }
+
+    gui_rf_preview_worker_t *previous_audio = s_rf_audio_source;
+    int audio_panel = -1, audio_tail_channel = -1;
+    bool audio_paused = false, audio_tail_done = false;
+    for (int i=0; i<4; ++i) {
+        if (!desired[i] || !desired[i]->worker) continue;
+        gui_rf_profile_t profile = gui_vhs_fm_get_profile(desired[i]);
+        if (!gui_rf_profile_has_audio(profile)) continue;
+        if (rtl_input && (!gui_rf_profile_is_audio_only(profile) || !rtl_center_hz ||
+            !gui_vhs_hifi_iq_supported(gui_rf_profile_format(profile), rtl_rate_hz, rtl_center_hz))) continue;
+        int channel = i / 2;
+        if (file_playback &&
+            !gui_rf_preview_worker_rate_supported(profile, atomic_load(&app->rf_source_rate_hz[channel]))) continue;
+        bool paused = file_playback && gui_playback_is_channel_paused(app, channel);
+        if (can_drain_ld && s_rf_audio_audible && app->settings.audio_monitor_playback &&
+            desired[i]->worker == previous_audio && gui_rf_profile_is_laserdisc(profile) &&
+            tails[channel].state != PLAYBACK_RF_END_NONE) {
+            audio_tail_channel = channel;
+            audio_tail_done = tails[channel].state == PLAYBACK_RF_END_READY &&
+                gui_rf_preview_worker_finish_ld_audio(previous_audio) &&
+                gui_audio_finish_rf_source(previous_audio);
+            // Finish the already audible tail before a higher-priority panel
+            // can replace its monitor source and invalidate queued PCM.
+            if (!audio_tail_done) {
+                audio_panel = i;
+                audio_paused = false;
+                break;
+            }
+        }
+        if (audio_panel >= 0 && (paused || !audio_paused)) continue;
+        audio_panel = i;
+        audio_paused = paused;
+    }
+
+    gui_rf_preview_worker_t *audio_source = NULL;
+    bool burst_audio = false;
+    bool ld_source = false, track_changed = false;
+    if (audio_panel >= 0) {
+        vhs_fm_decoder_t *selected = desired[audio_panel];
+        audio_source = selected->worker;
+        gui_rf_profile_t profile = gui_vhs_fm_get_profile(selected);
+        if (gui_rf_profile_is_laserdisc(profile)) {
+            ld_source = true;
+            gui_rf_ld_audio_t mode = selected->overlay.ld_audio;
+            if (mode == GUI_RF_LD_AUDIO_AC3 && profile == GUI_RF_PROFILE_PAL_LASERDISC)
+                mode = GUI_RF_LD_AUDIO_ANALOG;
+            track_changed = gui_rf_preview_worker_set_ld_audio(audio_source, mode);
+            burst_audio = mode == GUI_RF_LD_AUDIO_AC3;
+            for (int j=audio_panel+1; j<4; ++j)
+                if (desired[j] && desired[j]->worker==audio_source)
+                    desired[j]->overlay.ld_audio=selected->overlay.ld_audio;
+        }
+    }
+    // Hi-Fi on CH3/4 (gui_hifi34.c): while CH3/4 is the monitor pair and
+    // Hi-Fi owns it, its worker is the monitor source instead of a panel's.
+    gui_rf_preview_worker_t *hifi34 = s_rf_monitor_override ? s_rf_monitor_override(app) : NULL;
+    if (hifi34) {
+        audio_source = hifi34;
+        burst_audio = false;
+        ld_source = false;
+        audio_paused = false;
+    }
+    // A replacement worker or track must not inherit an older tail on the same channel.
+    if (file_playback && (!s_rf_audio_source || audio_source != s_rf_audio_source || track_changed))
+        gui_playback_set_ld_audio_channel(app, -1);
     if (audio_source != s_rf_audio_source) {
         if (s_rf_audio_source) gui_rf_preview_worker_set_audio_enabled(s_rf_audio_source,false);
-        gui_audio_set_hifi_source(audio_source);
         s_rf_audio_source=audio_source;
     }
-    // Decode audio only for the selected, audible live source. Keep the Hi-Fi
-    // video profile when muted; its FM carriers and RF filtering still apply.
-    bool audible=app->is_capturing && app->settings.audio_monitor_playback;
+    bool audible=audio_source && app->is_capturing && app->settings.audio_monitor_playback && !audio_paused;
+    s_rf_audio_audible = audible;
+    if (file_playback)
+        gui_playback_set_ld_audio_channel(app, can_drain_ld && audible && ld_source ? audio_panel / 2 : -1);
+    const bool ld_playback = ld_source && audible && file_playback;
+    const bool ld_sync = ld_playback && gui_playback_get_speed(app) == PLAYBACK_SPEED_1X;
+    gui_audio_rf_mode_t audio_mode = ld_sync ? GUI_AUDIO_RF_LD_TIMED :
+                                     ld_playback ? GUI_AUDIO_RF_LD : GUI_AUDIO_RF_HIFI;
+    gui_audio_set_rf_source(audio_source, burst_audio, audio_mode);
+    if (track_changed) gui_audio_reset_hifi(audio_source);
+    // Decode audio only for the selected, audible source.
     for (int ch=0;ch<2;++ch) for (int profile=0;profile<GUI_RF_PROFILE_COUNT;++profile) {
-        if (!gui_rf_profile_has_hifi((gui_rf_profile_t)profile)) continue;
+        if (!gui_rf_profile_has_audio((gui_rf_profile_t)profile)) continue;
         gui_rf_preview_worker_t *worker=atomic_load(&s_rf_routes[ch][profile]);
-        if (worker) gui_rf_preview_worker_set_audio_enabled(worker,audible && worker==audio_source);
+        if (!worker) continue;
+        bool selected = worker == audio_source;
+        if (gui_rf_profile_is_laserdisc((gui_rf_profile_t)profile))
+            gui_rf_preview_worker_set_ld_sync(worker, ld_sync && selected);
+        gui_rf_preview_worker_set_audio_enabled(worker, audible && selected);
+    }
+    for (int channel = 0; channel < 2; ++channel) {
+        if (tails[channel].state == PLAYBACK_RF_END_READY && tails[channel].video_done &&
+            (audio_tail_channel != channel || audio_tail_done || !audible ||
+             audio_source != previous_audio || track_changed)) {
+            for (int i = channel * 2; i < channel * 2 + 2; ++i) {
+                if (tails[channel].panels & (1u << i))
+                    gui_vhs_fm_latch_ld_tail(desired[i]);
+            }
+            gui_playback_finish_ld_tail(app, channel, tails[channel].token);
+        }
     }
 }
 static unsigned video_buffer_percent(gui_app_t *app, buffer_id_t id) {
@@ -5401,9 +9388,9 @@ static unsigned video_buffer_percent(gui_app_t *app, buffer_id_t id) {
     uint64_t written=atomic_load(&app->buffers.stats[id].bytes_written);
     return gui_rf_preview_pressure_fill_percent(written,read,app->buffers.buffers[id].buffer_size);
 }
-void gui_video_submit_rf(gui_app_t *app, const int16_t *samples_a, const int16_t *samples_b,
-                          size_t count_a, size_t count_b, const gui_rf_block_info_t info[2],
-                          bool input_supported) {
+static void video_submit_rf(gui_app_t *app, const int16_t *samples_a, const int16_t *samples_b,
+                            size_t count_a, size_t count_b, const gui_rf_block_info_t info[2],
+                            bool input_supported, const uint8_t *iq) {
     if (!app || !info) return;
     unsigned raw=video_buffer_percent(app,BUF_CAPTURE_RF), record=0;
     // Keep the drop snapshot independent of recording toggles: re-enabling a
@@ -5411,7 +9398,9 @@ void gui_video_submit_rf(gui_app_t *app, const int16_t *samples_a, const int16_t
     uint64_t drops=atomic_load(&app->buffers.stats[BUF_CAPTURE_RF].write_drops) +
                    atomic_load(&app->buffers.stats[BUF_RECORD_A].write_drops) +
                    atomic_load(&app->buffers.stats[BUF_RECORD_B].write_drops);
-    if (app->is_recording) {
+    if (gui_record_rtlsdr_active()) {
+        record=video_buffer_percent(app,BUF_RECORD_A);
+    } else if (app->is_recording) {
         for (int ch=0;ch<2;++ch) {
             if (!(ch ? app->settings.capture_b : app->settings.capture_a)) continue;
             buffer_id_t id=ch ? BUF_RECORD_B : BUF_RECORD_A;
@@ -5430,12 +9419,260 @@ void gui_video_submit_rf(gui_app_t *app, const int16_t *samples_a, const int16_t
         gui_rf_preview_worker_t *worker=atomic_load(&s_rf_routes[ch][sys]);
         if (!worker) continue;
         gui_rf_preview_worker_set_paused(worker,paused);
-        if (support_changed || (info[ch].discontinuity && !counts[ch])) gui_rf_preview_worker_reset(worker);
-        if (input_supported && samples[ch] && counts[ch])
-            gui_rf_preview_worker_submit(worker,samples[ch],counts[ch],&info[ch]);
+        const bool have_input = input_supported && (iq || samples[ch]) && counts[ch];
+        const bool ld_boundary = info[ch].discontinuity &&
+            gui_rf_profile_is_laserdisc((gui_rf_profile_t)sys);
+        if (support_changed || (info[ch].discontinuity && !counts[ch]) ||
+            (ld_boundary && !have_input))
+            gui_rf_preview_worker_reset(worker);
+        if (have_input && iq) {
+            gui_rf_preview_worker_submit_iq(worker, iq, counts[ch], &info[ch],
+                info[ch].discontinuity ? gui_audio_reset_hifi : NULL);
+        } else if (have_input) {
+            gui_rf_preview_worker_submit_with_audio_reset(worker, samples[ch], counts[ch],
+                &info[ch], ld_boundary ? gui_audio_reset_hifi : NULL);
+        } else if (ld_boundary) {
+            gui_audio_reset_hifi(worker);
+        }
     }
     atomic_fetch_sub(&s_rf_route_readers,1);
 }
+void gui_video_submit_rf(gui_app_t *app, const int16_t *samples_a, const int16_t *samples_b,
+                         size_t count_a, size_t count_b, const gui_rf_block_info_t info[2],
+                         bool input_supported) {
+    /* The RTL-SDR producer supplies original I/Q independently of channel mapping. */
+    if (!app || atomic_load(&app->rf_source_is_rtlsdr)) return;
+    if (s_radio_tap) s_radio_tap(app, samples_a, samples_b, count_a, count_b, NULL, 0, info);
+    if (s_rf_tap) s_rf_tap(app, samples_a, samples_b, count_a, count_b, info, input_supported);
+    video_submit_rf(app, samples_a, samples_b, count_a, count_b, info, input_supported, NULL);
+}
+
+void gui_video_set_rf_tap(gui_video_rf_tap_fn tap,
+                          gui_rf_preview_worker_t *(*monitor_override)(gui_app_t *app)) {
+    s_rf_tap = tap;
+    s_rf_monitor_override = monitor_override;
+}
+
+void gui_video_set_radio_tap(gui_video_radio_tap_fn tap) {
+    s_radio_tap = tap;
+}
+
+void gui_video_set_rf_scope_provider(const gui_rf_scope_sink_t *(*provider)(int channel)) {
+    s_rf_scope_provider = provider;
+}
+
+int gui_video_channel_rf_format(gui_app_t *app, int channel) {
+    if (!app || channel < 0 || channel > 1) return -1;
+    const channel_panel_config_t *cfg = channel ? &app->panel_config_b : &app->panel_config_a;
+    vhs_fm_decoder_t *dec = video_config_rf(cfg->left_view, cfg->left_state);
+    if (!dec && cfg->split) dec = video_config_rf(cfg->right_view, cfg->right_state);
+    if (!dec || !dec->worker) return -1;
+    const gui_rf_profile_t profile = gui_vhs_fm_get_profile(dec);
+    // The field renderer feeds PAL / NTSC colour-under and LaserDisc; SECAM
+    // has its own renderer and no feed.
+    if (profile == GUI_RF_PROFILE_SECAM_VHS || profile == GUI_RF_PROFILE_MESECAM_VHS ||
+        gui_rf_profile_is_audio_only(profile)) return -1;
+    return (int)gui_rf_profile_format(profile);
+}
+
+static void video_frame_clamp_active(gui_video_frame_view_t *v) {
+    if (v->active_x < 0) v->active_x = 0;
+    if (v->active_y < 0) v->active_y = 0;
+    if (v->active_x >= v->width) v->active_x = 0;
+    if (v->active_y >= v->height) v->active_y = 0;
+    if (v->active_w < 1 || v->active_x + v->active_w > v->width) v->active_w = v->width - v->active_x;
+    if (v->active_h < 1 || v->active_y + v->active_h > v->height) v->active_h = v->height - v->active_y;
+}
+
+static bool video_panel_frame(video_panel_state_t *panel, gui_video_frame_view_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (atomic_load(&panel->active_plugin) == VIDEO_PLUGIN_VHS_FM) {
+        vhs_fm_decoder_t *d = &panel->vhs_fm.decoder;
+        if (!d->rgba || d->width < 1 || d->height < 1) return false;
+        out->pixels = d->rgba;
+        out->width = d->width;
+        out->height = d->height;
+        out->stride = d->width * 4;
+        out->bpp = 4;
+        out->generation = d->generation;
+        out->active_w = d->width;
+        out->active_h = d->height;
+        // Full mode (gui_rf_preview.c): whole line across the same width,
+        // every field line from the field boundary (PAL 626 / NTSC 526
+        // rows). The active window sits at the profile's active_start/end
+        // and from active_first (PAL 22 / NTSC 20) for 576 / 480 rows.
+        const bool pal_full = d->height == 2 * 313, ntsc_full = d->height == 2 * 263;
+        if (pal_full || ntsc_full) {
+            const double line_us = pal_full ? GUI_RF_PAL_LINE_US : GUI_RF_NTSC_LINE_US;
+            const double a0 = pal_full ? GUI_RF_PAL_ACTIVE_START_US : GUI_RF_NTSC_ACTIVE_START_US;
+            const double a1 = pal_full ? GUI_RF_PAL_ACTIVE_END_US : GUI_RF_NTSC_ACTIVE_END_US;
+            const int x0 = (int)ceil(a0 * d->width / line_us - .5);
+            const int x1 = (int)ceil(a1 * d->width / line_us - .5);
+            out->active_x = x0;
+            out->active_w = x1 - x0;
+            out->active_y = 2 * (pal_full ? 22 : 20);
+            out->active_h = pal_full ? GUI_RF_PAL_ACTIVE_HEIGHT : GUI_RF_NTSC_ACTIVE_HEIGHT;
+        }
+        video_frame_clamp_active(out);
+        return true;
+    }
+    cvbs_decoder_t *decoder = video_panel_active_decoder(panel);
+    if (!decoder || !decoder->display_front || decoder->frame_width < 1 || decoder->frame_height < 1) return false;
+    int frame_w = decoder->frame_width, frame_h = decoder->frame_height;
+    if (frame_w > CVBS_MAX_WIDTH) frame_w = CVBS_MAX_WIDTH;
+    if (frame_h > CVBS_MAX_HEIGHT) frame_h = CVBS_MAX_HEIGHT;
+    out->pixels = decoder->display_front;
+    out->width = frame_w;
+    out->height = frame_h;
+    out->stride = decoder->frame_width * 3;
+    out->bpp = 3;
+    // Same crop as the Video panel's Active mode (cvbs render).
+    const cvbs_baseband_profile_t *profile = cvbs_profile(decoder);
+    const double delay_us = (double)CVBS_SYNC_EDGE_DELAY_SAMPLES * 1000000.0 / cvbs_rate(decoder);
+    const int ax0 = (int)((profile->active_start_us - delay_us) / profile->line_us * (double)frame_w + 0.5);
+    const int ax1 = (int)((profile->active_end_us - delay_us) / profile->line_us * (double)frame_w + 0.5);
+    out->active_x = ax0;
+    out->active_w = ax1 - ax0;
+    out->active_y = profile->picture_start_line * 2;
+    out->active_h = profile->picture_lines * 2;
+    video_frame_clamp_active(out);
+    return true;
+}
+
+bool gui_video_channel_frame(gui_app_t *app, int channel, gui_video_frame_view_t *out) {
+    if (!app || !out || channel < 0 || channel > 1) return false;
+    const channel_panel_config_t *cfg = channel ? &app->panel_config_b : &app->panel_config_a;
+    if (cfg->left_view == PANEL_VIEW_CVBS && cfg->left_state &&
+        video_panel_frame((video_panel_state_t *)cfg->left_state, out)) return true;
+    if (cfg->split && cfg->right_view == PANEL_VIEW_CVBS && cfg->right_state &&
+        video_panel_frame((video_panel_state_t *)cfg->right_state, out)) return true;
+    return false;
+}
+
+static bool s_name_hints_enabled = true;   // --name-hints on|off
+
+bool gui_video_apply_name_hints_arg(const char *value) {
+    if (value && (strcmp(value, "on") == 0 || strcmp(value, "off") == 0)) {
+        s_name_hints_enabled = value[1] == 'n';
+        fprintf(stderr, "[AUTO] --name-hints: %s\n", s_name_hints_enabled ? "on" : "off");
+        return true;
+    }
+    fprintf(stderr, "--name-hints: expected on|off (got '%s')\n", value ? value : "");
+    return false;
+}
+
+bool gui_video_name_hint(const char *path, int *decoder, int *system, int *family) {
+    int dec = -1, sys = -1, fam = -1;
+    bool cvbs = false, rf = false, hifi = false, video = false;
+    if (path) {
+        const char *base = path;
+        for (const char *q = path; *q; q++) if (*q == '/' || *q == '\\') base = q + 1;
+        const char *dot = strrchr(base, '.');
+        const char *end = dot && dot != base ? dot : base + strlen(base);
+        const char *t = base;
+        while (t < end) {
+            while (t < end && !isalnum((unsigned char)*t)) t++;
+            const char *te = t;
+            while (te < end && isalnum((unsigned char)*te)) te++;
+            char tok[24];
+            size_t n = (size_t)(te - t);
+            if (n > 0 && n < sizeof(tok)) {
+                for (size_t k = 0; k < n; k++) tok[k] = (char)tolower((unsigned char)t[k]);
+                tok[n] = 0;
+                #define NH_IS(lit) (strcmp(tok, lit) == 0)
+                if (NH_IS("cvbs") || NH_IS("composite")) cvbs = true;
+                else if (NH_IS("rf") || NH_IS("fm")) rf = true;
+                else if (NH_IS("vhs") || NH_IS("svhs")) { rf = true; fam = GUI_RF_FAMILY_VHS; }
+                else if (NH_IS("betamax") || NH_IS("beta") || NH_IS("superbeta")) { rf = true; fam = GUI_RF_FAMILY_BETAMAX; }
+                else if (NH_IS("laserdisc") || NH_IS("ld")) { rf = true; fam = GUI_RF_FAMILY_LASERDISC; }
+                else if (NH_IS("hifi")) hifi = true;
+                else if (NH_IS("video")) video = true;
+                else if (NH_IS("pal")) sys = 0;
+                else if (NH_IS("ntsc")) sys = 1;
+                else if (NH_IS("secam")) sys = 2;
+                else if (NH_IS("mesecam")) sys = 3;
+                #undef NH_IS
+            }
+            t = te;
+        }
+    }
+    if (cvbs) dec = VIDEO_PLUGIN_CVBS;
+    else if (rf && !(hifi && !video && fam < 0)) dec = VIDEO_PLUGIN_VHS_FM;
+    if (dec != VIDEO_PLUGIN_VHS_FM) fam = -1;
+    if (decoder) *decoder = dec;
+    if (system) *system = sys;
+    if (family) *family = fam;
+    return dec >= 0 || sys >= 0;
+}
+
+bool gui_video_apply_name_hints(gui_app_t *app, int channel, const char *path,
+                                char *summary, size_t summary_size) {
+    if (summary && summary_size) summary[0] = 0;
+    if (!s_name_hints_enabled || !app || channel < 0 || channel > 1) return false;
+    int dec, sys, fam;
+    if (!gui_video_name_hint(path, &dec, &sys, &fam)) return false;
+    bool any = false;
+    while (atomic_flag_test_and_set(&app->panel_config_lock)) {
+        /* spin */
+    }
+    channel_panel_config_t *cfg = channel ? &app->panel_config_b : &app->panel_config_a;
+    for (int slot = 0; slot < 2; slot++) {
+        if (slot == 1 && !cfg->split) continue;
+        const panel_view_type_t view = slot ? cfg->right_view : cfg->left_view;
+        void *state = slot ? cfg->right_state : cfg->left_state;
+        if (view != PANEL_VIEW_CVBS || !state) continue;
+        video_panel_state_t *panel = (video_panel_state_t *)state;
+        const int d = dec >= 0 ? dec : (int)atomic_load(&panel->active_plugin);
+        // Composite decoders have no MESECAM (it is SECAM there).
+        const int s = sys == 3 && d != VIDEO_PLUGIN_VHS_FM ? 2 : sys;
+        char spec[64];
+        snprintf(spec, sizeof(spec), "%s:%s:%s", s_video_decoder_names[d],
+                 s >= 0 ? s_video_sys_names[s] : "-", fam >= 0 ? s_video_family_names[fam] : "-");
+        if (gui_video_panel_restore(panel, spec, strlen(spec))) any = true;
+    }
+    atomic_flag_clear(&app->panel_config_lock);
+    if (summary && summary_size) {
+        static const char *const sys_ui[4] = { "PAL", "NTSC", "SECAM", "MESECAM" };
+        static const char *const fam_ui[GUI_RF_FAMILY_COUNT] = { "VHS", "Betamax", "LaserDisc" };
+        snprintf(summary, summary_size, "%s%s%s%s%s",
+                 dec == VIDEO_PLUGIN_VHS_FM ? "RF Preview" : dec == VIDEO_PLUGIN_CVBS ? "CVBS" : "",
+                 fam >= 0 ? " " : "", fam >= 0 ? fam_ui[fam] : "",
+                 sys >= 0 && dec >= 0 ? ", " : "", sys >= 0 ? sys_ui[sys] : "");
+    }
+    if (any) gui_video_update_rf_routes(app);
+    return any;
+}
+
+void gui_video_forget_rf_audio_source(const void *worker) {
+    if (worker && (const void *)s_rf_audio_source == worker) {
+        s_rf_audio_source = NULL;
+        s_rf_audio_audible = false;
+        gui_audio_set_hifi_source(NULL);
+    }
+}
+
+void gui_video_reset_rtlsdr(gui_app_t *app) {
+    if (!app || app->headless_server) return;
+    atomic_fetch_add(&s_rf_route_readers, 1);
+    for (int ch = 0; ch < 2; ++ch) for (int profile = 0; profile < GUI_RF_PROFILE_COUNT; ++profile) {
+        if (!gui_rf_profile_is_audio_only((gui_rf_profile_t)profile)) continue;
+        gui_rf_preview_worker_t *worker = atomic_load(&s_rf_routes[ch][profile]);
+        if (worker) {
+            gui_rf_preview_worker_reset(worker);
+            gui_audio_reset_hifi(worker);
+        }
+    }
+    atomic_fetch_sub(&s_rf_route_readers, 1);
+}
+
+void gui_video_submit_rtlsdr(gui_app_t *app, const uint8_t *iq, size_t count,
+                             const gui_rf_block_info_t *info) {
+    if (!app || app->headless_server || !info || !iq) return;
+    const gui_rf_block_info_t pair[2] = {*info, *info};
+    if (s_radio_tap) s_radio_tap(app, NULL, NULL, 0, 0, iq, count, pair);
+    video_submit_rf(app, NULL, NULL, count, count, pair, true, iq);
+}
+
 static void *cvbs_vtable_create(void) {
     video_panel_state_t *panel = calloc(1, sizeof(video_panel_state_t));
     if (!panel) return NULL;
@@ -5457,6 +9694,15 @@ static void *cvbs_vtable_create(void) {
     }
 
     atomic_init(&panel->active_plugin, VIDEO_PLUGIN_CVBS);
+    panel->cvbs.decoder.field_view = s_default_field_view;
+    panel->tape_decode.decoder.field_view = s_default_field_view;
+    panel->vhs_fm.decoder.overlay.field_view = s_default_field_view;
+    if (s_default_frame_full) {
+        gui_cvbs_set_frame_view_mode(&panel->cvbs.decoder, CVBS_FRAME_VIEW_FULL);
+        gui_cvbs_set_frame_view_mode(&panel->tape_decode.decoder, CVBS_FRAME_VIEW_FULL);
+        gui_vhs_fm_set_frame_mode(&panel->vhs_fm.decoder, 1);
+    }
+    gui_video_panel_apply_launch(panel);   // --video
     return panel;
 }
 
@@ -5594,18 +9840,43 @@ static bool cvbs_plugin_resample_block(video_cvbs_plugin_t *plugin,
     // domain is NORMALIZED +-1.0 (measured: chunk absum 0.16/sample vs
     // 8012 on the int16 path - the first FLOAT32 build rounded the whole
     // stream to 0/+-1 and the decoder saw a dead signal), so the
-    // conversion rescales by 32768. lrintf (default round-to-nearest-even)
-    // + a range clamp is deterministic.
+    // conversion rescales by 32768. Clamp, then round half away from zero
+    // by add-and-truncate: deterministic like the lrintf it replaces (the
+    // two differ only on exact .5 values) and vectorisable. lrintf was a
+    // libm call per sample: 1.5 ms of the 1.64 ms frame budget at 40 MSPS
+    // (measured 2026-11-16, MinGW UCRT) against 0.18 ms for the soxr HQ
+    // filter itself - the whole preview resampler was 90% this loop.
+    const float *f32 = plugin->resample_f32;
+    int16_t *i16 = plugin->resample_scratch;
     for (size_t k = 0; k < produced; k++) {
-        long v = lrintf(plugin->resample_f32[k] * 32768.0f);
-        if (v > 32767) v = 32767;
-        if (v < -32768) v = -32768;
-        plugin->resample_scratch[k] = (int16_t)v;
+        float v = f32[k] * 32768.0f;
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32768.0f) v = -32768.0f;
+        i16[k] = (int16_t)(v + (v >= 0.0f ? 0.5f : -0.5f));
     }
     *out_count = produced;
     return true;
 }
 #endif  // LIBSOXR_ENABLED
+
+// Per-frame resample cache (display thread only). Two feeds on one channel
+// (Video + Vector) resample the SAME frame to the SAME rate; the second
+// reuses the first's output. Keyed on the display frame sequence that
+// panel_process_all bumps per frame (0 = no sequence, e.g. the headless
+// harnesses: cache disabled) plus the frame pointer, count and rates. A
+// streaming soxr fed the identical sequence produces the identical output,
+// so the reuse is exact apart from the filter transient after a reset; a
+// feed that skipped its own resampler clears it before resuming. Measured
+// live 2026-11-16: 0.25 ms of the 1.64 ms frame per feed at 40 MSPS.
+uint64_t g_cvbs_display_frame_seq = 0;
+static struct {
+    uint64_t seq;
+    const int16_t *src;
+    size_t count;
+    uint32_t in_rate, out_rate;
+    const int16_t *data;
+    size_t n;
+} g_rs_cache;
 
 static void video_cvbs_plugin_process(video_cvbs_plugin_t *plugin,
                                       const int16_t *samples,
@@ -5625,8 +9896,34 @@ static void video_cvbs_plugin_process(video_cvbs_plugin_t *plugin,
                                (double)in_rate) + 8192u;
         size_t out_count = 0;
         uint64_t t_rs = get_time_us();
-        bool rs_ok = cvbs_plugin_resample_grow(plugin, need) &&
-                     cvbs_plugin_resample_block(plugin, samples, count, &out_count);
+        bool rs_ok;
+        const int16_t *rs_data;
+        const uint64_t seq = g_cvbs_display_frame_seq;
+        if (seq != 0 && g_rs_cache.seq == seq && g_rs_cache.src == samples &&
+            g_rs_cache.count == count && g_rs_cache.in_rate == in_rate &&
+            g_rs_cache.out_rate == out_rate && g_rs_cache.data) {
+            rs_data = g_rs_cache.data;
+            out_count = g_rs_cache.n;
+            rs_ok = true;
+            plugin->resample_stale = true;
+        } else {
+            if (plugin->resample_stale) {
+                soxr_clear(plugin->resample);
+                plugin->resample_stale = false;
+            }
+            rs_ok = cvbs_plugin_resample_grow(plugin, need) &&
+                    cvbs_plugin_resample_block(plugin, samples, count, &out_count);
+            rs_data = plugin->resample_scratch;
+            if (rs_ok && seq != 0) {
+                g_rs_cache.seq = seq;
+                g_rs_cache.src = samples;
+                g_rs_cache.count = count;
+                g_rs_cache.in_rate = in_rate;
+                g_rs_cache.out_rate = out_rate;
+                g_rs_cache.data = rs_data;   // valid until the owner's next call (same thread)
+                g_rs_cache.n = out_count;
+            }
+        }
         uint64_t rs_spent = get_time_us() - t_rs;
         g_prof_resample_us += rs_spent;
         // The OSD per-field "ms" is the WHOLE panel cost against the field
@@ -5640,8 +9937,7 @@ static void video_cvbs_plugin_process(video_cvbs_plugin_t *plugin,
             // error would slip the carrier reference tens of degrees per
             // line and scramble the hues (see cvbs_measure_hh_spacing).
             decoder->rate_trusted = true;
-            gui_cvbs_process_buffer(decoder, plugin->resample_scratch,
-                                    out_count, out_rate);
+            gui_cvbs_process_buffer(decoder, rs_data, out_count, out_rate);
             resampled = true;
         }
     }
@@ -5692,6 +9988,13 @@ static void cvbs_vtable_process(void *state, const int16_t *samples, size_t coun
 // Rendering Functions
 //-----------------------------------------------------------------------------
 
+static float rf_overlay_menu_y(Rectangle button, float height, float top, float bottom) {
+    float below = button.y + button.height;
+    if (below + height <= bottom) return below;
+    if (button.y - height >= top) return button.y - height;
+    return bottom - height;
+}
+
 static void render_vhs_decoder_overlay(video_panel_state_t *panel, gui_app_t *app, Rectangle bounds) {
     if (!panel || !app) return;
     vhs_fm_decoder_t *decoder = &panel->vhs_fm.decoder;
@@ -5701,52 +10004,64 @@ static void render_vhs_decoder_overlay(video_panel_state_t *panel, gui_app_t *ap
     if (panel->chrome.controls_hidden) return;
 
     decoder->overlay.tape_rect = decoder->overlay.beta_preset_rect = (Rectangle){0};
-    for (int i = 0; i < 2; ++i) decoder->overlay.tape_opts_rect[i] = (Rectangle){0};
+    for (int i = 0; i < GUI_RF_FAMILY_COUNT; ++i) decoder->overlay.tape_opts_rect[i] = (Rectangle){0};
+    decoder->overlay.vhs_preset_rect = (Rectangle){0};
+    decoder->overlay.ld_audio_rect = (Rectangle){0};
     for (int i = 0; i < 3; ++i) decoder->overlay.stats_opts_rect[i] = (Rectangle){0};
     if (bounds.width <= 0 || bounds.height <= 0) {
         decoder->overlay.is_visible = false;
         return;
     }
 
-    // Text measurements return physical pixels; the panel bounds and every
-    // hit rect below are LOGICAL units (the UI render-scale transform
-    // scales rects while the font keeps its fixed physical size - the same
-    // contract as the waveform overlay group). Convert the measurements and
-    // the fixed pixel floors to logical so this overlay scales correctly at
-    // every UI zoom level (user report 2026-11-03: the new signal-generator
-    // controls did not scale with the UI zoom).
-    const float to_logical_w = 1.0f / gui_ui_get_scale_factor();
-    const float btn_h = 18.0f;
+    // Text measurements and rectangles use the same logical units.
+    // The panel renderer scales both the glyphs and the controls.
+    bool audio_only = gui_rf_profile_is_audio_only(gui_vhs_fm_get_profile(decoder));
+    const int rows = audio_only ? 6 : 8;   // picture layouts: + View (Frame / Split / Field)
+    const float pad_y = fminf(8.0f, bounds.height / 8.0f);
+    const float pane_top = bounds.y + pad_y;
+    const float pane_bottom = bounds.y + bounds.height - pad_y;
+    const float available = pane_bottom - pane_top;
+    // Keep all controls clickable when the pane is short. Use the normal
+    // button height and text size as long as reducing the gaps is enough.
+    const float btn_h = fminf(18.0f, available / rows);
+    const float row_gap = fminf(6.0f, fmaxf(0.0f, (available - rows * btn_h) / (rows - 1)));
+    const int font_size = (int)fminf(FONT_SIZE_DROPDOWN_OPT, floorf(btn_h - 2.0f));
+    if (font_size < 1) {
+        decoder->overlay.is_visible = false;
+        return;
+    }
     const char *label = "Decoder: RF Preview";
-    float text_w = (float)gui_text_measure(label, FONT_SIZE_DROPDOWN_OPT) * to_logical_w;
+    float text_w = (float)gui_text_measure(label, font_size);
     float btn_w = text_w + 16.0f;
-    if (btn_w < 128.0f * to_logical_w) btn_w = 128.0f * to_logical_w;
+    if (btn_w < 128.0f) btn_w = 128.0f;
 
     float x_right = bounds.x + bounds.width - 8.0f;
     float btn_x = x_right - btn_w;
-    float btn_y = bounds.y + 8.0f;
+    float btn_y = pane_top;
     decoder->overlay.button_rect = (Rectangle){btn_x, btn_y, btn_w, btn_h};
 
     DrawRectangleRounded(decoder->overlay.button_rect, 0.15f, 4, COLOR_BUTTON_HOVER);
     float text_x = btn_x + (btn_w - text_w) * 0.5f;
-    float text_y = btn_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) * 0.5f;
-    gui_text_draw(label, text_x, text_y, FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
-    float control_y = btn_y + btn_h + 6;
+    float text_y = btn_y + (btn_h - font_size) * 0.5f;
+    gui_text_draw(label, text_x, text_y, font_size, COLOR_TEXT);
+    float control_y = btn_y + btn_h + row_gap;
     // One compact control per row, ordered from recording format to options.
-    // Tape family is a real dropdown ("Format:") listing VHS / Betamax - the
-    // cycle button was easy to overshoot (user request 2026-11-03).
-    const char *tape_label = decoder->overlay.selected_tape == 1 ? "Format: Betamax" : "Format: VHS";
-    float tape_w = (float)gui_text_measure(tape_label, FONT_SIZE_DROPDOWN_OPT) * to_logical_w + 24;
+    static const char *const family_names[GUI_RF_FAMILY_COUNT] = { "VHS", "Betamax", "LaserDisc" };
+    gui_rf_family_t family = decoder->overlay.selected_tape;
+    bool beta = family == GUI_RF_FAMILY_BETAMAX;
+    char tape_label[32];
+    snprintf(tape_label, sizeof(tape_label), "Format: %s", family_names[family]);
+    float tape_w = (float)gui_text_measure(tape_label, font_size) + 24;
     float tape_y = control_y;
     decoder->overlay.tape_rect = (Rectangle){x_right - tape_w, tape_y, tape_w, btn_h};
     Color tape_bg = decoder->overlay.tape_dropdown_open ? COLOR_BUTTON_HOVER : COLOR_BUTTON;
     DrawRectangleRounded(decoder->overlay.tape_rect, 0.15f, 4, tape_bg);
     gui_text_draw(tape_label, decoder->overlay.tape_rect.x + 8,
-                  tape_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) * 0.5f,
-                  FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
+                  tape_y + (btn_h - font_size) * 0.5f,
+                  font_size, COLOR_TEXT);
     // Dropdown arrow
     {
-        float arrow_size = 5.0f;
+        float arrow_size = fminf(5.0f, btn_h - 2.0f);
         float arrow_x = decoder->overlay.tape_rect.x + tape_w - 14.0f;
         float arrow_cy = tape_y + btn_h * 0.5f;
         if (decoder->overlay.tape_dropdown_open) {
@@ -5764,62 +10079,101 @@ static void render_vhs_decoder_overlay(video_panel_state_t *panel, gui_app_t *ap
     // NOTE: the Format dropdown OPTIONS are drawn at the very END of this
     // function (after every other control). Immediate-mode drawing means
     // anything drawn later paints over them - rendering the popup inline
-    // here let the System/Preset/Frame/Budget/OSD rows below overwrite
+    // here let the lower control rows overwrite
     // the options (user report 2026-11-03: "dropdown is broken (not
     // overlaying)").
-    control_y += btn_h + 6;
-    // TV system cycles PAL -> NTSC -> SECAM -> MESECAM. MESECAM is a
+    control_y += btn_h + row_gap;
+    if (family != GUI_RF_FAMILY_LASERDISC) {
+        char preset_label[40];
+        snprintf(preset_label, sizeof(preset_label), "Preset: %s", beta
+            ? gui_vhs_fm_get_beta_preset_name(decoder) : gui_vhs_fm_get_vhs_preset_name(decoder));
+        float preset_w = (float)gui_text_measure(preset_label, font_size) + 16;
+        Rectangle *preset_rect = beta
+            ? &decoder->overlay.beta_preset_rect : &decoder->overlay.vhs_preset_rect;
+        *preset_rect = (Rectangle){x_right - preset_w, control_y, preset_w, btn_h};
+        DrawRectangleRounded(*preset_rect, 0.15f, 4, COLOR_BUTTON_HOVER);
+        gui_text_draw(preset_label, preset_rect->x + 8,
+                      control_y + (btn_h - font_size) * 0.5f,
+                      font_size, COLOR_TEXT);
+        control_y += btn_h + row_gap;
+    }
+    // VHS cycles PAL -> NTSC -> SECAM -> MESECAM. MESECAM is a
     // first-class system (VHS SECAM tapes are MESECAM color-under);
     // native SECAM covers 2" quad / 1" Type-C sources. The old dedicated
     // MESECAM toggle was removed (user request 2026-11-03).
-    const char *format_label = decoder->overlay.selected_tape ? "NTSC (fixed)"
-        : decoder->overlay.selected_system == 3 ? "System: MESECAM"
-        : decoder->overlay.selected_system == 2 ? "System: SECAM"
-        : decoder->overlay.selected_system == 1 ? "System: NTSC" : "System: PAL";
-    float fmt_w = (float)gui_text_measure(format_label, FONT_SIZE_DROPDOWN_OPT) * to_logical_w + 16;
+    int system = decoder->overlay.selected_system;
+    if (audio_only && system != 1) system = 0;
+    const char *format_label = beta ? "NTSC (fixed)"
+        : system == 3 ? "System: MESECAM"
+        : system == 2 ? "System: SECAM"
+        : system == 1 ? "System: NTSC" : "System: PAL";
+    float fmt_w = (float)gui_text_measure(format_label, font_size) + 16;
     decoder->overlay.format_rect = (Rectangle){x_right - fmt_w, control_y, fmt_w, btn_h};
     DrawRectangleRounded(decoder->overlay.format_rect, 0.15f, 4, COLOR_BUTTON_HOVER);
-    text_y = control_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) * 0.5f;
+    text_y = control_y + (btn_h - font_size) * 0.5f;
     gui_text_draw(format_label, decoder->overlay.format_rect.x + 8, text_y,
-                   FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
-    control_y += btn_h + 6;
-    if (decoder->overlay.selected_tape) {
-        char preset_label[40];
-        snprintf(preset_label, sizeof(preset_label), "Preset: %s", gui_vhs_fm_get_beta_preset_name(decoder));
-        float preset_w = (float)gui_text_measure(preset_label, FONT_SIZE_DROPDOWN_OPT) * to_logical_w + 16;
-        decoder->overlay.beta_preset_rect =
-            (Rectangle){x_right - preset_w, control_y, preset_w, btn_h};
-        DrawRectangleRounded(decoder->overlay.beta_preset_rect, 0.15f, 4, COLOR_BUTTON_HOVER);
-        gui_text_draw(preset_label, decoder->overlay.beta_preset_rect.x + 8,
-                      control_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) * 0.5f,
-                      FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
-        control_y += btn_h + 6;
+                   font_size, COLOR_TEXT);
+    control_y += btn_h + row_gap;
+    if (family == GUI_RF_FAMILY_LASERDISC) {
+        bool other=decoder->worker && s_rf_audio_source && decoder->worker!=s_rf_audio_source;
+        const char *audio_label=other ? "Audio: Other panel" :
+            decoder->overlay.ld_audio==GUI_RF_LD_AUDIO_DIGITAL ? "Audio: Digital PCM" :
+            decoder->overlay.ld_audio==GUI_RF_LD_AUDIO_DTS ? "Audio: DTS" :
+            decoder->overlay.ld_audio==GUI_RF_LD_AUDIO_AC3 &&
+                gui_vhs_fm_get_profile(decoder)==GUI_RF_PROFILE_NTSC_LASERDISC
+                ? "Audio: AC-3 RF" : "Audio: Analog FM";
+        float audio_w=(float)gui_text_measure(audio_label,font_size)+16;
+        Rectangle audio_rect={x_right-audio_w,control_y,audio_w,btn_h};
+        if (!other) decoder->overlay.ld_audio_rect=audio_rect;
+        DrawRectangleRounded(audio_rect,.15f,4,COLOR_BUTTON_HOVER);
+        gui_text_draw(audio_label,audio_rect.x+8,
+                      control_y+(btn_h-font_size)*.5f,font_size,COLOR_TEXT);
+        control_y+=btn_h+row_gap;
     }
     // Frame display mode toggle (Active / Full): Full widens the horizontal
     // decode window to the whole line so VBI + sync tip + colour burst render
     // with decoded chroma instead of only the active picture area.
-    const char *frame_label = decoder->overlay.frame_mode == 1 ? "Frame: Full" : "Frame: Active";
-    float frame_w = (float)gui_text_measure(frame_label, FONT_SIZE_DROPDOWN_OPT) * to_logical_w + 24;
-    if (frame_w < 118.0f * to_logical_w) frame_w = 118.0f * to_logical_w;
-    decoder->overlay.frame_rect =
-        (Rectangle){x_right - frame_w, control_y, frame_w, btn_h};
-    DrawRectangleRounded(decoder->overlay.frame_rect, 0.15f, 4, COLOR_BUTTON_HOVER);
-    {
-        text_y = control_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) * 0.5f;
-        float fw = (float)gui_text_measure(frame_label, FONT_SIZE_DROPDOWN_OPT) * to_logical_w;
+    decoder->overlay.frame_rect = (Rectangle){0};
+    if (!audio_only) {
+        const char *frame_label = decoder->overlay.frame_mode == 1 ? "Frame: Full" : "Frame: Active";
+        float frame_w = (float)gui_text_measure(frame_label, font_size) + 24;
+        if (frame_w < 118.0f) frame_w = 118.0f;
+        decoder->overlay.frame_rect = (Rectangle){x_right - frame_w, control_y, frame_w, btn_h};
+        DrawRectangleRounded(decoder->overlay.frame_rect, 0.15f, 4, COLOR_BUTTON_HOVER);
+        text_y = control_y + (btn_h - font_size) * 0.5f;
+        float fw = (float)gui_text_measure(frame_label, font_size);
         gui_text_draw(frame_label,
                       decoder->overlay.frame_rect.x + (frame_w - fw) * 0.5f,
-                      text_y, FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
+                      text_y, font_size, COLOR_TEXT);
+        control_y += btn_h + row_gap;
     }
-    control_y += btn_h + 6;
+    // Field view (Frame / Split / Field), as the CVBS decoders: its own row
+    // under Frame in the control column (harrypm 2026-11-19). The row budget
+    // above counts it, so short panes still fit (gui_rf_routes_test).
+    decoder->overlay.fields_rect = (Rectangle){0};
+    if (!audio_only) {
+        static const char *const fv_labels[3] = {"View: Frame", "View: Split", "View: Field"};
+        int fv = decoder->overlay.field_view;
+        if (fv < 0 || fv > 2) fv = 0;
+        float fv_w = (float)gui_text_measure(fv_labels[fv], font_size) + 24;
+        if (fv_w < 118.0f) fv_w = 118.0f;
+        const float fv_y = control_y;
+        decoder->overlay.fields_rect = (Rectangle){x_right - fv_w, fv_y, fv_w, btn_h};
+        DrawRectangleRounded(decoder->overlay.fields_rect, 0.15f, 4,
+                             fv ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON_HOVER);
+        float tw = (float)gui_text_measure(fv_labels[fv], font_size);
+        gui_text_draw(fv_labels[fv], decoder->overlay.fields_rect.x + (fv_w - tw) * 0.5f,
+                      fv_y + (btn_h - font_size) * 0.5f, font_size, COLOR_TEXT);
+        control_y += btn_h + row_gap;
+    }
     int budget=vhs_budget_clamp(app->settings.rf_preview_budget_percent);
-    char budget_label[40]; snprintf(budget_label,sizeof(budget_label),"Budget: %.2f core (shared)",budget/100.0);
-    float budget_w=(float)gui_text_measure(budget_label,FONT_SIZE_DROPDOWN_OPT)*to_logical_w+16;
+    char budget_label[40]; snprintf(budget_label,sizeof(budget_label),"Cores : %.2f",budget/100.0);
+    float budget_w=(float)gui_text_measure(budget_label,font_size)+16;
     decoder->overlay.budget_rect=(Rectangle){x_right-budget_w,control_y,budget_w,btn_h};
     DrawRectangleRounded(decoder->overlay.budget_rect,0.15f,4,COLOR_BUTTON_HOVER);
-    gui_text_draw(budget_label,decoder->overlay.budget_rect.x+8,control_y+(btn_h-FONT_SIZE_DROPDOWN_OPT)*.5f,
-                  FONT_SIZE_DROPDOWN_OPT,COLOR_TEXT);
-    control_y += btn_h + 6;
+    gui_text_draw(budget_label,decoder->overlay.budget_rect.x+8,control_y+(btn_h-font_size)*.5f,
+                  font_size,COLOR_TEXT);
+    control_y += btn_h + row_gap;
     // OSD view selector (All / Basic / Off) — a real dropdown so the OSD
     // readout is user-selectable. Renamed from "Stats:" to match the CVBS
     // decoder's OSD naming (user request 2026-11-03). Its popup follows
@@ -5829,8 +10183,8 @@ static void render_vhs_decoder_overlay(video_panel_state_t *panel, gui_app_t *ap
     if (stats_view < 0 || stats_view > 2) stats_view = 0;
     char stats_label[40];
     snprintf(stats_label, sizeof(stats_label), "OSD: %s", stats_names[stats_view]);
-    float stats_w = (float)gui_text_measure(stats_label, FONT_SIZE_DROPDOWN_OPT) * to_logical_w + 16;
-    if (stats_w < 96.0f * to_logical_w) stats_w = 96.0f * to_logical_w;
+    float stats_w = (float)gui_text_measure(stats_label, font_size) + 16;
+    if (stats_w < 96.0f) stats_w = 96.0f;
     decoder->overlay.stats_btn_rect =
         (Rectangle){x_right - stats_w, control_y, stats_w, btn_h};
     Color stats_bg = decoder->overlay.stats_dropdown_open ? COLOR_BUTTON_HOVER : COLOR_BUTTON;
@@ -5838,18 +10192,16 @@ static void render_vhs_decoder_overlay(video_panel_state_t *panel, gui_app_t *ap
     // No dropdown arrow: it overlapped the centered label; the open state
     // is already indicated by the button highlight (stats_bg) above.
     {
-        text_y = control_y + (btn_h - FONT_SIZE_DROPDOWN_OPT) * 0.5f;
-        float sw = (float)gui_text_measure(stats_label, FONT_SIZE_DROPDOWN_OPT) * to_logical_w;
+        text_y = control_y + (btn_h - font_size) * 0.5f;
+        float sw = (float)gui_text_measure(stats_label, font_size);
         gui_text_draw(stats_label,
                       decoder->overlay.stats_btn_rect.x + (stats_w - sw) * 0.5f,
-                      text_y, FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
+                      text_y, font_size, COLOR_TEXT);
     }
     // Keep the popup inside shorter panels; hit-testing gives it priority.
     if (decoder->overlay.stats_dropdown_open) {
-        float opt_h = 20.0f;
-        float menu_y = decoder->overlay.stats_btn_rect.y + btn_h;
-        if (menu_y + 3 * opt_h > bounds.y + bounds.height - 8)
-            menu_y = decoder->overlay.stats_btn_rect.y - 3 * opt_h;
+        const float opt_h = fminf(btn_h + 2.0f, available / 3);
+        float menu_y = rf_overlay_menu_y(decoder->overlay.stats_btn_rect, 3 * opt_h, pane_top, pane_bottom);
         for (int i = 0; i < 3; i++) {
             Rectangle opt = {
                 decoder->overlay.stats_btn_rect.x,
@@ -5862,54 +10214,54 @@ static void render_vhs_decoder_overlay(video_panel_state_t *panel, gui_app_t *ap
             bool hover = CheckCollisionPointRec(gui_ui_get_mouse_position(), opt);
             DrawRectangleRec(opt, gui_dropdown_option_color(selected, hover));
             const char *opt_lbl = stats_names[i];
-            float ow = (float)gui_text_measure(opt_lbl, FONT_SIZE_DROPDOWN_OPT) * to_logical_w;
+            float ow = (float)gui_text_measure(opt_lbl, font_size);
             gui_text_draw(opt_lbl,
                           opt.x + (opt.width - ow) * 0.5f,
-                          opt.y + (opt_h - FONT_SIZE_DROPDOWN_OPT) * 0.5f,
-                          FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
+                          opt.y + (opt_h - font_size) * 0.5f,
+                          font_size, COLOR_TEXT);
         }
     }
 
-    // Format (tape family) dropdown options - drawn LAST so no later
+    // Format dropdown options - drawn LAST so no later
     // control can overdraw the popup (see the note at the Format button).
-    // VHS / Betamax, clamped inside the panel like the stats popup.
     if (decoder->overlay.tape_dropdown_open) {
-        const float opt_h = 20.0f;
-        const char *tape_opts[2] = { "VHS", "Betamax" };
-        float menu_y = decoder->overlay.tape_rect.y + btn_h;
-        if (menu_y + 2 * opt_h > bounds.y + bounds.height - 8)
-            menu_y = decoder->overlay.tape_rect.y - 2 * opt_h;
-        for (int i = 0; i < 2; i++) {
+        const float opt_h = fminf(btn_h + 2.0f, available / GUI_RF_FAMILY_COUNT);
+        float menu_y = rf_overlay_menu_y(decoder->overlay.tape_rect,
+                                        GUI_RF_FAMILY_COUNT * opt_h, pane_top, pane_bottom);
+        for (gui_rf_family_t i = GUI_RF_FAMILY_VHS; i < GUI_RF_FAMILY_COUNT; ++i) {
             Rectangle opt = { decoder->overlay.tape_rect.x,
                              menu_y + (float)i * opt_h,
                              decoder->overlay.tape_rect.width, opt_h };
             decoder->overlay.tape_opts_rect[i] = opt;
-            bool selected = (decoder->overlay.selected_tape == i);
+            bool selected = (family == i);
             bool hover = CheckCollisionPointRec(gui_ui_get_mouse_position(), opt);
             DrawRectangleRec(opt, gui_dropdown_option_color(selected, hover));
-            float ow = (float)gui_text_measure(tape_opts[i], FONT_SIZE_DROPDOWN_OPT) * to_logical_w;
-            gui_text_draw(tape_opts[i],
+            float ow = (float)gui_text_measure(family_names[i], font_size);
+            gui_text_draw(family_names[i],
                           opt.x + (opt.width - ow) * 0.5f,
-                          opt.y + (opt_h - FONT_SIZE_DROPDOWN_OPT) * 0.5f,
-                          FONT_SIZE_DROPDOWN_OPT, COLOR_TEXT);
+                          opt.y + (opt_h - font_size) * 0.5f,
+                          font_size, COLOR_TEXT);
         }
     }
 }
 
 static void cvbs_vtable_render(void *state, gui_app_t *app, int channel,
                                 Rectangle bounds, Color channel_color) {
-    (void)app;
-    (void)channel;
     (void)channel_color;
 
     video_panel_state_t *panel = (video_panel_state_t *)state;
     if (!panel) return;
 
-    // Keep all decoders updated while preserving independent state.
-    gui_cvbs_swap_buffers(&panel->cvbs.decoder);
-    gui_cvbs_swap_buffers(&panel->tape_decode.decoder);
+    // Keep all decoders updated while preserving independent state. A
+    // playback step-back lead-in is decoded but not shown: the previous
+    // picture stays until the step lands (gui_playback_display_hold_channel).
+    const bool hold = app && gui_playback_display_hold_channel(app, channel);
+    if (!hold) {
+        gui_cvbs_swap_buffers(&panel->cvbs.decoder);
+        gui_cvbs_swap_buffers(&panel->tape_decode.decoder);
+    }
     atomic_store(&panel->vhs_fm.decoder.input_supported,atomic_load(&app->rf_preview_input_supported));
-    gui_vhs_fm_swap_buffers(&panel->vhs_fm.decoder);
+    if (!hold) gui_vhs_fm_swap_buffers(&panel->vhs_fm.decoder);
 
     if (panel->active_plugin == VIDEO_PLUGIN_VHS_FM) {
         gui_vhs_fm_render_frame(&panel->vhs_fm.decoder, bounds.x, bounds.y,
@@ -5919,6 +10271,15 @@ static void cvbs_vtable_render(void *state, gui_app_t *app, int channel,
     }
 
     cvbs_decoder_t *decoder = video_panel_active_decoder(panel);
+    // 50 Ω mode only on a DdD source; a mode left on (e.g. the device or
+    // file changed) is switched off, not left running hidden.
+    const bool allow_50ohm = app && s_ddd_query && s_ddd_query(app, channel);
+    if (decoder && !allow_50ohm && decoder->receiver) {
+        while (atomic_flag_test_and_set(&app->panel_config_lock)) thrd_sleep_ms(1);
+        cvbs_receiver_t *retired = cvbs_switch_receiver(decoder, NULL);
+        atomic_flag_clear(&app->panel_config_lock);
+        cvbs_receiver_destroy(retired);
+    }
     if (!decoder) {
         const char *msg = "Video Decoder Not Available";
         int w = MeasureText(msg, 12);
@@ -5936,13 +10297,31 @@ static void cvbs_vtable_render(void *state, gui_app_t *app, int channel,
         // No controls rendered this frame: keep click gating consistent.
         decoder->overlay.is_visible = false;
     } else {
-        render_cvbs_system_overlay(decoder, bounds.x, bounds.y, bounds.width);
+        render_cvbs_system_overlay(decoder, bounds.x, bounds.y, bounds.width, allow_50ohm);
     }
+}
+
+void gui_cvbs_set_ddd_query(bool (*query)(gui_app_t *app, int channel)) {
+    s_ddd_query = query;
 }
 
 //-----------------------------------------------------------------------------
 // Interaction Functions
 //-----------------------------------------------------------------------------
+
+static gui_rf_ld_audio_t vhs_next_ld_audio(gui_rf_ld_audio_t mode, bool ntsc) {
+    switch (mode) {
+        case GUI_RF_LD_AUDIO_DIGITAL:
+            if (gui_rf_preview_worker_ld_dts_available()) return GUI_RF_LD_AUDIO_DTS;
+            /* fall through */
+        case GUI_RF_LD_AUDIO_DTS:
+            return ntsc ? GUI_RF_LD_AUDIO_AC3 : GUI_RF_LD_AUDIO_ANALOG;
+        case GUI_RF_LD_AUDIO_AC3:
+            return ntsc ? GUI_RF_LD_AUDIO_ANALOG : GUI_RF_LD_AUDIO_DIGITAL;
+        default:
+            return GUI_RF_LD_AUDIO_DIGITAL;
+    }
+}
 
 static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
                                       Vector2 mouse_pos, Rectangle bounds) {
@@ -5974,23 +10353,14 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
             vhs->overlay.stats_dropdown_open = false;
             return true;
         }
-        // Control clicks first (only while the controls are shown) so a
-        // double-click ON a control never toggles the chrome.
-        if (chrome_visible && CheckCollisionPointRec(mouse_pos, vhs->overlay.button_rect)) {
-            panel->chrome.last_click_ms = 0;
-            video_panel_activate_plugin(panel, video_panel_next_plugin(panel->active_plugin));
-            return true;
-        }
-
-        // Format (tape family) dropdown: the open popup owns clicks,
-        // including when it opens above the button (stats pattern).
+        // The open Format popup owns clicks, including when it overlaps controls.
         if (chrome_visible && vhs->overlay.tape_dropdown_open) {
             panel->chrome.last_click_ms = 0;
-            for (int i = 0; i < 2; i++) {
+            for (gui_rf_family_t i = GUI_RF_FAMILY_VHS; i < GUI_RF_FAMILY_COUNT; ++i) {
                 if (CheckCollisionPointRec(mouse_pos, vhs->overlay.tape_opts_rect[i])) {
                     if (i != vhs->overlay.selected_tape) {
                         vhs->overlay.selected_tape = i;
-                        if (i) gui_vhs_fm_set_format(vhs, 1);
+                        gui_vhs_fm_set_format(vhs, vhs->overlay.selected_system);
                     }
                     vhs->overlay.tape_dropdown_open = false;
                     return true;
@@ -6000,15 +10370,41 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
             vhs->overlay.tape_dropdown_open = false;
             return true;
         }
+        // Control clicks first (only while the controls are shown) so a
+        // double-click ON a control never toggles the chrome.
+        if (chrome_visible && CheckCollisionPointRec(mouse_pos, vhs->overlay.button_rect)) {
+            panel->chrome.last_click_ms = 0;
+            video_panel_activate_plugin(panel, video_panel_next_plugin(panel->active_plugin));
+            return true;
+        }
         if (chrome_visible && CheckCollisionPointRec(mouse_pos,vhs->overlay.tape_rect)) {
             panel->chrome.last_click_ms=0;
             vhs->overlay.tape_dropdown_open = !vhs->overlay.tape_dropdown_open;
             return true;
         }
-        if (chrome_visible && vhs->overlay.selected_tape &&
+        if (chrome_visible && vhs->overlay.selected_tape == GUI_RF_FAMILY_BETAMAX &&
             CheckCollisionPointRec(mouse_pos,vhs->overlay.beta_preset_rect)) {
             panel->chrome.last_click_ms=0;
             gui_vhs_fm_set_beta_preset(vhs, (vhs->overlay.beta_preset + 1) % GUI_BETA_PRESET_COUNT);
+            return true;
+        }
+        if (chrome_visible && vhs->overlay.selected_tape == GUI_RF_FAMILY_VHS &&
+            CheckCollisionPointRec(mouse_pos,vhs->overlay.vhs_preset_rect)) {
+            panel->chrome.last_click_ms=0;
+            gui_vhs_fm_set_vhs_preset(vhs, (vhs->overlay.vhs_preset + 1) % GUI_VHS_PRESET_COUNT);
+            return true;
+        }
+        if (chrome_visible && vhs->overlay.selected_tape==GUI_RF_FAMILY_LASERDISC &&
+            CheckCollisionPointRec(mouse_pos,vhs->overlay.ld_audio_rect)) {
+            panel->chrome.last_click_ms=0;
+            bool ntsc = gui_vhs_fm_get_profile(vhs) == GUI_RF_PROFILE_NTSC_LASERDISC;
+            vhs->overlay.ld_audio = vhs_next_ld_audio(vhs->overlay.ld_audio, ntsc);
+            if (vhs->worker && vhs->worker==s_rf_audio_source) {
+                for (int i=0; i<4; ++i)
+                    if (s_rf_bindings[i] && s_rf_bindings[i]->worker==vhs->worker)
+                        s_rf_bindings[i]->overlay.ld_audio=vhs->overlay.ld_audio;
+            }
+            gui_video_update_rf_routes(app);
             return true;
         }
         if (chrome_visible && CheckCollisionPointRec(mouse_pos,vhs->overlay.budget_rect)) {
@@ -6019,9 +10415,7 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
         }
         if (chrome_visible && CheckCollisionPointRec(mouse_pos, vhs->overlay.format_rect)) {
             panel->chrome.last_click_ms = 0;
-            // PAL -> NTSC -> SECAM -> MESECAM (MESECAM is a first-class TV
-            // system for VHS RF; native SECAM covers quad/Type-C sources).
-            gui_vhs_fm_set_format(vhs, (vhs->overlay.selected_system + 1) % 4);
+            gui_vhs_fm_cycle_system(vhs);
             return true;
         }
         if (chrome_visible && CheckCollisionPointRec(mouse_pos, vhs->overlay.stats_btn_rect)) {
@@ -6034,6 +10428,12 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
         if (chrome_visible && CheckCollisionPointRec(mouse_pos, vhs->overlay.frame_rect)) {
             panel->chrome.last_click_ms = 0;
             gui_vhs_fm_set_frame_mode(vhs, vhs->overlay.frame_mode == 1 ? 0 : 1);
+            return true;
+        }
+        if (chrome_visible && CheckCollisionPointRec(mouse_pos, vhs->overlay.fields_rect)) {
+            panel->chrome.last_click_ms = 0;
+            vhs->overlay.field_view = (vhs->overlay.field_view + 1) % 3;
+            vhs->texture_dirty = true;   // re-upload the current frame in the new row order
             return true;
         }
 
@@ -6059,6 +10459,44 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
     // guards skip all control checks and the click falls through to the
     // shared double-click restore at the bottom.
     bool chrome_visible = decoder->overlay.is_visible && !panel->chrome.controls_hidden;
+    // System dropdown options (0=PAL, 1=NTSC, 2=SECAM - the same value
+    // space as gui_cvbs_set_format and the tape format selector). Checked
+    // FIRST: System is the top control, so its open list lies over the
+    // buttons below it and must own clicks there (harrypm 2026-11-19).
+    if (chrome_visible && decoder->overlay.system_dropdown_open) {
+        int option_count = cvbs_system_option_count(decoder);
+        for (int i = 0; i < option_count; i++) {
+            if (CheckCollisionPointRec(mouse_pos, decoder->overlay.system_options_rect[i])) {
+                panel->chrome.last_click_ms = 0;
+                while (atomic_flag_test_and_set(&app->panel_config_lock)) thrd_sleep_ms(1);
+                decoder->overlay.selected_system = i;
+                if (tape_ui) {
+                    // Keep the tape format selector in sync (identical value
+                    // space); apply_runtime_args re-derives everything.
+                    decoder->overlay.selected_tape_format = i;
+                    video_tape_apply_runtime_args(tape_plugin, "overlay_system_click");
+                } else {
+                    gui_cvbs_set_format(decoder, i);
+                    // Persist the user's pick BOTH ways: the app setting
+                    // (the budget button's pattern - the exit-time save
+                    // writes it, and the next launch's panels start in this
+                    // system) and the live session default (so a panel
+                    // re-created mid-session - e.g. a genuinely fresh view
+                    // state after a cache eviction - also starts in it).
+                    if (app) app->settings.video_system = i;
+                    gui_cvbs_set_default_system(i);
+                }
+                atomic_flag_clear(&app->panel_config_lock);
+                decoder->overlay.system_dropdown_open = false;
+                return true;
+            }
+        }
+        // Click outside the list closes it (the System button's own
+        // toggle below handles a click on the button).
+        if (!CheckCollisionPointRec(mouse_pos, decoder->overlay.system_btn_rect))
+            decoder->overlay.system_dropdown_open = false;
+    }
+
     // Decoder button: cycle between independent plugin decoders.
     if (chrome_visible && CheckCollisionPointRec(mouse_pos, decoder->overlay.decoder_btn_rect)) {
         panel->chrome.last_click_ms = 0;
@@ -6201,6 +10639,32 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
         return true;
     }
 
+    if (chrome_visible && !tape_ui &&
+        CheckCollisionPointRec(mouse_pos, decoder->overlay.receiver_btn_rect)) {
+        panel->chrome.last_click_ms = 0;
+        video_panel_close_all_dropdowns(panel);
+        bool enable = decoder->receiver == NULL;
+        cvbs_receiver_t *replacement = enable ? cvbs_receiver_create() : NULL;
+        if (enable && !replacement) return true;
+        // Only swap decoder state under the panel lock. A retiring worker
+        // may still be sorting a window, so join it after releasing the lock.
+        while (atomic_flag_test_and_set(&app->panel_config_lock)) thrd_sleep_ms(1);
+        cvbs_receiver_t *retired = cvbs_switch_receiver(decoder, replacement);
+        atomic_flag_clear(&app->panel_config_lock);
+        cvbs_receiver_destroy(retired);
+        return true;
+    }
+
+    // Field view button: cycle Frame -> Split -> Field
+    if (chrome_visible && CheckCollisionPointRec(mouse_pos, decoder->overlay.fields_btn_rect)) {
+        panel->chrome.last_click_ms = 0;
+        decoder->overlay.system_dropdown_open = false;
+        decoder->overlay.tape_dropdown_open = false;
+        decoder->overlay.tape_format_dropdown_open = false;
+        decoder->field_view = (decoder->field_view + 1) % 3;
+        return true;
+    }
+
     // Levels mode button: toggle Auto <-> Fixed
     if (chrome_visible && CheckCollisionPointRec(mouse_pos, decoder->overlay.level_btn_rect)) {
         panel->chrome.last_click_ms = 0;
@@ -6210,10 +10674,12 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
         const char *source = tape_ui
                              ? "overlay_tape_level_click"
                              : "overlay_level_click";
+        while (atomic_flag_test_and_set(&app->panel_config_lock)) thrd_sleep_ms(1);
         cvbs_decoder_cycle_level_mode(decoder, source);
         if (tape_ui) {
             video_tape_apply_runtime_args(tape_plugin, source);
         }
+        atomic_flag_clear(&app->panel_config_lock);
         return true;
     }
 
@@ -6239,38 +10705,6 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
         return true;
     }
 
-    // System dropdown options (0=PAL, 1=NTSC, 2=SECAM - the same value
-    // space as gui_cvbs_set_format and the tape format selector)
-    if (chrome_visible && decoder->overlay.system_dropdown_open) {
-        int sys_values[] = {0, 1, 2};
-        for (int i = 0; i < 3; i++) {
-            if (CheckCollisionPointRec(mouse_pos, decoder->overlay.system_options_rect[i])) {
-                panel->chrome.last_click_ms = 0;
-                decoder->overlay.selected_system = sys_values[i];
-                if (tape_ui) {
-                    // Keep the tape format selector in sync (identical value
-                    // space); apply_runtime_args re-derives everything.
-                    decoder->overlay.selected_tape_format = sys_values[i];
-                    video_tape_apply_runtime_args(tape_plugin, "overlay_system_click");
-                } else {
-                    gui_cvbs_set_format(decoder, sys_values[i]);
-                    // Persist the user's pick BOTH ways: the app setting
-                    // (the budget button's pattern - the exit-time save
-                    // writes it, and the next launch's panels start in this
-                    // system) and the live session default (so a panel
-                    // re-created mid-session - e.g. a genuinely fresh view
-                    // state after a cache eviction - also starts in it).
-                    if (app) app->settings.video_system = sys_values[i];
-                    gui_cvbs_set_default_system(sys_values[i]);
-                }
-                decoder->overlay.system_dropdown_open = false;
-                return true;
-            }
-        }
-        // Click outside dropdown closes it
-        decoder->overlay.system_dropdown_open = false;
-    }
-
     // Double-click anywhere else on the panel toggles ALL overlay chrome
     // (buttons + OSD text) for a clean video preview — and restores it while
     // hidden, since the control checks above are skipped when hidden.
@@ -6281,7 +10715,14 @@ static bool cvbs_vtable_handle_click(void *state, gui_app_t *app, int channel,
 // Vtable Definition
 //-----------------------------------------------------------------------------
 
+// Double-click chrome-hide state, for the grid's pop-out button.
+static bool cvbs_vtable_chrome_hidden(void *state) {
+    const video_panel_state_t *p = (const video_panel_state_t *)state;
+    return p && p->chrome.controls_hidden;
+}
+
 static const panel_vtable_t s_cvbs_vtable = {
+    .chrome_hidden = cvbs_vtable_chrome_hidden,
     .name = "Video",
 
     // Lifecycle
@@ -6312,7 +10753,7 @@ static const panel_vtable_t s_cvbs_vtable = {
 // Switch EVERY Video panel's decoder previews to the Test Gen system
 // (0=PAL, 1=NTSC, 2=SECAM, 3=MESECAM): the CVBS composite decoder, the
 // Tape Decode plugin (same value space; MESECAM maps to SECAM there) and
-// the VHS FM RF preview profile (with worker rebinding; MESECAM takes the
+// the tape RF preview profile (with worker rebinding; MESECAM takes the
 // MESECAM_VHS profile). Called from the Gen box on the waveform panel
 // (UI thread) after it updates settings.video_system. The user can
 // override any panel manually at any time (the panel selectors keep
@@ -6320,6 +10761,10 @@ static const panel_vtable_t s_cvbs_vtable = {
 // generator mode when the signal changes, allow user override once
 // flipped". Also makes newly created panels start in the generator's
 // system.
+// Registered by the feed-driven panels (composite vectorscope, waveform
+// monitor): runtime hooks so the decoder core never links their render code.
+static void (*s_feed_follow[PANEL_VIEW_COUNT])(void *state, int system_select);
+
 void gui_video_follow_generator_system(gui_app_t *app, int system) {
     // 0..3 (3=MESECAM, RF-only: composite decodes SECAM). The old <= 2
     // guard silently dropped the MESECAM Gen step so the FM decoder never
@@ -6338,13 +10783,18 @@ void gui_video_follow_generator_system(gui_app_t *app, int system) {
             if (slot == 1 && !cfg->split) continue;
             panel_view_type_t view = slot ? cfg->right_view : cfg->left_view;
             void *state = slot ? cfg->right_state : cfg->left_state;
+            /* MESECAM (3) is RF-only - the composite side decodes SECAM. */
+            int composite_system = (system == 3) ? 2 : system;
+            if ((unsigned)view < PANEL_VIEW_COUNT && s_feed_follow[view] && state) {
+                /* Feed-driven panels (vectorscope, waveform monitor):
+                 * applied on their decode thread. */
+                s_feed_follow[view](state, composite_system);
+                continue;
+            }
             if (view != PANEL_VIEW_CVBS || !state) continue;
             video_panel_state_t *panel = (video_panel_state_t *)state;
 
-            /* CVBS composite decoder: mirror the System dropdown action.
-             * MESECAM (3) is RF-only - the composite side decodes SECAM. */
-            int composite_system = (system == 3) ? 2 : system;
-            panel->cvbs.decoder.overlay.selected_system = composite_system;
+            /* CVBS composite decoder: mirror the System dropdown action. */
             gui_cvbs_set_format(&panel->cvbs.decoder, composite_system);
 
             /* Tape Decode plugin: same value space + runtime args. */
@@ -6353,10 +10803,10 @@ void gui_video_follow_generator_system(gui_app_t *app, int system) {
             video_tape_apply_runtime_args(&panel->tape_decode,
                                           "generator_follow");
 
-            /* VHS FM RF preview: follows the system (3 = MESECAM profile)
-             * while the tape family allows it (Betamax stays NTSC). */
+            /* The generator drives tape RF. Keep the selected LaserDisc system. */
             int profile_before = (int)gui_vhs_fm_get_profile(&panel->vhs_fm.decoder);
-            gui_vhs_fm_set_format(&panel->vhs_fm.decoder, system);
+            if (panel->vhs_fm.decoder.overlay.selected_tape != GUI_RF_FAMILY_LASERDISC)
+                gui_vhs_fm_set_format(&panel->vhs_fm.decoder, system);
             int profile_after = (int)gui_vhs_fm_get_profile(&panel->vhs_fm.decoder);
             TraceLog(LOG_INFO,
                      "GEN FOLLOW: ch=%d slot=%d system=%d rf_profile %d -> %d",
@@ -6378,10 +10828,67 @@ void gui_video_follow_generator_system(gui_app_t *app, int system) {
 }
 
 //-----------------------------------------------------------------------------
+// Composite feed: the CVBS plugin's exact decode pipeline (fixed-rate soxr
+// resampler + decoder) for panels that need a locked composite decode
+// without the Video panel (the composite vectorscope).
+//-----------------------------------------------------------------------------
+
+struct gui_cvbs_feed {
+    video_cvbs_plugin_t plugin;
+};
+
+void gui_cvbs_set_vectorscope_follow(void (*follow)(void *state, int system_select)) {
+    s_feed_follow[PANEL_VIEW_VECTORSCOPE] = follow;
+}
+
+void gui_cvbs_set_feed_follow(panel_view_type_t view,
+                              void (*follow)(void *state, int system_select)) {
+    if ((unsigned)view < PANEL_VIEW_COUNT && view != PANEL_VIEW_CVBS) s_feed_follow[view] = follow;
+}
+
+gui_cvbs_feed_t *gui_cvbs_feed_create(void) {
+    gui_cvbs_feed_t *feed = (gui_cvbs_feed_t *)calloc(1, sizeof(*feed));
+    if (!feed) return NULL;
+    if (!video_cvbs_plugin_init(&feed->plugin)) {
+        free(feed);
+        return NULL;
+    }
+    return feed;
+}
+
+void gui_cvbs_feed_destroy(gui_cvbs_feed_t *feed) {
+    if (!feed) return;
+#if LIBSOXR_ENABLED
+    if (feed->plugin.resample) soxr_delete(feed->plugin.resample);
+    free(feed->plugin.resample_scratch);
+    free(feed->plugin.resample_f32);
+#endif
+    gui_cvbs_cleanup(&feed->plugin.decoder);
+    free(feed);
+}
+
+void gui_cvbs_feed_process(gui_cvbs_feed_t *feed, const int16_t *samples,
+                           size_t count, uint32_t sample_rate) {
+    if (feed) video_cvbs_plugin_process(&feed->plugin, samples, count, sample_rate);
+}
+
+cvbs_decoder_t *gui_cvbs_feed_decoder(gui_cvbs_feed_t *feed) {
+    return feed ? &feed->plugin.decoder : NULL;
+}
+
+void gui_cvbs_feed_set_pixels(gui_cvbs_feed_t *feed, bool wanted) {
+    if (feed) feed->plugin.decoder.pixels_wanted = wanted;
+}
+
+void gui_cvbs_feed_set_system(gui_cvbs_feed_t *feed, int system_select) {
+    if (!feed) return;
+    gui_cvbs_set_format(&feed->plugin.decoder, system_select);
+}
+
+//-----------------------------------------------------------------------------
 // Registration
 //-----------------------------------------------------------------------------
 
 void gui_cvbs_panel_register(void) {
     panel_register(PANEL_VIEW_CVBS, &s_cvbs_vtable);
 }
-
