@@ -79,8 +79,15 @@ Kept fork features (their conflicts resolve toward the fork, then re-check again
   the client record model (records locally; queued through
   `gui_app_service_local_record_request` because of the view swap), capture boundaries,
   `rf_stream_ended`, stream revocation, the monitor transport. Drop upstream's
-  `gui_net_tap_rf/audio` and its capture-tap pointer; `gui_net_end_capture` stays a no-op
-  until the fanout carries capture ids. Seams to re-check after resolving: a fork function
+  `gui_net_tap_rf/audio`, its capture-tap pointer and its fanout; the fork's
+  `gui_net_end_capture` ends the fork fanout's captures (`net_fanout_end_capture`) and the
+  `/rf` header and `/stats` carry the ids. Keep the GDH clean-end hunks in upstream's client
+  code: `client_capture_ended_cleanly` + `rf_capture_ended_clean` in the pump, the main-thread
+  handoff and `client_stop_ingest`, `!gui_net_client_capture_ended_clean(app)` in
+  `gui_record_check_source_tracking`, and `gui_net_note_failed_stop()` before
+  `gui_app_stop_capture` at `misrc_gui.c`'s dropout stop and device timeout (a clean server
+  stop is "Session complete" on the client, a server-side failure is not; guard "net capture
+  boundaries"). Seams to re-check after resolving: a fork function
   whose closing brace was the shared one (add it back), and upstream code that reads values
   the fork's `client_apply_stats` parses (read them back from the atomics).
 - **Record path**: upstream's `gui_record.c` + the fork's `gui_record_gdh.c` (#included).

@@ -127,8 +127,8 @@ framebuffer); every `InitWindow` goes after `gui_ui_prepare_window_platform()` (
 
 ## Testing
 
-- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 116
-  checks in a Linux `--post-build` run (88 `--static-only`; v1.2.8 sync, 2026-12-01), several of
+- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 117
+  checks in a Linux `--post-build` run (89 `--static-only`; 2026-12-02), several of
   which compile and run C harnesses in `misrc_tools/test/*_harness.c`. Meson has 68 `test()`
   targets (`meson test -C build-local`; `gui_rf_preview` ~65 s and `gui_cvbs_baseband` ~100 s
   on wm); upstream's `gui_stats_layout` stubs the panel-name table and must keep the fork's
@@ -292,9 +292,21 @@ Fork-side:
   held until `EndDrawing` because Clay draws text from pointers into it); code that runs off
   the main thread reads `capture_ab_swap_invert`, not a settings field. Upstream's client
   stream machinery (capture boundaries, `rf_stream_ended`, revocation on a /stats capture
-  change) is in; the fork's fanout does not send `X-MISRC-Capture-Id` yet, so
-  `gui_net_end_capture` is a no-op and `/stats` does not advertise `capture_boundaries`
-  (porting it into the fanout is owed). The `/rf` stream is 4 bytes per sample pair
+  change) is in, and since 2026-12-02 the fork's fanout serves it: each `/rf` and
+  `/baseband` stream carries `X-MISRC-Capture-Id` and ends after its capture's last byte
+  (`net_fanout_end_capture`, called by `gui_net_end_capture` on every capture stop), and
+  `/stats` advertises `capture_boundaries` and the current `capture_id`. Fork rule (Reece,
+  2026-12-02): a capture the server ended CLEANLY is not source loss on the client ("Session
+  complete"); a network drop, a dead server, or a capture the server itself reports lost is
+  "Recording incomplete". The server reports it in `/stats` (`ended_capture_id`,
+  `ended_capture_lost`): lost when its source-loss count
+  (`gui_record_source_loss_count`) moved during the capture or the stop was a failure stop
+  (`gui_net_note_failed_stop()` before `gui_app_stop_capture` at the dropout/disk-guard/
+  record-output stop and the device timeout, in `misrc_gui.c` and the headless loop). GDH
+  hunks in upstream code: the pump's `client_capture_ended_cleanly` check in `gui_net.c`,
+  `!gui_net_client_capture_ended_clean(app)` in `gui_record_check_source_tracking`, and the
+  two `gui_net_note_failed_stop()` calls in `misrc_gui.c` (guard "net capture boundaries").
+  The `/rf` stream is 4 bytes per sample pair
   (160 MB/s at 40 MSps), dropped oldest with no framing: a monitoring feed. The server applies
   `/device` before `/start` in one poll (5a92062), and `/stats` takes `rec_pending` from the
   published snapshot (44c9f10).
