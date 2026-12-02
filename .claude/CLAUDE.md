@@ -186,7 +186,7 @@ framebuffer); every `InitWindow` goes after `gui_ui_prepare_window_platform()` (
   `--smoke-test` pass. `MISRC_GUARDS_ON_EDIT=0` / `MISRC_BUILD_ON_STOP=0` disable them for a
   session. They fire only when MISRC-GUI is the session's main folder. As an extra folder
   in a multi-repo session (for example a Claude Desktop environment), neither runs, so run
-  `/build` and the guards yourself (`.claude/rules/worktrees.md`).
+  `/build` and the guards yourself.
 - Agents: `capture-path-verifier` (runtime checks), `dev-notes-auditor` (static check of the
   five constraints below), `upstream-diff-curator` (the gate before `/upstream-pr`). Skills:
   `/build`, `/guard`.
@@ -481,11 +481,15 @@ Fork-side:
 
 ## Worktrees and git hygiene
 
-- Worktrees live under `<main>/.claude/worktrees/<topic>/` and are created only by
-  `EnterWorktree` / `claude --worktree`; the global location guard refuses anywhere else. The
-  `WorktreeCreate` hook (`.claude/hooks/worktree-deps.py`) branches from `origin/main` and
-  symlinks `.deps`. `.claude/rules/worktrees.md` is the rule.
-- Remove through `ExitWorktree`; the hook refuses a dirty tree or commits not on `origin/main`.
+- Worktrees come from the `worktrees@gdh` plugin; `~/.claude/rules/worktrees.md` is the rule.
+  They branch from `origin/main`, or `upstream/main` for `upstream/*` (the shape
+  `/upstream-pr` needs). `worktree.symlinkDirectories` in `.claude/settings.json` gives each
+  tree a real `.deps/` holding an `install` symlink to the main checkout's prefix, so
+  `scripts/build-local.sh` works unchanged. If the hook warns that `.deps/install` is
+  missing, run `scripts/build-appimage-local.sh --native` in the main checkout once and
+  re-enter. Build dirs (`build-local/`) are per-worktree.
+- Remove through `ExitWorktree` or `gdh-worktree remove <topic>`; the gate refuses a dirty
+  tree or commits not on the tree's base.
 - Never `git stash` — the stack is shared with Reece's live work; make a WIP commit. Stage
   explicit paths, never `git add -A`. Reece edits and commits in these same trees during a
   session: re-check `git status` before touching a file you have not edited recently.

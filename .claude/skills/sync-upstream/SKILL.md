@@ -31,7 +31,7 @@ load it and follow it. This file is the repo profile it asks for.
 | Remotes | `origin` = `gdh` = GDH-Technologies/MISRC-GUI (the fork); `upstream` = harrypm/MISRC-GUI |
 | Base | `origin/main` |
 | Default target | harrypm's newest release (`git ls-remote --tags upstream`). Use `upstream/main` when asked. If `upstream/main` is past the tag, ask which |
-| Worktree | `EnterWorktree` name `chore/merge-upstream-YYYY-MM-DD`: `.claude/hooks/worktree-deps.py` bases it on `origin/main` and links `.deps`. Check `git status --short --branch`, `git merge-base --is-ancestor origin/main HEAD`, and `ls .deps` |
+| Worktree | `EnterWorktree` name `chore/merge-upstream-YYYY-MM-DD`: the `worktrees@gdh` plugin bases it on `origin/main` and links `.deps/install`. Check `git status --short --branch`, `git merge-base --is-ancestor origin/main HEAD`, and `ls .deps` |
 | Upstream-owned | `.github/workflows/build.yml`, `misrc_tools/misrc_gui/dev/prompt_*`, `third_party/`, `misrc_tools/git-version.sh` |
 | Fork-only | `.claude/rules/upstream.md`. A conflict in one of these paths is a leak |
 | PR | `/open-pr`, kind **fork-only**. Follow-on commits are labelled upstream-bound or fork-only one by one |

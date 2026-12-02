@@ -28,7 +28,6 @@
     ],
     "deny": [
       "Read(*.env)",
-      "Bash(git worktree add:*)",
       "Bash(git push --force:*)",
       "Bash(git push -f:*)",
       "Bash(pip install:*)"
@@ -99,30 +98,6 @@
         ]
       }
     ],
-    "WorktreeCreate": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/worktree-deps.py",
-            "timeout": 120,
-            "statusMessage": "Creating the worktree and linking .deps"
-          }
-        ]
-      }
-    ],
-    "WorktreeRemove": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/worktree-deps.py",
-            "timeout": 60,
-            "statusMessage": "Removing the worktree"
-          }
-        ]
-      }
-    ],
     "PostToolUse": [
       {
         "matcher": "Edit|Write",
@@ -150,7 +125,8 @@
     ]
   },
   "worktree": {
-    "baseRef": "fresh"
+    "baseRef": "fresh",
+    "symlinkDirectories": [".deps/install"]
   },
   "extraKnownMarketplaces": {
     "gdh": {
