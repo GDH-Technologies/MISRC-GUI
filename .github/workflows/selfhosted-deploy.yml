@@ -485,10 +485,17 @@ jobs:
         if: matrix.runner.os == 'macOS'
         run: |
           set -euo pipefail
-          eval "$(/opt/homebrew/bin/brew shellenv)"
+          # Not `eval "$(brew shellenv)"`: it prints nothing when PATH already
+          # starts with <prefix>/bin:<prefix>/sbin, which air0's runner .path
+          # does since 2026-11-30, and HOMEBREW_PREFIX was then unbound.
+          prefix="$(/opt/homebrew/bin/brew --prefix)"
+          case "$PATH:" in
+            "$prefix/bin:$prefix/sbin:"*) ;;
+            *) PATH="$prefix/bin:$prefix/sbin:$PATH" ;;
+          esac
           {
             echo "PATH=$PATH"
-            echo "HOMEBREW_PREFIX=$HOMEBREW_PREFIX"
+            echo "HOMEBREW_PREFIX=$prefix"
           } >> "$GITHUB_ENV"
 
       # Windows only, and FIRST. The runner service's PATH carries Git for Windows' cmd\
