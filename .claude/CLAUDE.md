@@ -61,9 +61,9 @@ every `.sh` as CRLF and breaks it under MSYS2 bash). Streaming, V4L2 preview, vi
 mediamtx are compiled-out stubs on Windows, so the `--rtsp-*`, `--preview-*`, `--video-*` and
 `--mediamtx-test` modes prove nothing there.
 
-In a worktree the `worktrees@gdh` plugin links `.deps/install` from the main checkout
-(`worktree.symlinkDirectories` in `.claude/settings.json`; a directory junction on Windows), so
-the same commands work. Without the symlink:
+In a worktree, Claude Code's native worktree creation links `.deps/install` from the main
+checkout (`worktree.symlinkDirectories` in `.claude/settings.json`), so the same commands work.
+Without the symlink:
 `PKG_CONFIG_PATH=/home/rdodge/Repos/MISRC-GUI/.deps/install/lib/pkgconfig meson setup <scratch> misrc_tools`.
 Meson then warns it "fell back to system hsdaoh" — that is its literal `.deps/install`-under-
 source check; the vendored library is what links.
@@ -494,15 +494,16 @@ Fork-side:
 
 ## Worktrees and git hygiene
 
-- Worktrees come from the `worktrees@gdh` plugin; `~/.claude/rules/worktrees.md` is the rule.
-  They branch from `origin/main`, or `upstream/main` for `upstream/*` (the shape
-  `/upstream-pr` needs). `worktree.symlinkDirectories` in `.claude/settings.json` gives each
-  tree a real `.deps/` holding an `install` symlink to the main checkout's prefix, so
-  `scripts/build-local.sh` works unchanged. If the hook warns that `.deps/install` is
-  missing, run `scripts/build-appimage-local.sh --native` in the main checkout once and
-  re-enter. Build dirs (`build-local/`) are per-worktree.
-- Remove through `ExitWorktree` or `gdh-worktree remove <topic>`; the gate refuses a dirty
-  tree or commits not on the tree's base.
+- Worktrees are Claude Code's native ones (`claude --worktree`, `EnterWorktree`, Desktop's
+  Worktree box), under `.claude/worktrees/`. They branch from `origin/main`
+  (`worktree.baseRef: "fresh"`), which cannot name another ref: an `upstream/*` branch for
+  `/upstream-pr` is created from `upstream/main` with git directly.
+  `worktree.symlinkDirectories` in `.claude/settings.json` gives each tree a real `.deps/`
+  holding an `install` symlink to the main checkout's prefix, so `scripts/build-local.sh`
+  works unchanged. If the main checkout has no `.deps/install`, there is nothing to link: run
+  `scripts/build-appimage-local.sh --native` there once and make a new worktree. Build dirs
+  (`build-local/`) are per-worktree.
+- Remove through `ExitWorktree` or native cleanup.
 - PRs target `main` (git habits: `~/.claude/rules/git-github.md`).
 
 ## GitHub
