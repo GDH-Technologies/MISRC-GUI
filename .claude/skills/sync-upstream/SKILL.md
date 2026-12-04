@@ -31,7 +31,7 @@ load it and follow it. This file is the repo profile it asks for.
 | Remotes | `origin` = `gdh` = GDH-Technologies/MISRC-GUI (the fork); `upstream` = harrypm/MISRC-GUI |
 | Base | `origin/main` |
 | Default target | harrypm's newest release (`git ls-remote --tags upstream`). Use `upstream/main` when asked. If `upstream/main` is past the tag, ask which |
-| Worktree | `EnterWorktree` name `chore/merge-upstream-YYYY-MM-DD`: the `worktrees@gdh` plugin bases it on `origin/main` and links `.deps/install`. Check `git status --short --branch`, `git merge-base --is-ancestor origin/main HEAD`, and `ls .deps` |
+| Worktree | `EnterWorktree` name `merge-upstream-YYYY-MM-DD`: native creation bases it on `origin/main` (`worktree.baseRef: "fresh"`) and links `.deps/install` (`worktree.symlinkDirectories`). Check `git status --short --branch`, `git merge-base --is-ancestor origin/main HEAD`, and `ls .deps` |
 | Upstream-owned | `.github/workflows/build.yml`, `misrc_tools/misrc_gui/dev/prompt_*`, `third_party/`, `misrc_tools/git-version.sh` |
 | Fork-only | `.claude/rules/upstream.md`. A conflict in one of these paths is a leak |
 | PR | `/github:open-pr`, kind **fork-only**. Follow-on commits are labelled upstream-bound or fork-only one by one |
@@ -138,7 +138,7 @@ against the pre-merge binary first:
 - the installed `~/.local/bin/misrc_gui`; or
 - the merge-base built in the scratchpad: `git archive <sha>`, unpack it, then
   `PKG_CONFIG_PATH="$(git rev-parse --show-toplevel)/.deps/install/lib/pkgconfig" meson setup <dir> misrc_tools`
-  (run from the checkout, whose `.deps/install` the build or the worktree hook provides)
+  (run from the checkout, whose `.deps/install` the build or the worktree's symlink provides)
   and `ninja -C <dir> misrc_gui`.
 
 Two e2e checks used to be timing-sensitive on a loaded wm; both had real causes, now fixed:
