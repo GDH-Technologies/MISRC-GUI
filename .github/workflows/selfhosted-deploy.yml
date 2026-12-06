@@ -538,6 +538,38 @@ jobs:
           git reset --hard -q
           test -z "$(git status --porcelain)"
 
+      # Windows only. In CI, MSYS2's own git does not report the release tag that
+      # misrc_tools/git-version.py asks it for, so win0 has built and installed
+      # dev-<date>-<sha> on every merge (run 47657611106: wm, cs0 and air0 reported
+      # v1.2.8-gdh.6, win0 dev-2026-12-06-4bf72c0), although the same script prints the tag
+      # from an ssh session in the same workspace. Cause not found. Until it is, ask
+      # Git for Windows' bash, which does see the tag (this is the version the promoted-build
+      # check below compares against), and hand the answer to the build through the
+      # override git-version.py documents. The second step prints what MSYS2 sees, to find
+      # the cause.
+      - name: Pin the build version (Windows)
+        if: matrix.runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          version="$(sh misrc_tools/git-version.sh)"
+          echo "pinned build version: $version"
+          echo "MISRC_TOOLS_VERSION_OVERRIDE=$version" >> "$GITHUB_ENV"
+
+      - name: Diagnose MSYS2 version resolution (Windows)
+        if: matrix.runner.os == 'Windows'
+        continue-on-error: true
+        shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
+        env:
+          MSYSTEM: MINGW64
+          CHERE_INVOKING: '1'
+        run: |
+          echo "git: $(command -v git) $(git --version)"
+          echo "describe: $(git describe --tags --exact-match --match 'v*' 2>&1 || true)"
+          echo "tags at HEAD: $(git tag --points-at HEAD | tr '\n' ' ')"
+          echo "HEAD: $(git rev-parse --short HEAD)"
+          echo "git-version.py: $(env -u MISRC_TOOLS_VERSION_OVERRIDE python misrc_tools/git-version.py)"
+          git config --show-origin --get-all safe.directory || true
+
       - name: Resolve platform paths
         # The deps prefix is deliberately OUTSIDE the runner workspace: actions/checkout
         # defaults to clean:true (git clean -ffdx), which would delete a workspace-local
