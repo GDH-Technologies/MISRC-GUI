@@ -105,11 +105,28 @@ Vector2 gui_ui_get_render_scale(void);
 // Desktop Linux only (a no-op elsewhere); call before every InitWindow. Picks
 // the display backend -- MISRC_GUI_PLATFORM=x11|wayland forces one, otherwise
 // GLFW chooses (Wayland in a Wayland session, X11 elsewhere) -- and sets the
-// Wayland app_id. The framebuffer stays at logical size so the compositor
-// scales it, exactly as it scaled the Xwayland window before. Both hooks are
-// weak references: a build against a raylib without the fork's patch
-// (scripts/patches/raylib-5.5-window-class.patch) still links and runs on X11.
+// Wayland app_id. A window whose process called gui_ui_request_native_scale()
+// first gets a framebuffer at the output's physical resolution (fractional
+// scales included), so the app scales its own UI and text stays sharp; any
+// other window (the USB preview) keeps a logical-size framebuffer that the
+// compositor magnifies. Both hooks are weak references: a build against a
+// raylib without the fork's patch (scripts/patches/raylib-6.0-window-class.patch)
+// still links and runs on X11.
 void gui_ui_prepare_window_platform(void);
+// Before gui_ui_prepare_window_platform(): this process's window renders at the
+// output's physical resolution on Wayland (the main window only).
+void gui_ui_request_native_scale(void);
+// The display's content scale for this window. Wayland: the compositor's
+// per-output scale, read from GLFW (raylib 6.0's GetWindowScaleDPI() is 1.0
+// without FLAG_WINDOW_HIGHDPI). Elsewhere: GetWindowScaleDPI(), unchanged.
+float gui_ui_get_content_scale(void);
+// Physical pixels per logical window unit: the Wayland compositor scale for a
+// native-scale window, else 1. SetWindowSize/SetWindowMinSize take logical
+// units on Wayland, so app sizes (physical) are divided by this first.
+float gui_ui_window_unit_scale(void);
+// Once per frame: on Wayland GLFW reports the cursor in logical units; scale
+// it so GetMousePosition() is in framebuffer pixels as on every other platform.
+void gui_ui_sync_input_scale(void);
 // After InitWindow: "wayland", "x11", or "default" when GLFW cannot say.
 const char *gui_ui_display_backend_name(void);
 bool gui_ui_display_is_wayland(void);

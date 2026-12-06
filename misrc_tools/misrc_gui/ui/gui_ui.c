@@ -219,6 +219,13 @@ int gui_ui_get_layout_height(void)
 #define GUI_GLFW_PLATFORM_X11      0x00060004
 extern void glfwInitHint(int hint, int value) __attribute__((weak));
 extern int glfwGetPlatform(void) __attribute__((weak));
+/* raylib 6.0's GetWindowScaleDPI() answers 1.0 unless FLAG_WINDOW_HIGHDPI is
+ * set, which this app deliberately leaves off, so the scale is read from GLFW. */
+extern void glfwGetWindowContentScale(void *window, float *xscale, float *yscale)
+    __attribute__((weak));
+/* raylib's GetWindowHandle() is the native handle (wl_surface / X11 Window),
+ * not the GLFWwindow; the main window's context is current on this thread. */
+extern void *glfwGetCurrentContext(void) __attribute__((weak));
 extern void GdhSetWindowPlatformHints(const char *wayland_app_id, int scale_framebuffer)
     __attribute__((weak));
 #endif
@@ -226,6 +233,18 @@ extern void GdhSetWindowPlatformHints(const char *wayland_app_id, int scale_fram
 /* Set when the patched raylib took the unscaled-framebuffer hint: on Wayland
  * the compositor then magnifies the window by its content scale. */
 static bool s_compositor_scales_window = false;
+/* The main window asks for a physical-resolution framebuffer on Wayland
+ * (gui_ui_request_native_scale). Without it GLFW 3.4 also stops tracking the
+ * output scale (no wp_fractional_scale object, buffer scale pinned to 1), so
+ * the content scale stays 1.0 and the compositor stretches a 1x buffer --
+ * soft text at 1.25x (2026-12-06). */
+static bool s_wayland_native_scale_requested = false;
+static bool s_wayland_native_scale = false;
+
+void gui_ui_request_native_scale(void)
+{
+    s_wayland_native_scale_requested = true;
+}
 
 void gui_ui_prepare_window_platform(void)
 {
@@ -246,10 +265,47 @@ void gui_ui_prepare_window_platform(void)
      * size, so GLFW's default scaled framebuffer would draw the UI into one
      * corner of it, and the first resize would undo any fix applied at init. */
     if (GdhSetWindowPlatformHints) {
-        GdhSetWindowPlatformHints(GUI_WAYLAND_APP_ID, 0);
-        s_compositor_scales_window = true;
+        if (s_wayland_native_scale_requested) {
+            /* raylib (no FLAG_WINDOW_HIGHDPI) then sizes screen and render from
+             * the physical framebuffer, as on X11 HiDPI; this app scales itself.
+             * The hint has no effect on X11. */
+            GdhSetWindowPlatformHints(GUI_WAYLAND_APP_ID, 1);
+            s_wayland_native_scale = true;
+        } else {
+            GdhSetWindowPlatformHints(GUI_WAYLAND_APP_ID, 0);
+            s_compositor_scales_window = true;
+        }
     }
 #endif
+}
+
+float gui_ui_get_content_scale(void)
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* Wayland only: X11 keeps today's DPI-estimate path (GLFW's X11 answer is
+     * the session-wide Xft.dpi, and switching to it would resize the X11 UI). */
+    void *window = (glfwGetWindowContentScale && glfwGetCurrentContext &&
+                    gui_ui_display_is_wayland()) ? glfwGetCurrentContext() : NULL;
+    if (window) {
+        float x = 1.0f, y = 1.0f;
+        glfwGetWindowContentScale(window, &x, &y);
+        return (x > 0.0f && x < 100.0f) ? x : 1.0f;
+    }
+#endif
+    return GetWindowScaleDPI().x;
+}
+
+float gui_ui_window_unit_scale(void)
+{
+    if (!s_wayland_native_scale || !gui_ui_display_is_wayland()) return 1.0f;
+    return gui_ui_get_content_scale();
+}
+
+void gui_ui_sync_input_scale(void)
+{
+    if (!s_wayland_native_scale || !gui_ui_display_is_wayland()) return;
+    float scale = gui_ui_window_unit_scale();
+    SetMouseScale(scale, scale);
 }
 
 const char *gui_ui_display_backend_name(void)
@@ -274,7 +330,7 @@ int gui_ui_detect_display_scale_percent(void)
     // GLFW reports content scale from Xft.dpi under X11/XWayland and from the
     // compositor under Wayland, where it is also the signal that updates when
     // the window moves between displays.
-    float content_scale = GetWindowScaleDPI().x;
+    float content_scale = gui_ui_get_content_scale();
 
     // The per-monitor fallback. glfwGetWindowPos is unsupported on Wayland, so
     // GetCurrentMonitor is only trustworthy under X11 -- which is exactly where
@@ -298,10 +354,10 @@ int gui_ui_detect_display_scale_percent(void)
     if (screen_width > 0 && render_width > 0) {
         backing_scale = (float)render_width / (float)screen_width;
     }
-    /* Native Wayland with a logical-size framebuffer: the compositor magnifies
-     * the whole window by the content scale, so that magnification is on
-     * screen already -- as Xwayland's was. Zooming for it again would draw the
-     * UI 1.25x too big on wm's 1.25x desktop. */
+    /* Native Wayland with a logical-size framebuffer (the preview window): the
+     * compositor magnifies the whole window by the content scale, so that
+     * magnification is on screen already. A native-scale window's framebuffer
+     * is physical (render == screen), so the content scale is applied here. */
     if (s_compositor_scales_window && gui_ui_display_is_wayland() && content_scale > 1.0f) {
         backing_scale = content_scale;
     }

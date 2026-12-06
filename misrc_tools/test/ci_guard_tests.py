@@ -1619,9 +1619,34 @@ def check_native_wayland_contract(repo_root: Path) -> int:
         return fail("selfhosted-deploy.yml no longer installs misrc_gui.desktop, which the app_id names")
 
     ui_c = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/ui/gui_ui.c"))
-    for snippet in ('getenv("MISRC_GUI_PLATFORM")', "__attribute__((weak))", "GdhSetWindowPlatformHints(GUI_WAYLAND_APP_ID, 0)"):
+    for snippet in ('getenv("MISRC_GUI_PLATFORM")', "__attribute__((weak))",
+                    "GdhSetWindowPlatformHints(GUI_WAYLAND_APP_ID, 1)",
+                    "GdhSetWindowPlatformHints(GUI_WAYLAND_APP_ID, 0)"):
         if snippet not in ui_c:
             return fail(f"gui_ui.c: gui_ui_prepare_window_platform lost {snippet!r}")
+    # The main window renders at the output's physical resolution on Wayland
+    # (2026-12-06): with an unscaled framebuffer GLFW 3.4 also stops tracking the
+    # output scale, so the compositor stretched a 1x buffer and text went soft
+    # at 1.25x. The cursor then arrives in logical units and must be scaled.
+    try:
+        sync = extract_function_body(ui_c, "void gui_ui_sync_input_scale(void)")
+    except RuntimeError as exc:
+        return fail(f"gui_ui.c: {exc}")
+    if "SetMouseScale(" not in sync:
+        return fail("gui_ui_sync_input_scale must SetMouseScale: a native-scale Wayland window "
+                    "reports the cursor in logical units over a physical framebuffer")
+    main_c = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/core/misrc_gui.c"))
+    req = main_c.find("gui_ui_request_native_scale();")
+    prep_main = main_c.find("gui_ui_prepare_window_platform();")
+    if req < 0 or prep_main < 0 or req > prep_main:
+        return fail("misrc_gui.c: call gui_ui_request_native_scale() before "
+                    "gui_ui_prepare_window_platform() (sharp text on fractional Wayland scales)")
+    if "gui_ui_sync_input_scale();" not in main_c:
+        return fail("misrc_gui.c: the main loop must call gui_ui_sync_input_scale() every frame")
+    preview_c = strip_c_comments(read_text(repo_root / "misrc_tools/misrc_gui/input/gui_preview_v4l2.c"))
+    if "gui_ui_request_native_scale" in preview_c:
+        return fail("gui_preview_v4l2.c: the preview window keeps the compositor-scaled framebuffer "
+                    "(its DrawText overlay is not scaled by the app)")
     try:
         detect = extract_function_body(ui_c, "int gui_ui_detect_display_scale_percent(void)")
     except RuntimeError as exc:

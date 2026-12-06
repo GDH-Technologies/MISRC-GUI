@@ -418,8 +418,24 @@ int main(void)
     expect_true(gui_ui_scale_from_display(NAN, 5120, 600, NAN) == 230,
                 "non-finite platform readings are ignored, not propagated");
 
+    // A fractional compositor scale is matched exactly, not snapped to the
+    // 10% grid: 1.25 on a 1.25x GNOME output is 125%, the size of every other
+    // window (2026-12-06). Only the DPI estimate stays on the grid.
+    expect_true(gui_ui_scale_from_display(1.25f, 2560, 597, 1.0f) == 125,
+                "a 1.25 content scale is 125%, not the grid's 130%");
+    expect_true(gui_ui_scale_from_display(1.3333334f, 2560, 597, 1.0f) == 133,
+                "a 4/3 content scale rounds to 133%");
+    expect_true(gui_ui_scale_from_display(1.25f, 2560, 597, 1.25f) == 100,
+                "a compositor-magnified 1.25 framebuffer is not scaled again");
+    expect_true(gui_ui_scale_from_display(4.0f, 0, 0, 1.0f) == GUI_UI_SCALE_MAX_PERCENT,
+                "an exact content scale is still capped at the maximum");
+
     expect_true(gui_ui_scale_should_follow(100, 200, true),
                 "auto-follow adopts a newly detected scale");
+    expect_true(gui_ui_scale_should_follow(100, 125, true),
+                "auto-follow adopts an off-grid (exact) desktop scale");
+    expect_true(!gui_ui_scale_should_follow(125, 125, true),
+                "auto-follow is idle on an exact scale that already applies");
     expect_true(!gui_ui_scale_should_follow(200, 200, true),
                 "auto-follow is idle when the detected scale already applies");
     expect_true(!gui_ui_scale_should_follow(100, 200, false),
