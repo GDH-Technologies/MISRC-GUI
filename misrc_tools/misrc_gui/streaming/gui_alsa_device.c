@@ -53,6 +53,76 @@ static bool line_has_bus_address(const char *line, size_t line_len, const char *
     return false;
 }
 
+int gui_alsa_device_for_card(const char *card_id, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) return -1;
+    out[0] = '\0';
+    if (card_id == NULL || card_id[0] == '\0') return -1;
+    int n = snprintf(out, cap, "dsnoop:CARD=%s,DEV=0,FORMAT=S16_LE,RATE=48000", card_id);
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';   /* a truncated device name is not a device name */
+        return -1;
+    }
+    return 0;
+}
+
+int gui_alsa_card_id_of(const char *device, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) return -1;
+    out[0] = '\0';
+    if (device == NULL) return -1;
+    const char *k = strstr(device, "CARD=");
+    if (k == NULL) return -1;
+    k += 5;
+    size_t id_len = strcspn(k, ",'\"} ");
+    if (id_len == 0 || id_len >= cap) return -1;
+    memcpy(out, k, id_len);
+    out[id_len] = '\0';
+    return 0;
+}
+
+/* The header line's text after "]: <driver> - ", trimmed: the card's short
+ * name ("MS210x", "USB 2828x Audio Device"). Falls back to the id. */
+static void parse_card_name(const char *line, size_t line_len, char *name, size_t cap)
+{
+    name[0] = '\0';
+    const char *close = memchr(line, ']', line_len);
+    if (close == NULL) return;
+    const char *end = line + line_len;
+    const char *dash = NULL;
+    for (const char *q = close; q + 2 < end; q++) {
+        if (q[0] == ' ' && q[1] == '-' && q[2] == ' ') { dash = q + 3; break; }
+    }
+    if (dash == NULL) return;
+    while (dash < end && *dash == ' ') dash++;
+    while (end > dash && (end[-1] == ' ' || end[-1] == '\r')) end--;
+    size_t len = (size_t)(end - dash);
+    if (len >= cap) len = cap - 1;
+    memcpy(name, dash, len);
+    name[len] = '\0';
+}
+
+int gui_alsa_parse_cards(const char *cards_text, gui_alsa_card_t *out, int max)
+{
+    if (cards_text == NULL || out == NULL || max <= 0) return 0;
+    int n = 0;
+    for (const char *p = cards_text; *p != '\0' && n < max;) {
+        const char *nl = strchr(p, '\n');
+        size_t line_len = nl ? (size_t)(nl - p) : strlen(p);
+        gui_alsa_card_t *c = &out[n];
+        int index = -1;
+        if (parse_card_id(p, line_len, c->id, sizeof(c->id)) && sscanf(p, " %d", &index) == 1) {
+            c->index = index;
+            parse_card_name(p, line_len, c->name, sizeof(c->name));
+            if (c->name[0] == '\0') snprintf(c->name, sizeof(c->name), "%s", c->id);
+            n++;
+        }
+        if (nl == NULL) break;
+        p = nl + 1;
+    }
+    return n;
+}
+
 int gui_alsa_resolve_from_cards(const char *cards_text, const char *v4l2_bus_info,
                                 char *out, size_t cap)
 {
@@ -73,13 +143,7 @@ int gui_alsa_resolve_from_cards(const char *cards_text, const char *v4l2_bus_inf
         }
 
         if (current_id[0] != '\0' && line_has_bus_address(p, line_len, v4l2_bus_info)) {
-            int n = snprintf(out, cap, "dsnoop:CARD=%s,DEV=0,FORMAT=S16_LE,RATE=48000",
-                             current_id);
-            if (n < 0 || (size_t)n >= cap) {
-                out[0] = '\0';   /* a truncated device name is not a device name */
-                return -1;
-            }
-            return 0;
+            return gui_alsa_device_for_card(current_id, out, cap);
         }
 
         if (nl == NULL) break;
@@ -141,14 +205,8 @@ int gui_alsa_capture_holder(const char *device, char *out, size_t cap)
     if (device == NULL) return -1;
 
     /* The card id inside "...CARD=<id>,..." */
-    const char *k = strstr(device, "CARD=");
-    if (k == NULL) return -1;
-    k += 5;
-    size_t id_len = strcspn(k, ",'\"} ");
-    if (id_len == 0 || id_len >= 64) return -1;
     char want[64];
-    memcpy(want, k, id_len);
-    want[id_len] = '\0';
+    if (gui_alsa_card_id_of(device, want, sizeof(want)) != 0) return -1;
 
     /* Its index, from the header line carrying that id. */
     char cards[8192];
@@ -187,7 +245,33 @@ int gui_alsa_capture_holder(const char *device, char *out, size_t cap)
     return 0;
 }
 
+int gui_alsa_list_capture_cards(gui_alsa_card_t *out, int max)
+{
+    if (out == NULL || max <= 0) return 0;
+    char cards[8192];
+    if (read_whole_file("/proc/asound/cards", cards, sizeof(cards)) != 0) return 0;
+    gui_alsa_card_t all[32];
+    int n_all = gui_alsa_parse_cards(cards, all, 32);
+    int n = 0;
+    for (int i = 0; i < n_all && n < max; i++) {
+        /* DEV=0 is what the device name opens; a card with no capture PCM 0
+         * (an HDMI audio output) cannot be recorded from. */
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/asound/card%d/pcm0c", all[i].index);
+        if (access(path, F_OK) != 0) continue;
+        out[n++] = all[i];
+    }
+    return n;
+}
+
 #else
+
+int gui_alsa_list_capture_cards(gui_alsa_card_t *out, int max)
+{
+    (void)out;
+    (void)max;
+    return 0;
+}
 
 int gui_alsa_resolve_for_video_device(const char *video_device, char *out, size_t cap)
 {

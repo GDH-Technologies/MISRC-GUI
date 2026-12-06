@@ -193,8 +193,40 @@ static int test_rejects_a_buffer_that_cannot_hold_the_device(void)
     return failures - before;
 }
 
+/* The audio picker lists cards by id and short name, and turns a choice into
+ * the same pinned dsnoop name the resolver writes. */
+static int test_lists_cards_for_the_picker(void)
+{
+    gui_alsa_card_t cards[8];
+    int before = failures;
+
+    int n = gui_alsa_parse_cards(CARDS_REAL, cards, 8);
+    expect_eq_int(n, 4, "card count");
+    if (n == 4) {
+        expect_str(cards[0].id, "test_cg_audio", "card 0 id");
+        expect_str(cards[0].name, "CXADC+ADC-ClockGen", "card 0 name");
+        expect_eq_int(cards[0].index, 0, "card 0 index");
+        expect_str(cards[1].name, "HDA Intel PCH", "card 1 name");
+        expect_str(cards[3].id, "MS210x", "card 3 id");
+        expect_eq_int(cards[3].index, 3, "card 3 index");
+    }
+    expect_eq_int(gui_alsa_parse_cards(CARDS_REAL, cards, 2), 2, "capped at max");
+    expect_eq_int(gui_alsa_parse_cards("--- no soundcards ---\n", cards, 8), 0, "no cards");
+
+    char dev[96], id[32];
+    expect_eq_int(gui_alsa_device_for_card("wm_ref_audio", dev, sizeof dev), 0, "device for card");
+    expect_str(dev, "dsnoop:CARD=wm_ref_audio,DEV=0,FORMAT=S16_LE,RATE=48000", "device for card");
+    expect_eq_int(gui_alsa_card_id_of(dev, id, sizeof id), 0, "card id of");
+    expect_str(id, "wm_ref_audio", "card id round trip");
+    expect_eq_int(gui_alsa_card_id_of("default", id, sizeof id), -1, "no CARD= in name");
+
+    if (failures == before) puts("PASS: lists cards for the audio picker");
+    return failures - before;
+}
+
 int main(void)
 {
+    test_lists_cards_for_the_picker();
     test_resolves_the_dongle_by_bus_address();
     test_never_picks_the_cxadc_card_on_the_same_controller();
     test_picks_the_right_one_of_two_identical_dongles();
