@@ -60,4 +60,27 @@ int gui_alsa_resolve_for_video_device(const char *video_device, char *out, size_
  * the owner is the first sharer, which may be a consumer that shares fine. */
 int gui_alsa_capture_holder(const char *device, char *out, size_t cap);
 
+/* One ALSA card, as /proc/asound/cards names it: the stable id (what a device
+ * name is built from) and the driver's short name, for a picker's label. */
+typedef struct {
+    char id[32];      /* "wm_ref_audio" */
+    char name[64];    /* "MS210x" */
+    int  index;       /* this boot's index; for /proc lookups only, never stored */
+} gui_alsa_card_t;
+
+/* Every card in `cards_text` (/proc/asound/cards), in file order. Returns how
+ * many were written to `out` (at most `max`). Pure, for fixtures. */
+int gui_alsa_parse_cards(const char *cards_text, gui_alsa_card_t *out, int max);
+
+/* The cards on this machine that have a capture PCM 0 (DEV=0, what the device
+ * name below opens). Returns the count, 0 when there are none or off Linux. */
+int gui_alsa_list_capture_cards(gui_alsa_card_t *out, int max);
+
+/* The pinned dsnoop device name for a card id, the same shape the resolver
+ * writes. Returns 0, or -1 (and "") if it does not fit. */
+int gui_alsa_device_for_card(const char *card_id, char *out, size_t cap);
+
+/* The card id inside a device name's "CARD=<id>". Returns 0, or -1 and "". */
+int gui_alsa_card_id_of(const char *device, char *out, size_t cap);
+
 #endif /* GUI_ALSA_DEVICE_H */

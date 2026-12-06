@@ -64,7 +64,8 @@ typedef enum {
     PICK_DEVICE,
     PICK_MODE,
     PICK_INPUT,
-    PICK_STANDARD
+    PICK_STANDARD,
+    PICK_AUDIO
 } pick_kind_t;
 
 static pick_kind_t s_pick = PICK_NONE;
@@ -674,6 +675,70 @@ static void render_rtsp_lan_confirm(gui_app_t *app)
 
 /* ------------------------------------------------------------ list picker */
 
+/* Clay draws text at EndDrawing from the pointers it was handed, so every row
+ * of a list needs its own label storage: one shared buffer showed the LAST
+ * label on every row (two "/dev/video2" rows for two different dongles). */
+#define PICK_MAX_ROWS 24
+
+/* A capture device's name as v4l2-ctl --list-devices shows it, without the
+ * node path. uvcvideo doubles a name it has nothing better for ("USB Video:
+ * USB Video"), so that is said once. Two devices with the same name are told
+ * apart by their USB port, which unlike /dev/videoN is fixed. */
+static void device_display_name(const preview_device_t *devs, size_t n, size_t i,
+                                char *out, size_t cap)
+{
+    const char *card = devs[i].card;
+    const char *name = card;
+    const char *colon = strstr(card, ": ");
+    if (colon && strlen(colon + 2) == (size_t)(colon - card) &&
+        strncmp(card, colon + 2, (size_t)(colon - card)) == 0) {
+        name = colon + 2;
+    }
+    if (!name[0]) name = devs[i].path;
+
+    bool twin = false;
+    for (size_t j = 0; j < n; j++) {
+        if (j != i && strcmp(devs[j].card, card) == 0) { twin = true; break; }
+    }
+    const char *port = strrchr(devs[i].bus_info, '-');
+    if (twin && port && port[1]) {
+        snprintf(out, cap, "%s (USB port %s)", name, port + 1);
+    } else if (twin) {
+        snprintf(out, cap, "%s (%s)", name, devs[i].path);
+    } else {
+        snprintf(out, cap, "%s", name);
+    }
+}
+
+/* The ALSA cards the Audio device list offers, reread every few seconds so a
+ * dongle plugged in with the dialog open shows up. Row 0 of the list is Auto,
+ * so card i is row i + 1. */
+static gui_alsa_card_t s_audio_cards[PICK_MAX_ROWS - 1];
+static int s_n_audio_cards;
+
+static void audio_cards_refresh(bool force)
+{
+    static double at = -1.0;
+    double now = GetTime();
+    if (!force && at >= 0.0 && now - at < 3.0) return;
+    at = now;
+    s_n_audio_cards = gui_alsa_list_capture_cards(s_audio_cards, PICK_MAX_ROWS - 1);
+}
+
+/* The list row of the saved audio device: 0 for Auto (no override), -1 for an
+ * override naming a card that is not here (unplugged, or typed in a config). */
+static int audio_selected_row(const gui_app_t *app)
+{
+    const char *dev = app->settings.usbref_rtsp_audio_device;
+    if (!dev[0]) return 0;
+    char id[32];
+    if (gui_alsa_card_id_of(dev, id, sizeof(id)) != 0) return -1;
+    for (int i = 0; i < s_n_audio_cards; i++) {
+        if (strcmp(s_audio_cards[i].id, id) == 0) return i + 1;
+    }
+    return -1;
+}
+
 /* The selected device, or NULL when nothing is enumerated. Every picker but
  * PICK_DEVICE describes a property OF that device. */
 static const preview_device_t *pick_device(void)
@@ -693,6 +758,7 @@ static int pick_count(pick_kind_t k)
         case PICK_MODE:     return d ? d->n_modes : 0;
         case PICK_INPUT:    return d ? d->n_inputs : 0;
         case PICK_STANDARD: return d ? d->n_stds : 0;
+        case PICK_AUDIO:    audio_cards_refresh(false); return 1 + s_n_audio_cards;
         default:            return 0;
     }
 }
@@ -700,15 +766,23 @@ static int pick_count(pick_kind_t k)
 static const char *pick_label(pick_kind_t k, int i)
 {
     const preview_device_t *d = pick_device();
-    static char buf[96];
+    static char bufs[PICK_MAX_ROWS][128];
+    if (i < 0 || i >= PICK_MAX_ROWS) return "";
+    char *buf = bufs[i];
     switch (k) {
         case PICK_DEVICE: {
             size_t n = 0;
             const preview_device_t *devs = gui_preview_devices(&n);
-            if (i < 0 || (size_t)i >= n) return "";
-            snprintf(buf, sizeof(buf), "%s  %s", devs[i].card, devs[i].path);
+            if ((size_t)i >= n) return "";
+            device_display_name(devs, n, (size_t)i, buf, sizeof(bufs[0]));
             return buf;
         }
+        case PICK_AUDIO:
+            if (i == 0) return "Auto: the card on the video device's USB port";
+            if (i > s_n_audio_cards) return "";
+            snprintf(buf, sizeof(bufs[0]), "%s  (%s)",
+                     s_audio_cards[i - 1].name, s_audio_cards[i - 1].id);
+            return buf;
         case PICK_MODE:     return (d && i < d->n_modes)  ? d->modes[i].label : "";
         case PICK_INPUT:    return (d && i < d->n_inputs) ? d->inputs[i].name : "";
         case PICK_STANDARD: return (d && i < d->n_stds)   ? d->stds[i].name : "";
@@ -716,7 +790,7 @@ static const char *pick_label(pick_kind_t k, int i)
     }
 }
 
-static int pick_selected(pick_kind_t k)
+static int pick_selected(const gui_app_t *app, pick_kind_t k)
 {
     const preview_device_t *d = pick_device();
     switch (k) {
@@ -724,6 +798,7 @@ static int pick_selected(pick_kind_t k)
         case PICK_MODE:     return gui_preview_selected_mode();
         case PICK_INPUT:    return gui_preview_selected_input();
         case PICK_STANDARD: return d ? d->std_index : -1;
+        case PICK_AUDIO:    return audio_selected_row(app);
         default:            return -1;
     }
 }
@@ -735,6 +810,7 @@ static const char *pick_title(pick_kind_t k)
         case PICK_MODE:     return "Picture mode";
         case PICK_INPUT:    return "Input";
         case PICK_STANDARD: return "Video standard";
+        case PICK_AUDIO:    return "Audio device";
         default:            return "";
     }
 }
@@ -742,16 +818,38 @@ static const char *pick_title(pick_kind_t k)
 /* What the row shows when the sheet is shut: the value in force, with an
  * ellipsis because clicking opens a list rather than cycling. Prefers the
  * device's readback over the selection -- see the panel overlay's note. */
-static const char *pick_current_label(pick_kind_t k, char *out, size_t cap)
+static const char *pick_current_label(const gui_app_t *app, pick_kind_t k,
+                                      char *out, size_t cap)
 {
     const preview_device_t *d = pick_device();
     preview_status_t st = gui_preview_get_status();
     const char *cur = NULL;
 
+    if (k == PICK_AUDIO) {
+        (void)pick_count(k);
+        int sel = audio_selected_row(app);
+        if (sel == 0) {
+            char dev[128], id[32];
+            if (gui_alsa_resolve_for_video_device(app->settings.usbref_device_path,
+                                                  dev, sizeof(dev)) == 0 &&
+                gui_alsa_card_id_of(dev, id, sizeof(id)) == 0) {
+                snprintf(out, cap, "Auto (%s)...", id);
+            } else {
+                snprintf(out, cap, "Auto (no card on its USB port)...");
+            }
+        } else if (sel > 0) {
+            snprintf(out, cap, "%s...", pick_label(k, sel));
+        } else {
+            /* Saved, but not plugged in: say what, so it can be put back. */
+            snprintf(out, cap, "%s (not found)...", app->settings.usbref_rtsp_audio_device);
+        }
+        return out;
+    }
+
     if (k == PICK_INPUT && st.input_name[0]) cur = st.input_name;
     else if (k == PICK_STANDARD && st.std_name[0]) cur = st.std_name;
     else {
-        int sel = pick_selected(k);
+        int sel = pick_selected(app, k);
         if (sel >= 0 && sel < pick_count(k)) cur = pick_label(k, sel);
     }
     if (!cur || !cur[0]) cur = (d || k == PICK_DEVICE) ? "(none)" : "(no device)";
@@ -781,6 +879,9 @@ static bool pick_enabled(const gui_app_t *app, pick_kind_t k)
         case PICK_STANDARD: return d && d->is_sdtv && d->n_stds > 1 && !tee_live && !streaming;
         case PICK_INPUT:    return d && d->is_sdtv && d->n_inputs > 1 &&
                                    st.state != PREVIEW_STATE_POPPED_OUT;
+        /* A saved choice, read when the stream or a recording starts; one
+         * already running keeps the device it opened. */
+        case PICK_AUDIO:    return true;
         default:            return false;
     }
 }
@@ -811,6 +912,20 @@ static void pick_choose(gui_app_t *app, pick_kind_t k, int i)
         case PICK_MODE:     gui_preview_select(gui_preview_selected_device(), i); break;
         case PICK_INPUT:    gui_preview_select_input(i); break;
         case PICK_STANDARD: gui_preview_select_standard(i); break;
+        case PICK_AUDIO: {
+            char dev[sizeof(app->settings.usbref_rtsp_audio_device)] = "";
+            if (i > 0 && i <= s_n_audio_cards &&
+                gui_alsa_device_for_card(s_audio_cards[i - 1].id, dev, sizeof(dev)) != 0) {
+                gui_app_set_status(app, "that card's name is too long to save");
+                return;
+            }
+            snprintf(app->settings.usbref_rtsp_audio_device,
+                     sizeof(app->settings.usbref_rtsp_audio_device), "%s", dev);
+            gui_settings_save(&app->settings);
+            gui_app_set_status(app, dev[0] ? "Dongle audio comes from the chosen card"
+                                           : "Dongle audio comes from the video device's USB port");
+            return;
+        }
         default: return;
     }
     pick_remember(app);
@@ -823,7 +938,7 @@ static void pick_row(const gui_app_t *app, pick_kind_t k, Clay_ElementId row_id,
     bool on = pick_enabled(app, k);
     Color bg = on ? COLOR_BUTTON : ui_disabled_color(COLOR_BUTTON);
     Color fg = on ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
-    pick_current_label(k, buf, cap);
+    pick_current_label(app, k, buf, cap);
 
     CLAY(row_id, { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
@@ -851,7 +966,6 @@ static void pick_row(const gui_app_t *app, pick_kind_t k, Clay_ElementId row_id,
  * deliberately does not. */
 static void render_pick_sheet(gui_app_t *app)
 {
-    (void)app;
     if (s_pick == PICK_NONE) return;
     int n = pick_count(s_pick);
     if (n <= 0) { s_pick = PICK_NONE; return; }
@@ -881,8 +995,8 @@ static void render_pick_sheet(gui_app_t *app)
         CLAY_TEXT(make_string(pick_title(s_pick)),
                   CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_HEADING,
                                      .textColor = to_clay_color(COLOR_TEXT) }));
-        int sel = pick_selected(s_pick);
-        if (n > 24) n = 24;   /* the sheet is a list, not a scroll view */
+        int sel = pick_selected(app, s_pick);
+        if (n > PICK_MAX_ROWS) n = PICK_MAX_ROWS;   /* the sheet is a list, not a scroll view */
         for (int i = 0; i < n; i++) {
             bool chosen = (i == sel);
             CLAY(CLAY_IDI("UsbRefPickOpt", i), {
@@ -1057,8 +1171,8 @@ void gui_usbref_settings_render(gui_app_t *app)
                                        ? app->settings.usbref_device_path
                                        : "(no USB video device)");
                         } else if (pv_sel >= 0 && (size_t)pv_sel < n_pv) {
-                            snprintf(pv_label, sizeof(pv_label), "%s  %s",
-                                     pv[pv_sel].card, pv[pv_sel].path);
+                            device_display_name(pv, n_pv, (size_t)pv_sel,
+                                                pv_label, sizeof(pv_label));
                         } else {
                             snprintf(pv_label, sizeof(pv_label), "(select a device)");
                         }
@@ -1179,6 +1293,15 @@ void gui_usbref_settings_render(gui_app_t *app)
                         CLAY_TEXT((au_on && au_ok) ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(au_fg) }));
                     }
                     CLAY_TEXT(CLAY_STRING("Record dongle audio in the MKV"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(au_fg) }));
+                }
+                /* Which card: Auto follows the video device's USB port;
+                 * a named card is for a dongle whose audio is elsewhere.
+                 * The stream uses the same choice. */
+                {
+                    static char au_dev_buf[128];
+                    pick_row(app, PICK_AUDIO, CLAY_ID("UsbRefAudioDevRow"),
+                             CLAY_ID("UsbRefAudioDevBox"), "Device", au_dev_buf,
+                             sizeof(au_dev_buf));
                 }
                 CLAY(CLAY_ID("UsbRefAudioHintRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .layoutDirection = CLAY_LEFT_TO_RIGHT } }) {
                     CLAY_TEXT(make_string(au_hint), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_VU_CLIP, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
@@ -1612,7 +1735,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
     /* A list is up: it is modal over the dialog, so nothing else is asked. */
     if (s_pick != PICK_NONE) {
         int n = pick_count(s_pick);
-        if (n > 24) n = 24;
+        if (n > PICK_MAX_ROWS) n = PICK_MAX_ROWS;
         for (int i = 0; i < n; i++) {
             if (Clay_PointerOver(CLAY_IDI("UsbRefPickOpt", i))) {
                 pick_choose(app, s_pick, i);
@@ -1631,6 +1754,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             { "UsbRefInputBox",   PICK_INPUT },
             { "UsbRefStdBox",     PICK_STANDARD },
             { "UsbRefModeBox",    PICK_MODE },
+            { "UsbRefAudioDevBox", PICK_AUDIO },
         };
         for (size_t bi = 0; bi < sizeof(pick_boxes) / sizeof(pick_boxes[0]); bi++) {
             if (!Clay_PointerOver(Clay_GetElementId(make_string(pick_boxes[bi].id)))) continue;
@@ -1640,6 +1764,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             /* An empty device list is usually a dongle plugged in after launch;
              * rescan rather than making them find the Rescan button first. */
             if (k == PICK_DEVICE && pick_count(k) == 0) gui_preview_refresh_devices();
+            if (k == PICK_AUDIO) audio_cards_refresh(true);
 
             if (pick_enabled(app, k)) {
                 s_pick = k;
