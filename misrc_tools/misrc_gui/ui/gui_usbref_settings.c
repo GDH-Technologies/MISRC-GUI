@@ -17,6 +17,7 @@
 #include "../output/gui_cc_record.h"
 #include "../output/gui_video_record.h"
 #include "../streaming/gui_alsa_device.h"
+#include "../streaming/gui_audio_level.h"
 #include "../streaming/gui_mediamtx.h"
 #include "../streaming/gui_rtsp_stream.h"
 
@@ -50,6 +51,21 @@ static Color ui_disabled_color(Color c)
 /* ------------------------------------------------------------------ state */
 
 static bool s_open = false;
+
+/* Messages about what a click in this dialog did or refused. The main status
+ * bar sits behind the dialog, so a refusal reported only there is invisible
+ * while the dialog is up: this keeps the last message in a fixed line at the
+ * dialog's foot as well, and still sets the bar for when it is closed. */
+static char   s_say[96];
+static double s_say_at = -100.0;
+#define USBREF_SAY_SECONDS 8.0
+
+static void usbref_say(gui_app_t *app, const char *msg)
+{
+    snprintf(s_say, sizeof(s_say), "%s", msg ? msg : "");
+    s_say_at = GetTime();
+    gui_app_set_status(app, msg);
+}
 
 /* Which list picker is up, if any.
  *
@@ -104,6 +120,7 @@ bool gui_usbref_settings_handle_escape(gui_app_t *app)
 {
     (void)app;
     /* Innermost first: a sheet over the dialog is what ESC is asking about. */
+    if (s_pick != PICK_NONE) { s_pick = PICK_NONE; return true; }
     if (s_rtsp_codec_window_open) { s_rtsp_codec_window_open = false; return true; }
     if (s_rec_codec_window_open) { s_rec_codec_window_open = false; return true; }
     if (s_rtsp_lan_confirm_open) {
@@ -202,7 +219,7 @@ static void rtsp_url_copy(gui_app_t *app, int kind, const char *url)
     char msg[64];
     SetClipboardText(url);
     snprintf(msg, sizeof(msg), "%s URL copied", rtsp_url_kind_label(kind));
-    gui_app_set_status(app, msg);
+    usbref_say(app, msg);
 }
 
 /* Start or stop the stream from the panel toggle.
@@ -218,13 +235,13 @@ bool gui_usbref_set_rtsp_stream(gui_app_t *app, bool want)
         gui_rtsp_stream_finish();
         app->settings.usbref_rtsp_enabled = false;
         gui_settings_save(&app->settings);
-        gui_app_set_status(app, "Stream stopped");
+        usbref_say(app, "Stream stopped");
         return true;
     }
     if (gui_rtsp_stream_is_running()) return true;
 
     if (!gui_mediamtx_probe()) {
-        gui_app_set_status(app, "mediamtx was not found; the stream cannot be started");
+        usbref_say(app, "mediamtx was not found; the stream cannot be started");
         return false;
     }
 
@@ -232,7 +249,7 @@ bool gui_usbref_set_rtsp_stream(gui_app_t *app, bool want)
     if (ps.width == 0 || ps.height == 0) {
         /* The stream is a tee off the preview; without a connected device there
          * is no geometry to negotiate and nothing to publish. */
-        gui_app_set_status(app, "Connect the USB preview before starting the stream");
+        usbref_say(app, "Connect the USB preview before starting the stream");
         return false;
     }
 
@@ -258,14 +275,14 @@ bool gui_usbref_set_rtsp_stream(gui_app_t *app, bool want)
 
     char err[192] = {0};
     if (gui_rtsp_stream_start(&opts, err, sizeof(err)) != 0) {
-        gui_app_set_status(app, err[0] ? err : "the stream could not be started");
+        usbref_say(app, err[0] ? err : "the stream could not be started");
         return false;
     }
     app->settings.usbref_rtsp_enabled = true;
     gui_settings_save(&app->settings);
     /* start() only launches. Whether ffmpeg survived shows up in the panel a
      * moment later, via gui_rtsp_stream_poll(). */
-    gui_app_set_status(app, "Starting the stream...");
+    usbref_say(app, "Starting the stream...");
     return true;
 }
 
@@ -916,13 +933,13 @@ static void pick_choose(gui_app_t *app, pick_kind_t k, int i)
             char dev[sizeof(app->settings.usbref_rtsp_audio_device)] = "";
             if (i > 0 && i <= s_n_audio_cards &&
                 gui_alsa_device_for_card(s_audio_cards[i - 1].id, dev, sizeof(dev)) != 0) {
-                gui_app_set_status(app, "that card's name is too long to save");
+                usbref_say(app, "that card's name is too long to save");
                 return;
             }
             snprintf(app->settings.usbref_rtsp_audio_device,
                      sizeof(app->settings.usbref_rtsp_audio_device), "%s", dev);
             gui_settings_save(&app->settings);
-            gui_app_set_status(app, dev[0] ? "Dongle audio comes from the chosen card"
+            usbref_say(app, dev[0] ? "Dongle audio comes from the chosen card"
                                            : "Dongle audio comes from the video device's USB port");
             return;
         }
@@ -1080,7 +1097,8 @@ void gui_usbref_settings_render(gui_app_t *app)
     render_rec_codec_window(app);
     render_rtsp_lan_confirm(app);
 
-    if (!s_open) { s_pick = PICK_NONE; return; }
+    /* Closed: nothing in here may keep the dongle's audio open. */
+    if (!s_open) { s_pick = PICK_NONE; gui_audio_level_want(""); return; }
 
     /* No backdrop, deliberately -- see the header. The window alone floats, at
      * the same layer the codec sheet uses to clear the settings panel (0) and
@@ -1184,6 +1202,19 @@ void gui_usbref_settings_render(gui_app_t *app)
                         }
                     }
                 }
+                /* Why the list is empty. The scan counts nodes it could not
+                 * open, so a permission problem no longer reads as "no
+                 * dongle". Appears and goes only when the list changes (a
+                 * Rescan), never per frame. */
+                if (!pv_is_client && n_pv == 0) {
+                    static char pv_why[160];
+                    preview_scan_diag_t pv_diag = gui_preview_scan_diag();
+                    gui_preview_empty_hint(&pv_diag, n_pv, app->settings.usbref_device_bus,
+                                           pv_why, sizeof(pv_why));
+                    CLAY(CLAY_ID("PreviewEmptyHint"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                        CLAY_TEXT(make_string(pv_why), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+                    }
+                }
             }
 
             /* Which jack. Live-switchable, so it stays usable with a tape
@@ -1228,25 +1259,29 @@ void gui_usbref_settings_render(gui_app_t *app)
                                              : (am == 3) ? "Square" : "Auto";
                     CLAY_TEXT(make_string(aspect_label), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
                 }
-                /* Preview-only, and labelled so nobody expects it in
-                 * the file. Each box steps by 2 and wraps at 32. */
+            }
+
+            /* Crop gets its own row: four edge boxes and a Reset do not fit
+             * beside Aspect. Preview-only, and labelled so nobody expects it
+             * in the file. Click a box to add 2 lines, Shift-click to take 2
+             * off, Reset to clear all four. */
+            CLAY(CLAY_ID("PreviewCropRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 8 } }) {
                 CLAY_TEXT(CLAY_STRING("Crop (preview only)"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
-                static char crop_t_buf[8], crop_b_buf[8], crop_l_buf[8], crop_r_buf[8];
-                snprintf(crop_t_buf, sizeof(crop_t_buf), "T%d", app->settings.usbref_crop_top);
-                snprintf(crop_b_buf, sizeof(crop_b_buf), "B%d", app->settings.usbref_crop_bottom);
-                snprintf(crop_l_buf, sizeof(crop_l_buf), "L%d", app->settings.usbref_crop_left);
-                snprintf(crop_r_buf, sizeof(crop_r_buf), "R%d", app->settings.usbref_crop_right);
-                CLAY(CLAY_ID("PreviewCropTop"), { .layout = { .sizing = { CLAY_SIZING_FIXED(46), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                    CLAY_TEXT(make_string(crop_t_buf), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
+                static char crop_buf[4][12];
+                static const char *crop_ids[4] = { "PreviewCropTop", "PreviewCropBottom", "PreviewCropLeft", "PreviewCropRight" };
+                static const char *crop_names[4] = { "Top", "Bottom", "Left", "Right" };
+                const int crop_vals[4] = { app->settings.usbref_crop_top, app->settings.usbref_crop_bottom,
+                                           app->settings.usbref_crop_left, app->settings.usbref_crop_right };
+                bool crop_any = false;
+                for (int ci = 0; ci < 4; ci++) {
+                    snprintf(crop_buf[ci], sizeof(crop_buf[ci]), "%s %d", crop_names[ci], crop_vals[ci]);
+                    if (crop_vals[ci] > 0) crop_any = true;
+                    CLAY(Clay_GetElementId(make_string(crop_ids[ci])), { .layout = { .sizing = { CLAY_SIZING_FIXED(76), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(crop_vals[ci] > 0 ? COLOR_BUTTON_HOVER : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                        CLAY_TEXT(make_string(crop_buf[ci]), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
+                    }
                 }
-                CLAY(CLAY_ID("PreviewCropBottom"), { .layout = { .sizing = { CLAY_SIZING_FIXED(46), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                    CLAY_TEXT(make_string(crop_b_buf), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
-                }
-                CLAY(CLAY_ID("PreviewCropLeft"), { .layout = { .sizing = { CLAY_SIZING_FIXED(46), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                    CLAY_TEXT(make_string(crop_l_buf), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
-                }
-                CLAY(CLAY_ID("PreviewCropRight"), { .layout = { .sizing = { CLAY_SIZING_FIXED(46), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                    CLAY_TEXT(make_string(crop_r_buf), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
+                CLAY(CLAY_ID("PreviewCropReset"), { .layout = { .sizing = { CLAY_SIZING_FIXED(58), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                    CLAY_TEXT(CLAY_STRING("Reset"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(crop_any ? COLOR_TEXT : COLOR_TEXT_DIM) }));
                 }
             }
 
@@ -1305,6 +1340,49 @@ void gui_usbref_settings_render(gui_app_t *app)
                 }
                 CLAY(CLAY_ID("UsbRefAudioHintRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .layoutDirection = CLAY_LEFT_TO_RIGHT } }) {
                     CLAY_TEXT(make_string(au_hint), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_VU_CLIP, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+                }
+
+                /* Live level. The probe is an ffmpeg child on the same dsnoop
+                 * device the recording uses, so it runs only while this dialog
+                 * is open and nothing else holds the card (a recording or the
+                 * RTSP stream is the consumer that matters; a second opener
+                 * costs the dongle buffer headroom it does not have). Every
+                 * box here is FIXED size: a readout that changes width would
+                 * resize this centre-attached window. */
+                if (!gui_net_is_client(app)) {
+                    char lv_dev[128];
+                    bool lv_dev_ok = usbref_audio_resolve(app, lv_dev, sizeof(lv_dev));
+                    gui_rtsp_stream_status_t lv_rs = gui_rtsp_stream_get_status();
+                    bool lv_busy = gui_video_record_get_status().running ||
+                                   lv_rs.running || lv_rs.starting;
+                    gui_audio_level_want((lv_dev_ok && !lv_busy) ? lv_dev : "");
+                    gui_audio_level_poll();
+                    audio_level_status_t lv = gui_audio_level_status();
+                    static char lv_txt[40];
+                    float lv_fill = 0.0f;
+                    Color lv_col = (Color){ 70, 190, 90, 255 };
+                    if (!lv_dev_ok)            snprintf(lv_txt, sizeof(lv_txt), "no audio device");
+                    else if (lv_busy)          snprintf(lv_txt, sizeof(lv_txt), "in use by recording/stream");
+                    else if (lv.state == AUDIO_LEVEL_FAILED) snprintf(lv_txt, sizeof(lv_txt), "unavailable");
+                    else if (lv.state == AUDIO_LEVEL_LIVE) {
+                        lv_fill = gui_audio_level_fill(lv.peak_db);
+                        if (lv.peak_db > -3.0f)       lv_col = (Color){ 220, 70, 60, 255 };
+                        else if (lv.peak_db > -12.0f) lv_col = (Color){ 225, 190, 60, 255 };
+                        if (lv.peak_db <= -89.0f) snprintf(lv_txt, sizeof(lv_txt), "silent");
+                        else snprintf(lv_txt, sizeof(lv_txt), "%.0f dBFS", (double)lv.peak_db);
+                    }
+                    else                       snprintf(lv_txt, sizeof(lv_txt), "listening...");
+                    CLAY(CLAY_ID("UsbRefLevelRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(20) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
+                        CLAY(CLAY_ID("UsbRefLevelLabel"), { .layout = { .sizing = { CLAY_SIZING_FIXED(74), CLAY_SIZING_FIXED(20) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+                            CLAY_TEXT(CLAY_STRING("Level"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+                        }
+                        CLAY(CLAY_ID("UsbRefLevelBar"), { .layout = { .sizing = { CLAY_SIZING_FIXED(220), CLAY_SIZING_FIXED(12) } }, .backgroundColor = to_clay_color((Color){ 25, 25, 30, 255 }), .cornerRadius = CLAY_CORNER_RADIUS(3) }) {
+                            CLAY(CLAY_ID("UsbRefLevelFill"), { .layout = { .sizing = { CLAY_SIZING_FIXED(220.0f * lv_fill), CLAY_SIZING_FIXED(12) } }, .backgroundColor = to_clay_color(lv_col), .cornerRadius = CLAY_CORNER_RADIUS(3) }) { }
+                        }
+                        CLAY(CLAY_ID("UsbRefLevelText"), { .layout = { .sizing = { CLAY_SIZING_FIXED(190), CLAY_SIZING_FIXED(20) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+                            CLAY_TEXT(make_string(lv_txt), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+                        }
+                    }
                 }
             }
 
@@ -1510,6 +1588,14 @@ void gui_usbref_settings_render(gui_app_t *app)
                                     CLAY_TEXT(make_string(rs_hint), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_VU_CLIP, .textColor = to_clay_color(hint_fg) }));
                                 }
         }
+
+        /* Always present, fixed height: a line that came and went would
+         * resize this centre-attached window. Outside the scrolling body so
+         * it stays in view. */
+        CLAY(CLAY_ID("UsbRefSayRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(18) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+            bool say_live = (GetTime() - s_say_at) < USBREF_SAY_SECONDS;
+            CLAY_TEXT(make_string(say_live ? s_say : ""), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT) }));
+        }
     }
 
     /* After the window, so it floats over it. */
@@ -1576,7 +1662,7 @@ bool gui_usbref_settings_handle_captions_click(gui_app_t *app)
          * the moment the operator presses RECORD. The hint says
          * which link in the chain is missing. */
         if (gui_cc_record_probe() != CC_PROBE_OK) {
-            gui_app_set_status(app, gui_cc_record_probe_hint());
+            usbref_say(app, gui_cc_record_probe_hint());
         } else {
             app->settings.usbref_cc_enabled = !app->settings.usbref_cc_enabled;
             gui_settings_save(&app->settings);
@@ -1607,7 +1693,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             for (int e = 0; e < 3; e++) {
                 if (!Clay_PointerOver(CLAY_IDI("RtspCodecEnc", e))) continue;
                 if (e == 1 && !gui_rtsp_stream_has_nvenc()) {
-                    gui_app_set_status(app, "This ffmpeg cannot encode with NVENC");
+                    usbref_say(app, "This ffmpeg cannot encode with NVENC");
                     break;
                 }
                 app->settings.usbref_rtsp_encoder = e;
@@ -1655,7 +1741,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             over_control = true;
         if (!over_control) return true;
         if (rec_codec_locked(app)) {
-            gui_app_set_status(app, gui_net_is_client(app)
+            usbref_say(app, gui_net_is_client(app)
                 ? "Not connected, or the server is recording"
                 : "The reference video is recording; these apply to the next recording");
             return true;
@@ -1665,7 +1751,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             if (!Clay_PointerOver(CLAY_IDI("RecCodecCodec", c))) continue;
             video_codec_t vc = c == 1 ? VIDEO_CODEC_FFV1 : VIDEO_CODEC_H264;
             if (!gui_net_is_client(app) && !gui_video_record_codec_available(vc)) {
-                gui_app_set_status(app, c == 1 ? "This ffmpeg cannot encode FFV1"
+                usbref_say(app, c == 1 ? "This ffmpeg cannot encode FFV1"
                                                : "This ffmpeg cannot encode H.264 (libx264)");
             } else if (st->usbref_codec != c) {
                 st->usbref_codec = c;
@@ -1719,13 +1805,13 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             app->settings.usbref_rtsp_lan = true;
             gui_settings_save(&app->settings);
             s_rtsp_lan_confirm_open = false;
-            gui_app_set_status(app, "The stream will be shared on the network");
+            usbref_say(app, "The stream will be shared on the network");
         } else if (Clay_PointerOver(CLAY_ID("RtspLanConfirmCancel"))) {
             /* Deliberately does NOT set usbref_rtsp_lan_acknowledged: declining is
              * not an answer worth remembering, and the warning should come
              * back if they change their mind later. */
             s_rtsp_lan_confirm_open = false;
-            gui_app_set_status(app, "The stream stays on this machine");
+            usbref_say(app, "The stream stays on this machine");
         }
         return true;
     }
@@ -1769,15 +1855,15 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             if (pick_enabled(app, k)) {
                 s_pick = k;
             } else if (pick_count(k) == 0) {
-                gui_app_set_status(app, "no USB video device found");
+                usbref_say(app, "no USB video device found");
             } else if (gui_net_is_client(app)) {
-                gui_app_set_status(app, "the server owns the capture device");
+                usbref_say(app, "the server owns the capture device");
             } else if (gui_rtsp_stream_is_running() || gui_video_record_is_running()) {
                 /* Both outputs are tees off this device; swapping it under them
                  * would change geometry mid-encode. */
-                gui_app_set_status(app, "stop the stream and reference video first");
+                usbref_say(app, "stop the stream and reference video first");
             } else if (k != PICK_INPUT) {
-                gui_app_set_status(app, "disconnect the preview before changing that");
+                usbref_say(app, "disconnect the preview before changing that");
             }
             return true;
         }
@@ -1792,7 +1878,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
         gui_preview_refresh_devices();
         size_t n_pv = 0;
         (void)gui_preview_devices(&n_pv);
-        gui_app_set_status(app, n_pv ? "USB video devices rescanned"
+        usbref_say(app, n_pv ? "USB video devices rescanned"
                                      : "no USB video device found");
     }
     /* Aspect cycles Auto -> 4:3 -> 16:9 -> Square. It is safe at any
@@ -1806,13 +1892,13 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
     if (Clay_PointerOver(CLAY_ID("ToggleUsbRefAudio"))) {
         char hint[200];
         if (!usbref_audio_usable(app, hint, sizeof(hint))) {
-            gui_app_set_status(app, hint);
+            usbref_say(app, hint);
         } else if (gui_net_is_client(app) && gui_ui_settings_locked(app)) {
-            gui_app_set_status(app, "Not connected, or the server is recording");
+            usbref_say(app, "Not connected, or the server is recording");
         } else {
             app->settings.usbref_audio_enabled = !app->settings.usbref_audio_enabled;
             gui_settings_save(&app->settings);
-            gui_app_set_status(app, app->settings.usbref_audio_enabled
+            usbref_say(app, app->settings.usbref_audio_enabled
                 ? "Dongle audio will be recorded in the reference MKV"
                 : "Dongle audio will not be recorded");
         }
@@ -1822,9 +1908,9 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
         gui_preview_set_aspect_mode(app->settings.usbref_aspect);
         gui_settings_save(&app->settings);
     }
-    /* Crop steps by 2 and wraps at 32: an edge mask is a handful of
-     * lines, and a wrap is how you get back to 0 without a second
-     * control. Preview-only, so nothing here can touch a recording. */
+    /* Crop: click adds 2 lines (wrapping to 0 past 32), Shift-click takes 2
+     * off (wrapping to 32 below 0), Reset clears all four. Preview-only, so
+     * nothing here can touch a recording. */
     {
         struct { const char *id; int *field; } crop_boxes[] = {
             { "PreviewCropTop",    &app->settings.usbref_crop_top },
@@ -1832,15 +1918,28 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             { "PreviewCropLeft",   &app->settings.usbref_crop_left },
             { "PreviewCropRight",  &app->settings.usbref_crop_right },
         };
-        for (size_t ci = 0; ci < sizeof(crop_boxes) / sizeof(crop_boxes[0]); ci++) {
-            if (!Clay_PointerOver(Clay_GetElementId(make_string(crop_boxes[ci].id)))) continue;
-            *crop_boxes[ci].field = (*crop_boxes[ci].field + 2) % 34;
+        bool crop_changed = false;
+        if (Clay_PointerOver(CLAY_ID("PreviewCropReset"))) {
+            for (size_t ci = 0; ci < sizeof(crop_boxes) / sizeof(crop_boxes[0]); ci++) {
+                if (*crop_boxes[ci].field != 0) crop_changed = true;
+                *crop_boxes[ci].field = 0;
+            }
+        } else {
+            const bool down = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+            for (size_t ci = 0; ci < sizeof(crop_boxes) / sizeof(crop_boxes[0]); ci++) {
+                if (!Clay_PointerOver(Clay_GetElementId(make_string(crop_boxes[ci].id)))) continue;
+                *crop_boxes[ci].field = down ? (*crop_boxes[ci].field + 32) % 34
+                                             : (*crop_boxes[ci].field + 2) % 34;
+                crop_changed = true;
+                break;
+            }
+        }
+        if (crop_changed) {
             gui_preview_set_crop(app->settings.usbref_crop_top,
                                  app->settings.usbref_crop_bottom,
                                  app->settings.usbref_crop_left,
                                  app->settings.usbref_crop_right);
             gui_settings_save(&app->settings);
-            break;
         }
     }
     if (Clay_PointerOver(CLAY_ID("PreviewConnectBtn"))) {
@@ -1851,7 +1950,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
                         pv_st.state == PREVIEW_STATE_POPPED_OUT);
         if (pv_live) {
             if (gui_rtsp_stream_is_running()) {
-                gui_app_set_status(app, "stop the RTSP stream before disconnecting the preview");
+                usbref_say(app, "stop the RTSP stream before disconnecting the preview");
             } else {
                 gui_preview_disconnect();
             }
@@ -1863,10 +1962,10 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
                 (void)gui_preview_devices(&n_pv);
             }
             if (n_pv == 0) {
-                gui_app_set_status(app, "no USB video device found");
+                usbref_say(app, "no USB video device found");
             } else if (gui_preview_connect() != 0) {
                 preview_status_t ps = gui_preview_get_status();
-                gui_app_set_status(app, ps.err_text[0] ? ps.err_text
+                usbref_say(app, ps.err_text[0] ? ps.err_text
                                                        : "the USB preview could not be opened");
             } else {
                 gui_ui_remember_preview_device(app);
@@ -1878,21 +1977,31 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
             /* Flipping the server's saved switch through /set starts
              * or stops its stream (gui_ui_apply_remote_setting). */
             if (gui_ui_settings_locked(app)) {
-                gui_app_set_status(app, "Not connected, or the server is recording");
+                usbref_say(app, "Not connected, or the server is recording");
             } else {
                 app->settings.usbref_rtsp_enabled = !app->settings.usbref_rtsp_enabled;
                 gui_settings_save(&app->settings);
-                gui_app_set_status(app, app->settings.usbref_rtsp_enabled
+                usbref_say(app, app->settings.usbref_rtsp_enabled
                     ? "Requested the stream start on the server"
                     : "Requested the stream stop on the server");
             }
         } else if (gui_rtsp_stream_get_status().starting) {
             /* Tearing down an attempt that has not resolved yet would
              * race the poll that is about to judge it. */
-            gui_app_set_status(app, "the stream is still starting");
+            usbref_say(app, "the stream is still starting");
         } else {
             gui_ui_toggle_rtsp_stream(app);
         }
+    }
+    /* Dimmed means refused: these three are drawn disabled when mediamtx is
+     * missing, so they must not act then either. A net client edits the
+     * server's settings and mediamtx here is not the point. */
+    const bool mtx_usable = gui_net_is_client(app) || gui_mediamtx_probe();
+    static const char *const mtx_gated[] = { "RtspEncoderBox", "ToggleRtspPassword", "RtspBindBox" };
+    for (size_t gi = 0; !mtx_usable && gi < sizeof(mtx_gated) / sizeof(mtx_gated[0]); gi++) {
+        if (!Clay_PointerOver(Clay_GetElementId(make_string(mtx_gated[gi])))) continue;
+        usbref_say(app, "mediamtx was not found, so the stream settings are unavailable");
+        return true;
     }
     if (Clay_PointerOver(CLAY_ID("RtspEncoderBox"))) {
         /* Opens even while streaming: the window shows the settings in
@@ -1908,17 +2017,17 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
          * password the server is not enforcing. */
         app->settings.usbref_rtsp_password = !app->settings.usbref_rtsp_password;
         gui_settings_save(&app->settings);
-        gui_app_set_status(app, app->settings.usbref_rtsp_password
+        usbref_say(app, app->settings.usbref_rtsp_password
             ? "Viewers will need a password; it appears when the stream starts"
             : "The stream will be open to anyone who can reach it");
     }
     if (Clay_PointerOver(CLAY_ID("RtspPasswordCopy"))) {
         const char *pw = gui_net_is_client(app) ? "" : gui_mediamtx_read_password();
         if (gui_net_is_client(app)) {
-            gui_app_set_status(app, "The stream password is shown on the server");
+            usbref_say(app, "The stream password is shown on the server");
         } else if (pw[0]) {
             SetClipboardText(pw);
-            gui_app_set_status(app, "Stream password copied");
+            usbref_say(app, "Stream password copied");
         }
     }
     if (Clay_PointerOver(CLAY_ID("RtspBindBox")) && !gui_rtsp_stream_is_running() &&
@@ -1949,10 +2058,10 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
                     OpenURL(url);
                     snprintf(msg, sizeof(msg), "Opening the %s URL...",
                              rtsp_url_kind_label(u));
-                    gui_app_set_status(app, msg);
+                    usbref_say(app, msg);
                 } else {
                     /* Copying still works: the clipboard is not a shell. */
-                    gui_app_set_status(app,
+                    usbref_say(app,
                         "That URL will not be opened - it is not a plain "
                         "rtsp:// or http:// address");
                 }
@@ -1963,7 +2072,7 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
         /* Opens even while recording: the window shows what is in force and
          * greys it, which is more use than a box that does nothing. */
         if (!gui_net_is_client(app) && !gui_video_record_probe()) {
-            gui_app_set_status(app, "ffmpeg was not found - install it or set ffmpeg_path in the settings file");
+            usbref_say(app, "ffmpeg was not found - install it or set ffmpeg_path in the settings file");
         } else {
             s_rec_codec_window_open = true;
         }

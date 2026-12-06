@@ -59,6 +59,7 @@
 #include "../input/gui_preview_v4l2.h"
 #include "../output/gui_video_record.h"
 #include "../output/gui_cc_record.h"
+#include "../streaming/gui_audio_level.h"
 #include "../streaming/gui_mediamtx.h"
 #include "../streaming/gui_rtsp_stream.h"
 #include "../processing/gui_extract.h"
@@ -143,6 +144,7 @@ static void print_usage(const char *program_name) {
             "Diagnostics (headless, no window):\n"
             "  --preview-dump-frame <device> <out.ppm>\n"
             "  --preview-match-selftest | --config <path> --usbref-resolve-device\n"
+            "  --audio-level-selftest | --audio-level-test <alsa-device|lavfi:graph> [secs]\n"
             "  --video-probe | --video-settings-test | --video-name-test\n"
             "  --cc-probe [--live] | --cc-argv-dump [device] [dir]\n"
             "  --cc-record-test <device> <dir> [secs] [kill|hang|bad-args|busy]\n"
@@ -1553,6 +1555,14 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--preview-selftest") == 0) {
             return gui_preview_selftest_main();
+        }
+        if (strcmp(argv[i], "--audio-level-selftest") == 0) {
+            return gui_audio_level_selftest_main();
+        }
+        if (strcmp(argv[i], "--audio-level-test") == 0) {
+            const char *dev = (i + 1 < argc) ? argv[i + 1] : NULL;
+            int secs = (i + 2 < argc) ? atoi(argv[i + 2]) : 3;
+            return gui_audio_level_test_main(dev, secs);
         }
         if (strcmp(argv[i], "--preview-match-selftest") == 0) {
             return gui_preview_match_selftest_main();

@@ -2394,6 +2394,42 @@ def check_usbref_encode_options(repo_root: Path) -> int:
     return 0
 
 
+def check_usbref_audio_level_probe(repo_root: Path) -> int:
+    """The dialog's live audio level (fork-only). The GUI process runs the RF
+    capture and never opens ALSA, so the level comes from an ffmpeg child that
+    gui_audio_level.c reads through a pipe. Three things must hold:
+
+      - the module has no ALSA call (no snd_pcm_open, no alsa/asoundlib.h);
+      - the dialog starts the probe only while no recording and no RTSP stream
+        holds the card (a second opener costs the dongle's 341 ms dsnoop buffer
+        headroom, the xruns the recorder's -tune zerolatency note records);
+      - the meter sits in FIXED-size boxes, because a readout that changed width
+        would resize the centre-attached dialog."""
+    mod = repo_root / "misrc_tools/misrc_gui/streaming/gui_audio_level.c"
+    ui = repo_root / "misrc_tools/misrc_gui/ui/gui_usbref_settings.c"
+    for f in (mod, ui):
+        if not f.is_file():
+            return fail(f"{f.relative_to(repo_root)} is missing")
+    m = read_text(mod)
+    for banned in ("snd_pcm_open", "alsa/asoundlib.h", "snd_pcm_"):
+        if banned in m:
+            return fail(f"gui_audio_level.c uses {banned}: the level must come from an ffmpeg "
+                        "child, never ALSA in the GUI process")
+    u = read_text(ui)
+    want = u.find("gui_audio_level_want(")
+    if want < 0:
+        return fail("gui_usbref_settings.c no longer drives the audio level probe")
+    gate = u.rfind("lv_busy", 0, u.find("gui_audio_level_want((", 0) + 1) if "gui_audio_level_want((" in u else -1
+    if gate < 0 or "gui_video_record_get_status().running" not in u or "lv_rs.running" not in u:
+        return fail("gui_usbref_settings.c starts the audio level probe without checking that "
+                    "the reference recording and the RTSP stream are idle")
+    for box in ("UsbRefLevelBar", "UsbRefLevelText"):
+        i = u.find(f'CLAY_ID("{box}")')
+        if i < 0 or "CLAY_SIZING_FIXED" not in u[i:i + 160]:
+            return fail(f"{box} is not a fixed-size box: a live readout would resize the dialog")
+    return 0
+
+
 def check_usbref_audio_contract(repo_root: Path) -> int:
     """The dongle's audio in the reference MKV (fork-only). Its A/V sync rests
     on a handful of ffmpeg arguments that each look optional and are not:
@@ -6677,6 +6713,32 @@ def check_usbref_device_match_post_build(gui_path: Path) -> int:
     return 0
 
 
+def check_audio_level_post_build(gui_path: Path) -> int:
+    """Run the built GUI's --audio-level-selftest (the ametadata line parser and
+    the meter fill) and, when ffmpeg is on PATH, --audio-level-test against a
+    synthetic 440 Hz source: the child must start, report a peak through the
+    stderr pipe and be reaped, with no sound card involved."""
+    try:
+        ran = subprocess.run([str(gui_path), "--audio-level-selftest"],
+                             capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return fail("misrc_gui --audio-level-selftest timed out")
+    if ran.returncode != 0 or "audio level selftest: PASS" not in ran.stdout:
+        return fail(f"misrc_gui --audio-level-selftest failed (rc={ran.returncode}):\n"
+                    f"{ran.stdout.strip()[-2000:]}")
+    if sys.platform.startswith("linux") and shutil.which("ffmpeg"):
+        try:
+            live = subprocess.run([str(gui_path), "--audio-level-test",
+                                   "lavfi:sine=frequency=440:sample_rate=48000,volume=0.25", "3"],
+                                  capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return fail("misrc_gui --audio-level-test timed out")
+        if live.returncode != 0 or "[AUTO] level:" not in live.stdout:
+            return fail(f"misrc_gui --audio-level-test produced no reading (rc={live.returncode}):\n"
+                        f"{live.stdout.strip()[-1500:]}\n{live.stderr.strip()[-1000:]}")
+    return 0
+
+
 def check_video_timeline_post_build(gui_path: Path) -> int:
     """Run the built GUI's --video-timeline-selftest: frames placed on the
     reference MKV's fixed-rate timeline by their own timestamps stay within one
@@ -7051,6 +7113,7 @@ def main() -> int:
         ("no self-install over a GDH build", lambda: check_no_self_install(repo_root)),
         ("CLI FLAC keeps the true total_samples", lambda: check_cli_flac_true_total_samples(repo_root)),
         ("USB reference audio contract", lambda: check_usbref_audio_contract(repo_root)),
+        ("USB reference audio level probe", lambda: check_usbref_audio_level_probe(repo_root)),
         ("USB reference encode options", lambda: check_usbref_encode_options(repo_root)),
         ("text field caret font matches its draw font", lambda: check_text_field_caret_font(repo_root)),
         ("docs folder layout contract", lambda: check_docs_layout_contract(repo_root)),
@@ -7093,6 +7156,7 @@ def main() -> int:
         checks.append(("session launch file selftest (post-build)", lambda: check_session_launch_file_post_build(args.gui_path)))
         checks.append(("capture metadata selftest (post-build)", lambda: check_capture_metadata_post_build(args.gui_path)))
         checks.append(("USB reference dongle matched by port (post-build)", lambda: check_usbref_device_match_post_build(args.gui_path)))
+        checks.append(("USB reference audio level probe (post-build)", lambda: check_audio_level_post_build(args.gui_path)))
         checks.append(("video timeline selftest (post-build)", lambda: check_video_timeline_post_build(args.gui_path)))
         checks.append(("video encode selftest (post-build)", lambda: check_video_encode_post_build(args.gui_path)))
         checks.append(("record gate selftest (post-build)", lambda: check_record_gate_post_build(args.gui_path)))
