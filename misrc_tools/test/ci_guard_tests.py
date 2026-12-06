@@ -3677,6 +3677,46 @@ def check_desktop_sized_cursor(repo_root: Path) -> int:
     return 0
 
 
+def check_exact_size_ui_text(repo_root: Path) -> int:
+    """UI text is drawn from atlases rasterized at its on-screen pixel size and
+    placed on whole pixels (gui_font.c), not minified from the 128 px atlas,
+    which blurred every stem. Both embedded fonts must be registered, the pen
+    must keep the measurement metrics (font_advance) so layout never moves, and
+    anything the snapped path cannot draw falls back to the scaled path.
+    gui_font_test.c covers the arithmetic; this pins the wiring."""
+    base = repo_root / "misrc_tools/misrc_gui"
+    try:
+        gui_c = strip_c_comments(read_text(base / "core/misrc_gui.c"))
+        font_c = strip_c_comments(read_text(base / "ui/gui_font.c"))
+    except OSError as exc:
+        return fail(f"exact-size UI text guard: cannot read a source file: {exc}")
+    for font, data in (("fonts[0]", "inter_font_data"), ("fonts[1]", "space_mono_font_data")):
+        if not re.search(r"gui_font_register_scalable\(\s*" + re.escape(font) + r"\s*,\s*" + data + r"\b", gui_c):
+            return fail(f"misrc_gui.c: {font} is no longer registered with gui_font_register_scalable({font}, "
+                        f"{data}, ...); its text is minified from the 128 px atlas again (blurred)")
+    def body(name: str) -> str:
+        match = re.search(r"\b" + re.escape(name) + r"\([^)]*\)\s*\{(?P<body>.*?)\n\}", font_c, re.S)
+        return match.group("body") if match else ""
+
+    draw = body("void gui_font_draw_text")
+    if not draw or "font_draw_snapped(" not in draw:
+        return fail("gui_font.c: gui_font_draw_text no longer tries the exact-size path (font_draw_snapped)")
+    if "DrawTextEx(" not in draw or "DrawTextCodepoint(" not in draw:
+        return fail("gui_font.c: gui_font_draw_text lost its scaled fallback (DrawTextEx / DrawTextCodepoint) "
+                    "for unregistered fonts and non-uniform transforms")
+    snapped = body("static bool font_draw_snapped")
+    if not snapped or "DrawTextCodepoint(" not in snapped:
+        return fail("gui_font.c: font_draw_snapped must draw a fallback-font glyph the scaled way (DrawTextCodepoint)")
+    step = body("static bool font_snap_next")
+    if not step or "font_advance(" not in step or "roundf(" not in step:
+        return fail("gui_font.c: font_snap_next must advance the pen with font_advance (the measured metrics) "
+                    "and round only the final placement; otherwise text widths no longer match layout")
+    sized = body("static Font font_sized")
+    if not sized or "rlDrawRenderBatchActive()" not in sized:
+        return fail("gui_font.c: font_sized must draw the pending batch before unloading an evicted atlas")
+    return 0
+
+
 def check_ui_zoom_is_desktop_relative(repo_root: Path) -> int:
     """The UI zoom multiplies the desktop's own scale, so 100% is the size of
     every other app. It used to multiply physical pixels: on wm's 2x desktop
@@ -7080,6 +7120,7 @@ def main() -> int:
         ("text field caret font matches its draw font", lambda: check_text_field_caret_font(repo_root)),
         ("docs folder layout contract", lambda: check_docs_layout_contract(repo_root)),
         ("net capture boundaries", lambda: check_net_capture_boundaries(repo_root)),
+        ("exact-size UI text", lambda: check_exact_size_ui_text(repo_root)),
     ]
     if not args.static_only:
         checks.insert(7, ("AppRun runtime behavior", lambda: check_apprun_runtime_behavior(repo_root, icon_path)))

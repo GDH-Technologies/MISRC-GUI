@@ -2390,6 +2390,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     SetTextureFilter(fonts[1].texture, TEXTURE_FILTER_BILINEAR);
+    // Draw both at their on-screen pixel size on whole pixels (gui_font.c);
+    // the 128 px atlases above stay the measurement and fallback fonts.
+    gui_font_register_scalable(fonts[0], inter_font_data, (int)inter_font_data_size, inter_codepoints, 257);
+    gui_font_register_scalable(fonts[1], space_mono_font_data, (int)space_mono_font_data_size, NULL, 256);
 
     // Initialize Clay
     uint64_t clay_memory_size = Clay_MinMemorySize();
