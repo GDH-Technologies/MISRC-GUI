@@ -41,10 +41,51 @@ float gui_audio_level_fill(float peak_db)
     return f;
 }
 
+bool gui_audio_level_device_ok(const char *device)
+{
+    if (!device || !device[0]) return false;
+    static const char *const kinds[] = { "dsnoop", "hw", "plughw", "default", "sysdefault" };
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        size_t n = strlen(kinds[i]);
+        if (strncmp(device, kinds[i], n) != 0) continue;
+        const char *rest = device + n;
+        if (*rest == '\0') return true;
+        if (*rest != ':') return false;
+        for (rest++; *rest; rest++) {
+            char c = *rest;
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                      c == '_' || c == '=' || c == ',' || c == '.' || c == '-';
+            if (!ok) return false;
+        }
+        return strlen(device) < 160;
+    }
+    return false;
+}
+
 int gui_audio_level_selftest_main(void)
 {
     int fails = 0;
     float v = 0;
+    struct { const char *dev; bool ok; } devs[] = {
+        { "dsnoop:CARD=Device,DEV=0,FORMAT=S16_LE,RATE=48000", true },
+        { "hw:2,0", true },
+        { "hw:CARD=Device,DEV=0", true },
+        { "plughw:CARD=wm_ref_audio", true },
+        { "default", true },
+        { "lavfi:amovie=/etc/passwd", false },
+        { "lavfi:sine", false },
+        { "/etc/passwd", false },
+        { "http://example.invalid/x", false },
+        { "dsnoop:CARD=a b", false },
+        { "dsnoop:CARD=a;b", false },
+        { "-f", false },
+        { "", false },
+    };
+    for (size_t i = 0; i < sizeof(devs) / sizeof(devs[0]); i++) {
+        bool pass = gui_audio_level_device_ok(devs[i].dev) == devs[i].ok;
+        printf("%s: device name \"%s\"\n", pass ? "PASS" : "FAIL", devs[i].dev);
+        fails += !pass;
+    }
     struct { const char *line; bool ok; float db; } cases[] = {
         { "lavfi.astats.Overall.Peak_level=-12.345", true, -12.345f },
         { "[Parsed_ametadata_1 @ 0x7f6e] lavfi.astats.Overall.Peak_level=-30.105120", true, -30.10512f },
@@ -90,6 +131,7 @@ extern char **environ;
 
 static struct {
     char   device[160];      /* what was asked for */
+    bool   test_source;      /* device is a lavfi graph: only --audio-level-test may set this */
     pid_t  pid;              /* 0 when no child */
     int    fd;               /* read end of the child's stderr, -1 if none */
     char   buf[512];
@@ -139,7 +181,7 @@ static void spawn_probe(void)
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) < 0) { fail("pipe failed"); return; }
 
-    bool lavfi = strncmp(L.device, "lavfi:", 6) == 0;
+    bool lavfi = L.test_source;
     char *argv[24];
     int n = 0;
     argv[n++] = (char *)ff;
@@ -153,7 +195,7 @@ static void spawn_probe(void)
     if (lavfi) {
         argv[n++] = "-re";
         argv[n++] = "-f"; argv[n++] = "lavfi";
-        argv[n++] = "-i"; argv[n++] = L.device + 6;
+        argv[n++] = "-i"; argv[n++] = L.device;
     } else {
         /* The pinned dsnoop name already fixes format and rate; -ac matches
          * what the recorder asks for. */
@@ -192,25 +234,38 @@ static void spawn_probe(void)
     L.st.note[0] = '\0';
 }
 
-void gui_audio_level_want(const char *device)
+/* `test_source` is true only from gui_audio_level_test_main: a "lavfi:" device
+ * is an ffmpeg filter graph, which can read local files, so it must never be
+ * reachable from a setting. */
+static void level_want(const char *device, bool test_source)
 {
     if (!device || !device[0]) {
         if (L.pid > 0 || L.fd >= 0) kill_child();
         L.device[0] = '\0';
+        L.test_source = false;
         L.st.state = AUDIO_LEVEL_IDLE;
         L.st.note[0] = '\0';
         return;
     }
-    if (strcmp(L.device, device) != 0) {          /* a different device */
+    if (strcmp(L.device, device) != 0 || L.test_source != test_source) {   /* a different device */
         kill_child();
         snprintf(L.device, sizeof(L.device), "%s", device);
+        L.test_source = test_source;
         L.st.state = AUDIO_LEVEL_IDLE;
         L.failed_at = 0.0;
     }
     if (L.pid > 0) return;
+    if (!test_source && !gui_audio_level_device_ok(L.device)) {
+        L.st.state = AUDIO_LEVEL_FAILED;
+        snprintf(L.st.note, sizeof(L.st.note), "not an ALSA device name");
+        L.failed_at = now_s();
+        return;
+    }
     if (L.st.state == AUDIO_LEVEL_FAILED && now_s() - L.failed_at < LEVEL_RETRY_SECONDS) return;
     spawn_probe();
 }
+
+void gui_audio_level_want(const char *device) { level_want(device, false); }
 
 void gui_audio_level_poll(void)
 {
@@ -265,12 +320,15 @@ int gui_audio_level_test_main(const char *device, int seconds)
         return 2;
     }
     if (seconds <= 0) seconds = 3;
-    gui_audio_level_want(device);
+    /* The one place a "lavfi:<graph>" test source is allowed. */
+    const bool lavfi_dev = strncmp(device, "lavfi:", 6) == 0;
+    const char *want_dev = lavfi_dev ? device + 6 : device;
+    level_want(want_dev, lavfi_dev);
     int readings = 0;
     float last = -999.0f;
     double end = now_s() + seconds;
     while (now_s() < end) {
-        gui_audio_level_want(device);
+        level_want(want_dev, lavfi_dev);
         gui_audio_level_poll();
         audio_level_status_t s = gui_audio_level_status();
         if (s.state == AUDIO_LEVEL_FAILED) {
@@ -285,7 +343,7 @@ int gui_audio_level_test_main(const char *device, int seconds)
         struct timespec ts = { 0, 20 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
-    gui_audio_level_want("");
+    level_want("", false);
     printf("audio level test: %d reading(s)\n", readings);
     return readings > 0 ? 0 : 1;
 }

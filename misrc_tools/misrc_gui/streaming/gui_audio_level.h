@@ -32,11 +32,17 @@ typedef struct {
     char  note[96];          /* why FAILED, else "" */
 } audio_level_status_t;
 
+/* True when `device` looks like an ALSA PCM name: dsnoop, hw, plughw, default
+ * or sysdefault, optionally followed by ":" and [A-Za-z0-9_=,.-] only. The
+ * device name comes from a setting a net peer can write, and it ends up as an
+ * ffmpeg argument, so anything else (a lavfi graph, a path, a URL) is refused. */
+bool gui_audio_level_device_ok(const char *device);
+
 /* Ask for a probe on `device` (an ffmpeg ALSA device name, e.g. the pinned
  * "dsnoop:CARD=..."), or stop it with "" / NULL. Idempotent: calling every
- * frame with the same device is free. A "lavfi:<graph>" device feeds a test
- * source instead of ALSA (used by --audio-level-test). A failed probe is
- * retried no sooner than every 3 s. */
+ * frame with the same device is free. Anything that is not an ALSA PCM name
+ * (see gui_audio_level_device_ok) fails the probe with a note and starts
+ * nothing. A failed probe is retried no sooner than every 3 s. */
 void gui_audio_level_want(const char *device);
 
 /* Read the pipe, reap the child, update the status. Call once per frame. */

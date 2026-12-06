@@ -2415,6 +2415,19 @@ def check_usbref_audio_level_probe(repo_root: Path) -> int:
         if banned in m:
             return fail(f"gui_audio_level.c uses {banned}: the level must come from an ffmpeg "
                         "child, never ALSA in the GUI process")
+    # The device name is a setting a net peer can write and it becomes an ffmpeg
+    # argument. A "lavfi:" device is a filter graph that can read local files,
+    # so only the headless test entry may select one; the public entry point
+    # must validate the name as an ALSA PCM.
+    if "gui_audio_level_want(const char *device) { level_want(device, false); }" not in m:
+        return fail("gui_audio_level_want no longer passes test_source=false: a setting could "
+                    "select an ffmpeg lavfi graph")
+    if "!gui_audio_level_device_ok(L.device)" not in m:
+        return fail("gui_audio_level.c no longer validates the device name as an ALSA PCM "
+                    "before starting ffmpeg")
+    if m.count("test_source") < 4 or "L.device + 6" in m:
+        return fail("gui_audio_level.c: the lavfi test source is no longer confined to "
+                    "gui_audio_level_test_main")
     u = read_text(ui)
     want = u.find("gui_audio_level_want(")
     if want < 0:
