@@ -62,9 +62,13 @@ int gui_ui_scale_from_display(float content_scale,
                               float backing_scale)
 {
     float candidate = 1.0f;
+    bool exact = false;
 
     if (scale_signal_is_usable(content_scale)) {
+        // The compositor's or OS's own scale: matched exactly, so the UI is
+        // the size of every other window (1.25 stays 125%, not the grid's 130%).
         candidate = content_scale;
+        exact = true;
     } else if (monitor_px_w > 0 && monitor_mm_w > 0) {
         float inches = (float)monitor_mm_w / GUI_UI_SCALE_MM_PER_INCH;
         candidate = ((float)monitor_px_w / inches) / GUI_UI_SCALE_REFERENCE_DPI;
@@ -81,6 +85,13 @@ int gui_ui_scale_from_display(float content_scale,
     // is viewed from further away, so shrinking its UI would be backwards.
     if (!(candidate > 1.0f)) return GUI_UI_SCALE_DEFAULT_PERCENT;
 
+    if (exact) {
+        long percent = lroundf(candidate * 100.0f);
+        if (percent > GUI_UI_SCALE_MAX_PERCENT) percent = GUI_UI_SCALE_MAX_PERCENT;
+        if (percent <= GUI_UI_SCALE_DEFAULT_PERCENT) return GUI_UI_SCALE_DEFAULT_PERCENT;
+        return (int)percent;
+    }
+    // A DPI estimate is a guess: keep it on the 10% grid.
     return gui_ui_scale_snap_percent(candidate);
 }
 
@@ -89,8 +100,10 @@ bool gui_ui_scale_should_follow(int applied_percent,
                                 bool auto_enabled)
 {
     if (!auto_enabled) return false;
-    return gui_ui_scale_sanitize_percent(applied_percent) !=
-           gui_ui_scale_sanitize_percent(detected_percent);
+    // Clamped, not sanitized: an exact desktop scale (125%) is off the 10%
+    // grid, and sanitizing would turn it into 100% and never follow it.
+    return gui_ui_scale_clamp_effective_percent(applied_percent) !=
+           gui_ui_scale_clamp_effective_percent(detected_percent);
 }
 
 int gui_ui_scale_step_percent(int current_percent, int direction)

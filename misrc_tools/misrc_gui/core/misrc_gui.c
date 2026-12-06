@@ -2213,6 +2213,9 @@ int main(int argc, char **argv) {
      * assets/appimage/misrc_gui.desktop (checked by ci_guard_tests). */
     setenv("RESOURCE_NAME", "misrc_gui", 0);
 #endif
+    // Physical-resolution framebuffer on Wayland: sharp text at fractional
+    // scales (the USB preview window keeps the compositor-scaled one).
+    gui_ui_request_native_scale();
     gui_ui_prepare_window_platform();
     InitWindow(default_window_width, default_window_height, MISRC_WINDOW_CLASS_TITLE);
     SetWindowTitle(window_title);
@@ -2247,8 +2250,32 @@ int main(int argc, char **argv) {
     gui_win32_caption_enable(app.settings.titlebar_app);
     ClearWindowState(FLAG_WINDOW_HIDDEN);
 #endif
-    SetWindowMinSize(min_window_width, min_window_height);
     SetTraceLogLevel(debug_view ? LOG_INFO : LOG_WARNING);
+
+    // Wayland sends the output's (fractional) scale only after the surface's
+    // first commit. Present a few blank frames, for up to 250 ms, so it lands
+    // before the desktop scale is detected below; otherwise the first frames
+    // draw at 100% in a 1.25x framebuffer and jump after the follow debounce.
+    // A 1x output never changes the scale and simply waits the 250 ms out.
+    if (gui_ui_display_is_wayland()) {
+        double scale_wait_until = GetTime() + 0.25;
+        while (gui_ui_get_content_scale() == 1.0f && GetTime() < scale_wait_until) {
+            BeginDrawing();
+            ClearBackground(BLACK);
+            EndDrawing();
+            WaitTime(0.01);
+        }
+        TraceLog(LOG_INFO, "DISPLAY: Wayland output scale %.2f, screen %dx%d, render %dx%d",
+                 (double)gui_ui_get_content_scale(), GetScreenWidth(), GetScreenHeight(),
+                 GetRenderWidth(), GetRenderHeight());
+    }
+    gui_ui_sync_input_scale();
+    {
+        // App sizes are framebuffer pixels; Wayland's window calls take logical units.
+        float unit = gui_ui_window_unit_scale();
+        SetWindowMinSize((int)((float)min_window_width / unit),
+                         (int)((float)min_window_height / unit));
+    }
 
     // Adopt the display's scale before the first frame so a HiDPI panel is
     // never shown an unreadable frame. Deliberately no FLAG_WINDOW_HIGHDPI:
@@ -2269,7 +2296,7 @@ int main(int argc, char **argv) {
         gui_ui_apply_ui_scale(&app.settings);
         TraceLog(LOG_INFO, "DISPLAY: content scale %.2f, monitor %d (%dpx/%dmm)"
                            " -> desktop %d%%%s, zoom %d%% -> UI scale %d%%",
-                 (double)GetWindowScaleDPI().x, startup_monitor,
+                 (double)gui_ui_get_content_scale(), startup_monitor,
                  GetMonitorWidth(startup_monitor),
                  GetMonitorPhysicalWidth(startup_monitor), desktop,
                  app.settings.ui_scale_auto ? "" : " (not followed)",
@@ -2289,14 +2316,14 @@ int main(int argc, char **argv) {
         int monitor = startup_monitor;
         int monitor_width = GetMonitorWidth(monitor);
         int monitor_height = GetMonitorHeight(monitor);
-        // Wayland reports the monitor in physical pixels but sizes windows in
-        // logical units; the compositor's scale is the ratio between them.
+        // Everything here is in framebuffer pixels: Wayland reports the
+        // monitor in physical pixels, and a native-scale window's framebuffer
+        // is physical too. Only the SetWindowSize call converts (logical
+        // units on Wayland). The startup monitor is a guess under Wayland.
         bool wayland = gui_ui_display_is_wayland();
-        float compositor_scale = GetWindowScaleDPI().x;
-        if (wayland && compositor_scale > 1.0f) {
-            monitor_width = (int)((float)monitor_width / compositor_scale);
-            monitor_height = (int)((float)monitor_height / compositor_scale);
-        }
+        float window_unit = gui_ui_window_unit_scale();
+        int current_width = GetScreenWidth();
+        int current_height = GetScreenHeight();
         if (monitor_width > 0 && monitor_height > 0) {
             int fit_width = (int)((float)monitor_width * 0.7f);
             int fit_height = (int)((float)monitor_height * 0.7f);
@@ -2306,9 +2333,13 @@ int main(int argc, char **argv) {
             if (want_height > monitor_height) want_height = monitor_height;
         }
 
-        if (want_width != default_window_width ||
-            want_height != default_window_height) {
-            SetWindowSize(want_width, want_height);
+        // A native-scale Wayland window is always resized once: its scale can
+        // arrive before raylib's framebuffer callback is registered, leaving
+        // raylib at the logical size until the next resize.
+        if (want_width != current_width || want_height != current_height ||
+            window_unit != 1.0f) {
+            SetWindowSize((int)((float)want_width / window_unit),
+                          (int)((float)want_height / window_unit));
             // GLFW keeps the top-left corner, so a grown window can hang off
             // the bottom-right of the display. Skipped under Wayland, where
             // the compositor places windows itself and GLFW only warns.
@@ -2630,6 +2661,9 @@ int main(int argc, char **argv) {
 
     // Main loop
     while (!atomic_load(&do_exit)) {
+        // Before any input is read: the Wayland cursor arrives in logical
+        // units and the output scale can change when the window moves.
+        gui_ui_sync_input_scale();
         if (WindowShouldClose()) {
             /* Never abandon an in-flight finalize: closing mid-write leaves
              * output files with incomplete metadata (seen 2026-08-18). Hold
@@ -2717,6 +2751,10 @@ int main(int argc, char **argv) {
                 ui_scale_auto_deadline = 0.0;
                 if (gui_ui_scale_should_follow(gui_ui_get_desktop_scale_percent(),
                                                detected_percent, true)) {
+                    TraceLog(LOG_INFO, "DISPLAY: desktop scale %d%% -> %d%% (content scale %.2f, screen %dx%d, render %dx%d)",
+                             gui_ui_get_desktop_scale_percent(), detected_percent,
+                             (double)gui_ui_get_content_scale(), GetScreenWidth(), GetScreenHeight(),
+                             GetRenderWidth(), GetRenderHeight());
                     gui_ui_set_desktop_scale_percent(detected_percent);
                     if (app.settings.ui_scale_auto) {
                         gui_ui_apply_ui_scale(&app.settings);
@@ -2813,7 +2851,8 @@ int main(int argc, char **argv) {
             // the scale. This is the one site that fires on every scale
             // change, wherever it came from -- the wheel, the keyboard, the
             // Settings panel, or auto-follow.
-            float min_scale = gui_ui_get_scale_factor();
+            // In window units: logical on Wayland (gui_ui_window_unit_scale).
+            float min_scale = gui_ui_get_scale_factor() / gui_ui_window_unit_scale();
             SetWindowMinSize((int)((float)min_window_width * min_scale),
                              (int)((float)min_window_height * min_scale));
         }

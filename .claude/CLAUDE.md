@@ -380,10 +380,21 @@ Fork-side:
   is a rollback mirror written on the old 75-300 grid and never read back; nothing may set
   `ui_scale_auto = false` on a zoom (guard "UI zoom is relative to the desktop"). Both windows
   call `SetMouseCursor(MOUSE_CURSOR_ARROW)` once, or XWayland shows its 1x root cursor.
-  Native Wayland (the default on wm since 2026-10-02): the framebuffer stays logical-size and
-  the compositor scales it, so `gui_ui_detect_display_scale_percent` counts the content scale
-  as backing scale there and never calls `GetCurrentMonitor()` (a failed window-position
-  query, i.e. a GLFW warning every frame). Synthetic X events (XSendEvent) do not reach the
+  Native Wayland (the default on wm since 2026-10-02): since 2026-12-06 the MAIN window
+  (`gui_ui_request_native_scale()` before `gui_ui_prepare_window_platform()`) takes GLFW's
+  scaled framebuffer, so raylib's screen and render are physical pixels and the app scales
+  itself, as on X11 HiDPI. With an unscaled framebuffer GLFW 3.4 stops tracking the output
+  scale and mutter stretched a 1x buffer (soft text at 1.25x). raylib 6.0's
+  `GetWindowScaleDPI()` is 1.0 without FLAG_WINDOW_HIGHDPI, so the scale comes from
+  `gui_ui_get_content_scale()` (GLFW directly, on Wayland). A compositor scale is applied
+  exactly (1.25 -> 125%), and only the DPI estimate snaps to the 10% grid. On Wayland the cursor
+  arrives in logical units (`gui_ui_sync_input_scale()` sets the mouse scale every frame) and
+  `SetWindowSize`/`SetWindowMinSize` take logical units (divide by `gui_ui_window_unit_scale()`).
+  The USB preview window keeps the logical framebuffer the compositor scales. Detection never
+  calls `GetCurrentMonitor()` on Wayland (a failed window-position query, i.e. a GLFW warning
+  every frame). A headless `mutter --headless --virtual-monitor` session proves startup
+  detection, but its frame clock stops after a monitor reconfiguration (vsync then blocks
+  the loop), so live monitor-to-monitor following needs a real desktop. Synthetic X events (XSendEvent) do not reach the
   GUI on wm; to see a dialog in a scratch `--config` instance, open it at startup in a
   throwaway local edit, launch with `MISRC_GUI_PLATFORM=x11` and grab the window with
   python-xlib `get_image`.
