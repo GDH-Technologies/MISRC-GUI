@@ -4775,14 +4775,21 @@ def check_promote_build_contract(repo_root: Path) -> int:
         env = dict(os.environ, PROMOTE_STORE=str(root / "store"), PROMOTE_RUNNER="wm",
                    MISRC_DEPS_PREFIX=str(root / "deps"), GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
-                   GIT_COMMITTER_EMAIL="t@t")
+                   GIT_COMMITTER_EMAIL="t@t", EXE="")  # CI exports EXE=.exe on win0
         (root / "deps").mkdir()
         (root / "deps/.build-stamp").write_text("a")
 
+        last_out = [""]
+
         def run(*cmd: str, **kw: str) -> int:
             e = dict(env, **kw)
-            return subprocess.run(list(cmd), cwd=work, env=e, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL).returncode
+            r = subprocess.run(list(cmd), cwd=work, env=e, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, universal_newlines=True)
+            last_out[0] = r.stdout.strip()[-400:]
+            return r.returncode
+
+        def why() -> str:
+            return f"[last output: {last_out[0]!r}] "
 
         def promote(*args: str, **kw: str) -> int:
             return run(bash, str(script), *args, **kw)
@@ -4799,28 +4806,28 @@ def check_promote_build_contract(repo_root: Path) -> int:
 
         make_build()
         if promote("restore", "b") != 1:
-            return fail("promote-build contract: restore hit with nothing saved")
+            return fail(why() + "promote-build contract: restore hit with nothing saved")
         if promote("save", "b") != 0:
-            return fail("promote-build contract: save failed")
+            return fail(why() + "promote-build contract: save failed")
         shutil.rmtree(work / "b")
         if promote("restore", "b") != 0 or not (work / "b/misrc_gui").exists():
-            return fail("promote-build contract: restore missed a build saved for the same tree")
+            return fail(why() + "promote-build contract: restore missed a build saved for the same tree")
         if promote("restore", "b", PROMOTE_RUNNER="win0") != 1:
-            return fail("promote-build contract: restore served another runner's build")
+            return fail(why() + "promote-build contract: restore served another runner's build")
         (root / "deps/.build-stamp").write_text("b")
         if promote("restore", "b") != 1:
-            return fail("promote-build contract: restore ignored a deps rebuild")
+            return fail(why() + "promote-build contract: restore ignored a deps rebuild")
         (root / "deps/.build-stamp").write_text("a")
         stored = next((root / "store").glob("*/wm/build/misrc_gui"))
         stored.write_text("tampered")
         if promote("restore", "b") != 1:
-            return fail("promote-build contract: restore served a build whose checksum changed")
+            return fail(why() + "promote-build contract: restore served a build whose checksum changed")
         make_build()
         promote("save", "b")
         (work / "a.c").write_text("y")
         run(git, "commit", "-qam", "n")
         if promote("restore", "b") != 1:
-            return fail("promote-build contract: restore served a build of a different tree")
+            return fail(why() + "promote-build contract: restore served a build of a different tree")
     return 0
 
 
