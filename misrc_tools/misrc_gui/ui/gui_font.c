@@ -1,6 +1,7 @@
 #include "gui_font.h"
 #include "../../common/file_utils.h"
 #include "rlgl.h"
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,38 @@ static font_source_t sources[SOURCE_CACHE_SIZE];
 static size_t source_count, source_bytes;
 static cached_glyph_t glyph_cache[GLYPH_CACHE_SIZE];
 static uint64_t cache_clock;
+
+/* Exact-size atlases for registered fonts. The embedded UI fonts are loaded
+ * once at a large base size and would otherwise be minified several times with
+ * bilinear filtering, which blurs stems. A registered font instead gets an
+ * atlas rasterized at the pixel size the text is actually drawn at, and its
+ * glyphs are placed on whole device pixels and drawn 1:1. Layout never changes:
+ * the pen still advances with the base font's metrics, exactly as measured. */
+#define SCALABLE_MAX 4
+#define SIZED_CACHE_SIZE 24
+#define SIZED_PX_MIN 6
+#define SIZED_PX_MAX 96
+
+typedef struct {
+    unsigned int texture_id;
+    const unsigned char *data;
+    int data_size;
+    int *codepoints;
+    int codepoint_count;
+} scalable_font_t;
+
+typedef struct {
+    unsigned int texture_id;
+    int px;
+    uint64_t used;
+    bool failed;
+    Font font;
+} sized_font_t;
+
+static scalable_font_t scalable_fonts[SCALABLE_MAX];
+static size_t scalable_count;
+static sized_font_t sized_cache[SIZED_CACHE_SIZE];
+static uint64_t sized_clock;
 
 static void font_release(Font font) {
     if (!font.glyphs || font.glyphs == GetFontDefault().glyphs) return;
@@ -381,9 +414,180 @@ Vector2 gui_font_measure_text(Font font, const char *text, float size, float spa
     return gui_font_measure_text_n(font, text, text ? strlen(text) : 0, size, spacing);
 }
 
+static const scalable_font_t *font_scalable(Font font) {
+    if (!font.texture.id) return NULL;
+    for (size_t i = 0; i < scalable_count; i++)
+        if (scalable_fonts[i].texture_id == font.texture.id) return &scalable_fonts[i];
+    return NULL;
+}
+
+void gui_font_register_scalable(Font font, const unsigned char *ttf, int ttf_size,
+                                const int *codepoints, int codepoint_count) {
+    if (!font.texture.id || !ttf || ttf_size <= 0 || codepoint_count <= 0) return;
+    if (font_scalable(font) || scalable_count >= SCALABLE_MAX) return;
+    int *copy = NULL;
+    if (codepoints) {
+        copy = malloc(sizeof(*copy) * (size_t)codepoint_count);
+        if (!copy) return;
+        memcpy(copy, codepoints, sizeof(*copy) * (size_t)codepoint_count);
+    }
+    scalable_fonts[scalable_count++] = (scalable_font_t){
+        .texture_id = font.texture.id, .data = ttf, .data_size = ttf_size,
+        .codepoints = copy, .codepoint_count = codepoint_count };
+}
+
+/* The atlas of a registered font at one pixel size, built on first use. An
+ * evicted atlas may still be referenced by the pending batch, so the batch is
+ * drawn before its texture goes. A failed build is remembered, not retried. */
+static Font font_sized(const scalable_font_t *source, int px) {
+    Font none = {0};
+    size_t oldest = 0;
+    for (size_t i = 0; i < SIZED_CACHE_SIZE; i++) {
+        sized_font_t *entry = &sized_cache[i];
+        if (entry->used && entry->texture_id == source->texture_id && entry->px == px) {
+            entry->used = ++sized_clock;
+            return entry->failed ? none : entry->font;
+        }
+        if (entry->used < sized_cache[oldest].used) oldest = i;
+    }
+    if (!IsWindowReady()) return none;
+    sized_font_t *entry = &sized_cache[oldest];
+    if (entry->font.texture.id) {
+        rlDrawRenderBatchActive();
+        UnloadFont(entry->font);
+    }
+    Font font = LoadFontFromMemory(".ttf", source->data, source->data_size, px,
+                                   source->codepoints, source->codepoint_count);
+    bool ok = font.texture.id && font.glyphs && font.recs;
+    if (ok) SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
+    else if (font.texture.id || font.glyphs) { UnloadFont(font); }
+    *entry = (sized_font_t){ .texture_id = source->texture_id, .px = px,
+                             .used = ++sized_clock, .failed = !ok, .font = ok ? font : none };
+    return entry->font;
+}
+
+static bool matrix_uniform(Matrix m, float *scale, Vector2 *offset) {
+    const float eps = 1e-4f;
+    if (!(m.m0 > eps) || fabsf(m.m0 - m.m5) > eps * m.m0 || fabsf(m.m1) > eps || fabsf(m.m4) > eps ||
+        fabsf(m.m3) > eps || fabsf(m.m7) > eps || fabsf(m.m15 - 1.0f) > eps)
+        return false;
+    *scale = m.m0;
+    *offset = (Vector2){ m.m12, m.m13 };
+    return true;
+}
+
+bool gui_font_device_transform(Matrix transform, Matrix modelview, float *scale, Vector2 *offset) {
+    float ts, ms;
+    Vector2 to, mo;
+    if (!matrix_uniform(transform, &ts, &to) || !matrix_uniform(modelview, &ms, &mo)) return false;
+    /* A vertex goes through the transform first (rlPushMatrix), then the modelview. */
+    *scale = ts * ms;
+    *offset = (Vector2){ ms * to.x + mo.x, ms * to.y + mo.y };
+    return true;
+}
+
+/* Walks a string the way measurement does and yields, for each glyph, the
+ * device pixel its pen (left edge, line top) snaps to. The pen advances in the
+ * caller's units with the base font's metrics, so the laid-out width is the
+ * measured width; only the final placement is rounded, once per glyph and once
+ * per line. */
+typedef struct {
+    Font font;
+    const char *text;
+    size_t length, offset;
+    float size, spacing, scale, line_step;
+    Vector2 origin, pen;
+} font_snap_t;
+
+static void font_snap_begin(font_snap_t *it, Font font, const char *text, size_t length,
+                            Vector2 position, float size, float spacing, float scale, Vector2 offset) {
+    *it = (font_snap_t){ .font = font, .text = text, .length = length, .size = size,
+                         .spacing = spacing, .scale = scale,
+                         .origin = { position.x * scale + offset.x, position.y * scale + offset.y } };
+    it->line_step = MeasureTextEx(font, " \n ", size, spacing).y - size;
+}
+
+static bool font_snap_next(font_snap_t *it, int *codepoint, Font *selected, Vector2 *device, Vector2 *local) {
+    while (it->offset < it->length && it->text[it->offset]) {
+        size_t bytes;
+        int cp = font_next_codepoint(it->text + it->offset, it->length - it->offset, &bytes);
+        it->offset += bytes;
+        if (cp == '\n') { it->pen.x = 0; it->pen.y += it->line_step; continue; }
+        *codepoint = cp;
+        *selected = font_for_codepoint(it->font, cp);
+        *device = (Vector2){ roundf(it->origin.x + it->pen.x * it->scale),
+                             roundf(it->origin.y + it->pen.y * it->scale) };
+        *local = it->pen;
+        it->pen.x += font_advance(*selected, cp, it->size) + it->spacing;
+        return true;
+    }
+    return false;
+}
+
+size_t gui_font_snap_positions(Font font, const char *text, Vector2 position, float size, float spacing,
+                               float scale, Vector2 offset, Vector2 *out, size_t max) {
+    if (!text) return 0;
+    if (!font.glyphs) font = GetFontDefault();
+    font_snap_t it;
+    font_snap_begin(&it, font, text, strlen(text), position, size, spacing, scale, offset);
+    int cp;
+    Font selected;
+    Vector2 device, local;
+    size_t count = 0;
+    while (font_snap_next(&it, &cp, &selected, &device, &local)) {
+        if (count < max) out[count] = device;
+        count++;
+    }
+    return count;
+}
+
+static bool font_draw_snapped(Font font, const char *text, Vector2 position, float size, float spacing, Color tint) {
+#if defined(__ANDROID__)
+    /* Pinch zoom would build a new atlas almost every frame. */
+    (void)font; (void)text; (void)position; (void)size; (void)spacing; (void)tint;
+    return false;
+#else
+    const scalable_font_t *source = font_scalable(font);
+    float scale;
+    Vector2 offset;
+    if (!source || !gui_font_device_transform(rlGetMatrixTransform(), rlGetMatrixModelview(), &scale, &offset))
+        return false;
+    float wanted = size * scale;
+    if (!(wanted >= SIZED_PX_MIN && wanted <= SIZED_PX_MAX)) return false;
+    Font sized = font_sized(source, (int)roundf(wanted));
+    if (!sized.texture.id) return false;
+    font_snap_t it;
+    font_snap_begin(&it, font, text, strlen(text), position, size, spacing, scale, offset);
+    int cp;
+    Font selected;
+    Vector2 device, local;
+    const float pad = (float)sized.glyphPadding;
+    while (font_snap_next(&it, &cp, &selected, &device, &local)) {
+        if (cp == ' ' || cp == '\t') continue;
+        int base = GetGlyphIndex(selected, cp);
+        if (!selected.recs || selected.recs[base].width <= 0 || selected.recs[base].height <= 0) continue;
+        int index = selected.texture.id == font.texture.id ? GetGlyphIndex(sized, cp) : -1;
+        if (index < 0 || sized.glyphs[index].value != cp || sized.recs[index].width <= 0) {
+            /* A fallback font's glyph, or one the sized atlas lacks: the old way. */
+            DrawTextCodepoint(selected, cp, (Vector2){ position.x + local.x, position.y + local.y }, size, tint);
+            continue;
+        }
+        Rectangle rec = sized.recs[index];
+        float x = device.x + (float)sized.glyphs[index].offsetX - pad;
+        float y = device.y + (float)sized.glyphs[index].offsetY - pad;
+        Rectangle src = { rec.x - pad, rec.y - pad, rec.width + 2.0f * pad, rec.height + 2.0f * pad };
+        /* Whole device pixels, expressed back in the caller's units. */
+        Rectangle dst = { (x - offset.x) / scale, (y - offset.y) / scale, src.width / scale, src.height / scale };
+        DrawTexturePro(sized.texture, src, dst, (Vector2){0, 0}, 0.0f, tint);
+    }
+    return true;
+#endif
+}
+
 void gui_font_draw_text(Font font, const char *text, Vector2 position, float size, float spacing, Color tint) {
     if (!text) return;
     if (!font.glyphs) font = GetFontDefault();
+    if (font_draw_snapped(font, text, position, size, spacing, tint)) return;
     const unsigned char *ascii = (const unsigned char *)text;
     while (*ascii && *ascii < 128) ++ascii;
     if (!*ascii) { DrawTextEx(font, text, position, size, spacing, tint); return; }
@@ -412,4 +616,10 @@ void gui_font_unload(void) {
     memset(glyph_cache, 0, sizeof(glyph_cache));
     memset(sources, 0, sizeof(sources));
     cache_clock = 0; source_count = 0; source_bytes = 0;
+    for (size_t i = 0; i < SIZED_CACHE_SIZE; i++)
+        if (sized_cache[i].font.texture.id) UnloadFont(sized_cache[i].font);
+    for (size_t i = 0; i < scalable_count; i++) free(scalable_fonts[i].codepoints);
+    memset(sized_cache, 0, sizeof(sized_cache));
+    memset(scalable_fonts, 0, sizeof(scalable_fonts));
+    sized_clock = 0; scalable_count = 0;
 }
