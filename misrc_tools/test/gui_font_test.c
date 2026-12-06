@@ -133,6 +133,13 @@ int main(void) {
     test_blank_and_candidate_cache();
     Font font = LoadFontFromMemory(".ttf", inter_font_data, inter_font_data_size, 64, NULL, 256);
     assert(font.glyphs && font_has_glyph(font, 0xe9));
+    /* No window here, so the atlas never reaches the GPU (texture.id 0), and
+     * raylib 6.0's MeasureTextEx returns {0,0} for such a font (rtext.c's
+     * "security check"), as does the line step gui_font measures through it.
+     * Measurement reads only glyphs/recs, so a stand-in id is enough; it is
+     * cleared again before font_release, which would unload it. */
+    assert(font.texture.id == 0);
+    font.texture.id = 1;
     const char text[] = "A\xc3\xa9" "B";
     for (int spacing = 0; spacing < 3; spacing++) {
         Vector2 actual = gui_font_measure_text_n(font, text, sizeof(text) - 1, 24, (float)spacing);
@@ -149,6 +156,7 @@ int main(void) {
     free(truncated);
     assert(gui_font_measure_text_n(font, "A\nAB", 4, 24, 1).x == MeasureTextEx(font, "AB", 24, 1).x);
     assert(gui_font_measure_text_n(font, "A\nAB", 4, 24, 1).y == MeasureTextEx(font, "A\nAB", 24, 1).y);
+    font.texture.id = 0;
     font_release(font);
     gui_font_unload();
     puts("Unicode font measurement, blank glyphs, source cache and TTC bounds: PASS");
