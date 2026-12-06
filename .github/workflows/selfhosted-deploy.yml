@@ -18,6 +18,9 @@
 # breakage before merge is the reason it is here. The POSIX machines install into
 # ~/.local/bin; win0 into %LOCALAPPDATA%\Programs\MISRC. The binaries are always main.
 #
+# A tree is built and tested once: wm and win0 keep the PR's tested build, and the push to
+# main promotes it (see "Promote the PR's tested build" and docs/gdh-selfhosted-ci.md).
+#
 # Each machine takes a different share of the deliverable, keyed on matrix.runner.os:
 #
 #   wm    Linux/X64   binaries + GNOME icon, .desktop entry and stale-launcher sweep
@@ -607,15 +610,77 @@ jobs:
             fi
           } >> "$GITHUB_ENV"
 
+      # ----------------------------------------------------------------------------
+      # Build once, promote on merge -- wm and win0, push to main ONLY.
+      #
+      # The PR run already built, guarded and smoke-tested this exact git TREE (the repo
+      # requires up-to-date branches, so a PR's merge ref and the commit that lands share a
+      # tree, whichever merge method is used). Rebuilding it here would repeat all of that.
+      # scripts/gdh-ci/promote-build.sh restore hands back the PR's tested build dir from the
+      # runner-local store (~/.cache/misrc/promote/<tree>/<runner>); the steps below re-stamp
+      # only the version and verify it. Any mismatch (tree, workspace path, deps stamp,
+      # checksums) is a MISS: PROMOTED stays unset and the full build below runs as before.
+      #
+      # Never on a tag push or a redeploy dispatch: those exist for hosts whose libraries
+      # changed, where a build made before the change is exactly what must not be reused.
+      # cs0 and air0 never build PRs, so they have no entry and build here as they always did.
+      # ----------------------------------------------------------------------------
+      - name: Promote the PR's tested build
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (matrix.runner.name == 'wm' || matrix.runner.name == 'win0')
+        env:
+          PROMOTE_RUNNER: ${{ matrix.runner.name }}
+        run: |
+          set -euo pipefail
+          bash scripts/gdh-ci/promote-build.sh prune
+          if bash scripts/gdh-ci/promote-build.sh restore "$BUILD_DIR"; then
+            echo "PROMOTED=true" >> "$GITHUB_ENV"
+          else
+            echo "No tested build to promote; building from source."
+          fi
+
+      # bump-tag has minted this commit's tag, so the re-stamp bakes in the real version:
+      # vcs_tag rewrites version.h, and only what includes it recompiles and relinks.
+      - name: Re-stamp the promoted build
+        if: env.PROMOTED == 'true' && matrix.runner.os != 'Windows'
+        run: meson compile -C "$BUILD_DIR" -j 8 misrc_capture misrc_extract misrc_gui
+
+      - name: Re-stamp the promoted build (MSYS2)
+        if: env.PROMOTED == 'true' && matrix.runner.os == 'Windows'
+        shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
+        env:
+          MSYSTEM: MINGW64
+          CHERE_INVOKING: '1'
+        run: |
+          export CC=gcc CXX=g++
+          meson compile -C "$BUILD_DIR" -j 8 misrc_capture misrc_extract misrc_gui
+
+      - name: Verify the promoted build's version
+        if: env.PROMOTED == 'true'
+        run: |
+          set -euo pipefail
+          expected="$(sh misrc_tools/git-version.sh)"
+          case "$expected" in
+            v*) ;;
+            *) echo "::error::promoted build expected a release tag at HEAD, git-version.sh says $expected"; exit 1 ;;
+          esac
+          built="$("$BUILD_DIR/misrc_gui$EXE" --version)"
+          echo "expected $expected; built: $built"
+          case "$built" in
+            *"$expected"*) ;;
+            *) echo "::error::promoted build reports '$built', not $expected: the re-stamp did not take"; exit 1 ;;
+          esac
+
       - name: Build vendored deps (hsdaoh + raylib)
-        if: matrix.runner.os != 'Windows'
+        if: matrix.runner.os != 'Windows' && env.PROMOTED != 'true'
         # Stamp-gated (build-deps-unix.sh:54) -- a warm cache exits immediately with
         # "deps already built (stamp matches)". Invoked via `bash` because the script is
         # tracked mode 100644, not 100755; scripts/build-local.sh:85 does the same.
         run: DEPS_PREFIX="$MISRC_DEPS_PREFIX" bash scripts/build-deps-unix.sh
 
       - name: Build misrc_gui + CLI tools
-        if: matrix.runner.os != 'Windows'
+        if: matrix.runner.os != 'Windows' && env.PROMOTED != 'true'
         run: bash scripts/build-local.sh --all
 
       # ----------------------------------------------------------------------------
@@ -631,7 +696,7 @@ jobs:
       # runner user's profile, and CI does not mutate the machine.
       # ----------------------------------------------------------------------------
       - name: Build vendored deps (hsdaoh + libuvc + raylib, MSYS2)
-        if: matrix.runner.os == 'Windows'
+        if: matrix.runner.os == 'Windows' && env.PROMOTED != 'true'
         shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
         env:
           MSYSTEM: MINGW64
@@ -639,7 +704,7 @@ jobs:
         run: DEPS_PREFIX="$MISRC_DEPS_PREFIX" bash scripts/build-deps-windows.sh
 
       - name: Build misrc_gui + CLI tools (MSYS2)
-        if: matrix.runner.os == 'Windows'
+        if: matrix.runner.os == 'Windows' && env.PROMOTED != 'true'
         shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
         env:
           MSYSTEM: MINGW64
@@ -652,14 +717,15 @@ jobs:
           meson setup "$BUILD_DIR" misrc_tools --buildtype release
           meson compile -C "$BUILD_DIR" misrc_capture misrc_extract misrc_gui
 
+      # The guard suites below test the TREE, which a promoted build already passed on its PR.
       - name: Guard tests
-        if: matrix.runner.os != 'Windows'
+        if: matrix.runner.os != 'Windows' && env.PROMOTED != 'true'
         # Full suite (not --static-only): cc, pkg-config and bash are present on wm, so the
         # runtime checks actually run instead of hard-failing.
         run: python3 misrc_tools/test/ci_guard_tests.py --post-build --gui-path "$BUILD_DIR/misrc_gui"
 
       - name: Guard tests (MSYS2)
-        if: matrix.runner.os == 'Windows'
+        if: matrix.runner.os == 'Windows' && env.PROMOTED != 'true'
         # MSYS2's python and objdump, as in upstream's windows-exe job: the post-build
         # hsdaoh check reads the import table with objdump on Windows, and the UI-scale
         # runtime guard compiles with `cc`, which MINGW64 provides. The Linux/macOS-only
@@ -706,6 +772,16 @@ jobs:
           echo "Built version: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
         id: built
+
+      # PR runs on wm and win0 keep what they just tested, for the merge run to promote
+      # (see "Promote the PR's tested build"). Only after every check above passed: a step
+      # after a failure does not run, so a failed build is never stored. Same shell as the
+      # Windows build so the workspace path is spelled the same when it is read back.
+      - name: Keep the tested build for the merge
+        if: github.event_name == 'pull_request'
+        env:
+          PROMOTE_RUNNER: ${{ matrix.runner.name }}
+        run: bash scripts/gdh-ci/promote-build.sh save "$BUILD_DIR"
 
       # ----------------------------------------------------------------------------
       # Install. Only when DEPLOY is 'true' -- a merge to main, a release tag, or a

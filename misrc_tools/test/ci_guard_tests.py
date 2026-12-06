@@ -4713,6 +4713,117 @@ def check_ci_only_tier_contract(deploy_workflow_path: Path) -> int:
     return 0
 
 
+def check_promote_build_contract(repo_root: Path) -> int:
+    """A tree is built and tested once: the PR keeps it, the merge run promotes it.
+
+    Two ways it goes wrong silently. The workflow drops a gate, so a promoted build is
+    rebuilt anyway (the duplicate this exists to remove) or, worse, a miss skips the build
+    and installs nothing tested. Or promote-build.sh stops failing closed, so a stale or
+    tampered entry is installed. The script half runs it against a scratch repository.
+    """
+    wf_path = repo_root / ".github/workflows/selfhosted-deploy.yml"
+    script = repo_root / "scripts/gdh-ci/promote-build.sh"
+    if not wf_path.exists() or not script.exists():
+        return fail("promote-build contract: deploy workflow or scripts/gdh-ci/promote-build.sh is missing")
+    text = read_text(wf_path)
+    required = [
+        # Only a push to main promotes: never a tag push or a redeploy dispatch, whose
+        # whole point is a host whose libraries changed under the old build.
+        "github.event_name == 'push' && github.ref == 'refs/heads/main'",
+        "promote-build.sh restore",
+        "promote-build.sh save",
+        'echo "PROMOTED=true" >> "$GITHUB_ENV"',
+        # The re-stamp and its proof that it took.
+        "Re-stamp the promoted build",
+        "Verify the promoted build's version",
+        "git-version.sh",
+        # A PR saves only after everything passed.
+        "if: github.event_name == 'pull_request'",
+    ]
+    for snippet in required:
+        if snippet not in text:
+            return fail(f"promote-build contract: workflow is missing: {snippet}")
+    # Every step that builds or tests the tree must stand down for a promoted build,
+    # and none that the promoted build needs may.
+    gated = [
+        "Build vendored deps (hsdaoh + raylib)",
+        "Build misrc_gui + CLI tools",
+        "Build vendored deps (hsdaoh + libuvc + raylib, MSYS2)",
+        "Build misrc_gui + CLI tools (MSYS2)",
+        "Guard tests",
+        "Guard tests (MSYS2)",
+    ]
+    for name in gated:
+        m = re.search(r"- name: " + re.escape(name) + r"\n(?:.*\n){0,6}?\s+if: ([^\n]*)\n", text)
+        if not m or "env.PROMOTED != 'true'" not in m.group(1):
+            return fail(f"promote-build contract: step '{name}' is not gated on env.PROMOTED != 'true'")
+    for name in ("Smoke test", "Static-link contract (MSYS2)"):
+        start = text.find("- name: " + name + "\n")
+        block = text[start : text.find("\n      - name:", start + 1)] if start >= 0 else ""
+        if not block or "PROMOTED" in block:
+            return fail(f"promote-build contract: step '{name}' must still run on a promoted build")
+
+    bash = shutil.which("bash")
+    git = shutil.which("git")
+    if not bash or not git:
+        print("promote-build contract: bash/git not found; skipped the script half")
+        return 0
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        work = root / "w"
+        work.mkdir()
+        env = dict(os.environ, PROMOTE_STORE=str(root / "store"), PROMOTE_RUNNER="wm",
+                   MISRC_DEPS_PREFIX=str(root / "deps"), GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t")
+        (root / "deps").mkdir()
+        (root / "deps/.build-stamp").write_text("a")
+
+        def run(*cmd: str, **kw: str) -> int:
+            e = dict(env, **kw)
+            return subprocess.run(list(cmd), cwd=work, env=e, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode
+
+        def promote(*args: str, **kw: str) -> int:
+            return run(bash, str(script), *args, **kw)
+
+        run(git, "init", "-q")
+        (work / "a.c").write_text("x")
+        run(git, "add", ".")
+        run(git, "commit", "-qm", "i")
+
+        def make_build() -> None:
+            (work / "b").mkdir(exist_ok=True)
+            for n in ("misrc_gui", "misrc_capture", "misrc_extract"):
+                (work / "b" / n).write_text(n)
+
+        make_build()
+        if promote("restore", "b") != 1:
+            return fail("promote-build contract: restore hit with nothing saved")
+        if promote("save", "b") != 0:
+            return fail("promote-build contract: save failed")
+        shutil.rmtree(work / "b")
+        if promote("restore", "b") != 0 or not (work / "b/misrc_gui").exists():
+            return fail("promote-build contract: restore missed a build saved for the same tree")
+        if promote("restore", "b", PROMOTE_RUNNER="win0") != 1:
+            return fail("promote-build contract: restore served another runner's build")
+        (root / "deps/.build-stamp").write_text("b")
+        if promote("restore", "b") != 1:
+            return fail("promote-build contract: restore ignored a deps rebuild")
+        (root / "deps/.build-stamp").write_text("a")
+        stored = next((root / "store").glob("*/wm/build/misrc_gui"))
+        stored.write_text("tampered")
+        if promote("restore", "b") != 1:
+            return fail("promote-build contract: restore served a build whose checksum changed")
+        make_build()
+        promote("save", "b")
+        (work / "a.c").write_text("y")
+        run(git, "commit", "-qam", "n")
+        if promote("restore", "b") != 1:
+            return fail("promote-build contract: restore served a build of a different tree")
+    return 0
+
+
 def check_build_workflow_entrypoint_contract(build_workflow_path: Path) -> int:
     if not build_workflow_path.exists():
         return fail(f"Build workflow entrypoint is missing: {build_workflow_path}")
@@ -7090,6 +7201,7 @@ def main() -> int:
         ("build workflow entrypoint contract", lambda: check_build_workflow_entrypoint_contract(workflow_path)),
         ("CI-only tier contract",
          lambda: check_ci_only_tier_contract(repo_root / ".github/workflows/selfhosted-deploy.yml")),
+        ("build once, promote on merge contract", lambda: check_promote_build_contract(repo_root)),
         ("legacy release-sanity workflow removed", lambda: check_no_legacy_release_sanity_workflow(legacy_workflow_path)),
         ("no capture-stability Actions clutter", lambda: check_no_capture_stability_clutter(workflow_path)),
         ("local build bootstrap contract", lambda: check_local_build_bootstrap_contract(repo_root, dev_notes_path, installation_md_path)),
