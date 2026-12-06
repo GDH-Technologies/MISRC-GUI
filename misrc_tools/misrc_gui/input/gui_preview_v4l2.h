@@ -143,6 +143,24 @@ bool gui_preview_supported(void);           /* false on non-Linux */
 /* ---- enumeration -------------------------------------------------------- */
 
 void                    gui_preview_refresh_devices(void);
+
+/* What the last refresh saw, so an empty list can say WHY it is empty. A node
+ * that exists but cannot be opened is otherwise indistinguishable from no
+ * dongle at all. Zeroed on platforms without V4L2. */
+typedef struct {
+    int  nodes_seen;       /* /dev/videoN entries that exist */
+    int  nodes_denied;     /* of those, open() failed with EACCES/EPERM */
+    int  nodes_busy;       /* open() failed with EBUSY */
+    bool in_video_group;   /* process has the `video` group (or it does not exist) */
+} preview_scan_diag_t;
+
+preview_scan_diag_t gui_preview_scan_diag(void);
+
+/* One line saying why no usable device is listed, or "" when the list is not
+ * empty. `saved_bus` is the persisted USB port ("" if none). Pure: no device
+ * access, compiled everywhere, driven by --preview-match-selftest. */
+void gui_preview_empty_hint(const preview_scan_diag_t *diag, size_t n_devices,
+                            const char *saved_bus, char *out, size_t out_sz);
 /* Borrowed; valid until the next refresh. Panels hold indices, not pointers. */
 const preview_device_t *gui_preview_devices(size_t *count);
 int  gui_preview_selected_device(void);

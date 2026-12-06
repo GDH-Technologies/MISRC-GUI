@@ -561,6 +561,7 @@ if raylib_dep.found()
     'misrc_gui/streaming/gui_preview_tap_mux.c',
     'misrc_gui/streaming/gui_mediamtx.c',
     'misrc_gui/streaming/gui_alsa_device.c',
+    'misrc_gui/streaming/gui_audio_level.c',
     'misrc_gui/streaming/gui_rtsp_stream.c',
     'misrc_gui/streaming/gui_stream_soak.c',
     'misrc_gui/input/gui_playback_length_cache.c',

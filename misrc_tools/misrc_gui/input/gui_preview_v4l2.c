@@ -18,6 +18,7 @@
 #include "../ui/gui_ui.h"   /* gui_ui_prepare_window_platform (the popout window) */
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -98,6 +99,7 @@ static struct {
 
     /* --- deferred work for tick() --- */
     bool want_auto_stop;
+    bool stall_retried;     /* the one automatic reconnect of a never-delivered stream is spent */
     int  record_holds;      /* a recording is using the stream; ignore viewers */
 
     /* --- popout --- */
@@ -168,6 +170,9 @@ static void preview_set_state(preview_state_t st)
  * whose data_info has nowhere to put this. */
 static void preview_fail(const char *what, int err)
 {
+    /* Logged, because the panel banner is the only other place this shows and
+     * it is gone once the next state replaces it. */
+    fprintf(stderr, "[preview] FAILED: %s%s%s\n", what, err ? ": " : "", err ? strerror(err) : "");
     status_lock();
     g.status.state = PREVIEW_STATE_ERROR;
     g.status.err_errno = err;
@@ -454,16 +459,41 @@ static void enumerate_modes(int fd, preview_device_t *dev)
     }
 }
 
+static preview_scan_diag_t s_scan_diag;
+
+static bool process_in_video_group(void)
+{
+    struct group *gr = getgrnam("video");
+    if (!gr) return true;                 /* no such group: nothing to blame */
+    if (getegid() == gr->gr_gid) return true;
+    gid_t groups[128];
+    int n = getgroups((int)(sizeof(groups) / sizeof(groups[0])), groups);
+    for (int i = 0; i < n; i++) if (groups[i] == gr->gr_gid) return true;
+    return false;
+}
+
+preview_scan_diag_t gui_preview_scan_diag(void) { return s_scan_diag; }
+
 void gui_preview_refresh_devices(void)
 {
     g.n_devices = 0;
+    memset(&s_scan_diag, 0, sizeof(s_scan_diag));
+    s_scan_diag.in_video_group = process_in_video_group();
 
     for (int n = 0; n < PREVIEW_MAX_NODES && g.n_devices < PREVIEW_MAX_DEVICES; n++) {
         char node[32];
         snprintf(node, sizeof(node), "/dev/video%d", n);
 
         int fd = open(node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            if (errno != ENOENT && errno != ENODEV) {
+                s_scan_diag.nodes_seen++;
+                if (errno == EACCES || errno == EPERM) s_scan_diag.nodes_denied++;
+                else if (errno == EBUSY) s_scan_diag.nodes_busy++;
+            }
+            continue;
+        }
+        s_scan_diag.nodes_seen++;
 
         struct v4l2_capability cap;
         memset(&cap, 0, sizeof(cap));
@@ -857,6 +887,10 @@ static void *preview_thread(void *arg)
         }
         if (r == 0) {
             stalls++;
+            if (stalls == PREVIEW_STALL_SECS) {
+                fprintf(stderr, "[preview] no frame for %d s on %s (frames so far %llu)\n", stalls,
+                        g.status.device_path, (unsigned long long)g.status.frames);
+            }
             if (stalls >= PREVIEW_STALL_SECS) {
                 status_lock();
                 if (g.status.state == PREVIEW_STATE_STREAMING ||
@@ -1206,6 +1240,8 @@ int gui_preview_connect(void)
 void gui_preview_disconnect(void)
 {
     preview_state_t prev = gui_preview_get_status().state;
+    fprintf(stderr, "[preview] disconnect (state was %d, record holds %d)\n",
+            (int)prev, g.record_holds);
     preview_release_device();
     status_lock();
     /* Keep an error visible so the panel can explain why we stopped. */
@@ -1256,7 +1292,9 @@ void gui_preview_panel_attach(void)
 {
     status_lock();
     g.status.viewers++;
+    int v = g.status.viewers;
     status_unlock();
+    fprintf(stderr, "[preview] panel attached (viewers %d)\n", v);
 }
 
 /* Runs under panel_config_lock, so it must not join, ioctl or touch GL. It
@@ -1266,7 +1304,9 @@ void gui_preview_panel_detach(void)
     status_lock();
     if (g.status.viewers > 0) g.status.viewers--;
     bool last = (g.status.viewers == 0);
+    int v = g.status.viewers;
     status_unlock();
+    fprintf(stderr, "[preview] panel detached (viewers %d)\n", v);
     if (last) g.want_auto_stop = true;
 }
 
@@ -1277,6 +1317,34 @@ int  gui_preview_hold_count(void)   { return g.record_holds; }
 void gui_preview_tick(void)
 {
     preview_poll_child();
+
+    /* A stalled stream is reopened once. Seen on the StarTech at launch: the
+     * first connect (after the saved input and standard were restored) went
+     * silent within seconds, and the stream sat stalled until the 30 s
+     * watchdog turned it into an error that then refused the recording
+     * preflight. Closing and reopening it worked every time it was tried by
+     * hand. An analog capture dongle keeps delivering frames when the tape is
+     * paused or the input is blank, so three seconds of nothing is a fault,
+     * not a paused tape. One retry per streaming episode: it is spent until a
+     * frame arrives again, so a dead device is not reopened in a loop. Never
+     * while a recording holds the stream or a popout owns the device. */
+    {
+        preview_status_t st = gui_preview_get_status();
+        if (st.state == PREVIEW_STATE_STREAMING) {
+            g.stall_retried = false;
+        } else if (st.state == PREVIEW_STATE_STALLED && !g.stall_retried &&
+                   g.fd >= 0 && g.child_pid <= 0 && g.record_holds == 0) {
+            g.stall_retried = true;
+            fprintf(stderr, "[preview] stalled after %llu frame(s) on %s; reconnecting once\n",
+                    (unsigned long long)st.frames, st.device_path);
+            gui_preview_disconnect();
+            if (gui_preview_connect() != 0) {
+                preview_status_t again = gui_preview_get_status();
+                fprintf(stderr, "[preview] reconnect failed: %s\n",
+                        again.err_text[0] ? again.err_text : "unknown");
+            }
+        }
+    }
 
     if (g.auto_reconnect) {
         g.auto_reconnect = false;
@@ -1297,7 +1365,10 @@ void gui_preview_tick(void)
              * orphan window with no route back into the app is worse than
              * losing it. */
             if (g.child_pid > 0) preview_kill_child();
-            if (g.fd >= 0) gui_preview_disconnect();
+            if (g.fd >= 0) {
+                fprintf(stderr, "[preview] last panel gone: stopping the stream\n");
+                gui_preview_disconnect();
+            }
         }
     }
 }
@@ -1654,6 +1725,12 @@ int gui_preview_probe_main(void)
     size_t n = 0;
     const preview_device_t *devs = gui_preview_devices(&n);
     printf("preview devices: %zu\n", n);
+    if (n == 0) {
+        char why[160];
+        preview_scan_diag_t diag = gui_preview_scan_diag();
+        gui_preview_empty_hint(&diag, n, "", why, sizeof(why));
+        printf("  [AUTO] why empty: %s\n", why);
+    }
     for (size_t i = 0; i < n; i++) {
         const preview_device_t *d = &devs[i];
         printf("  %s  \"%s\"  (%d YUYV modes%s)\n", d->path, d->card, d->n_modes,
@@ -2153,6 +2230,7 @@ bool gui_preview_supported(void) { return false; }
 uint32_t gui_preview_negotiated_pitch(void) { return 0; }
 
 void gui_preview_refresh_devices(void) { }
+preview_scan_diag_t gui_preview_scan_diag(void) { preview_scan_diag_t d; memset(&d, 0, sizeof(d)); d.in_video_group = true; return d; }
 const preview_device_t *gui_preview_devices(size_t *count) { if (count) *count = 0; return NULL; }
 int  gui_preview_selected_device(void) { return 0; }
 int  gui_preview_selected_mode(void) { return 0; }
@@ -2250,6 +2328,31 @@ int gui_preview_find_saved(const preview_device_t *devs, size_t n,
     return -1;
 }
 
+void gui_preview_empty_hint(const preview_scan_diag_t *diag, size_t n_devices,
+                            const char *saved_bus, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (n_devices > 0 || !diag) return;
+    if (diag->nodes_denied > 0) {
+        snprintf(out, out_sz, diag->in_video_group
+                 ? "%d video node(s) refused access - check /dev/video permissions"
+                 : "%d video node(s) refused access - add your user to the video group",
+                 diag->nodes_denied);
+    } else if (diag->nodes_busy > 0) {
+        snprintf(out, out_sz, "%d video node(s) busy - another program has them open",
+                 diag->nodes_busy);
+    } else if (saved_bus && saved_bus[0]) {
+        snprintf(out, out_sz, "Saved dongle (%s) is not plugged in - replug it, then Rescan",
+                 saved_bus);
+    } else if (diag->nodes_seen == 0) {
+        snprintf(out, out_sz, "No video devices - plug in the dongle, then Rescan");
+    } else {
+        snprintf(out, out_sz, "%d video node(s), none a capture device with YUYV",
+                 diag->nodes_seen);
+    }
+}
+
 static int match_expect(const char *what, int got, int want)
 {
     if (got == want) {
@@ -2299,6 +2402,27 @@ int gui_preview_match_selftest_main(void)
     fails += match_expect("no devices",
                           gui_preview_find_saved(devs, 0, "usb-0000:00:14.0-2", ""), -1);
 
+    {
+        char h[160];
+        preview_scan_diag_t d = { 0, 0, 0, true };
+        gui_preview_empty_hint(&d, 0, "", h, sizeof(h));
+        fails += !strstr(h, "No video devices");
+        d.nodes_seen = 2; d.nodes_denied = 2; d.in_video_group = false;
+        gui_preview_empty_hint(&d, 0, "", h, sizeof(h));
+        fails += !strstr(h, "video group");
+        d.in_video_group = true;
+        gui_preview_empty_hint(&d, 0, "", h, sizeof(h));
+        fails += !strstr(h, "permissions");
+        d.nodes_denied = 0; d.nodes_busy = 1;
+        gui_preview_empty_hint(&d, 0, "", h, sizeof(h));
+        fails += !strstr(h, "busy");
+        d.nodes_busy = 0;
+        gui_preview_empty_hint(&d, 0, "usb-0000:00:14.0-2", h, sizeof(h));
+        fails += !strstr(h, "usb-0000:00:14.0-2");
+        gui_preview_empty_hint(&d, 1, "", h, sizeof(h));
+        fails += (h[0] != '\0');
+        printf("%s: empty-list hint classifier\n", fails ? "FAIL" : "PASS");
+    }
     printf(fails ? "preview match selftest: FAIL (%d)\n" : "preview match selftest: PASS\n",
            fails);
     return fails ? 1 : 0;

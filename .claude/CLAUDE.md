@@ -166,6 +166,8 @@ framebuffer); every `InitWindow` goes after `gui_ui_prepare_window_platform()` (
   overrides the device; the codec takes `,chroma=420|422,crf=N,preset=P,keyint=N,interlace=auto|on|off`
   and the pixel format and profile are checked against them), `--video-timeline-selftest`,
   `--video-encode-selftest` (the encoder argv for a matrix of options; no device),
+  `--audio-level-test <alsa-device|lavfi:graph> [secs]` (the dialog's audio level probe, an ffmpeg child on
+  stderr; `[AUTO] level:` lines, exit 0 on a reading) and `--audio-level-selftest`,
   `--config <path> --net-serve [s]` (the net server with no window; needs the config's
   `net_mode` 1 and both `net_server_port` and `net_server_port_str`) and
   `--net-client-probe <host> <port> [s]` (mirror a server, print its settings as JSON).
