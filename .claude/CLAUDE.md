@@ -115,7 +115,9 @@ done: the steps are in the CI doc's "Planned: move win0 from MINGW64 to UCRT64";
 `opus` and `openh264`. Since v1.2.8 every build fetches liba52 (meson) and rtl-sdr (the deps
 scripts) as SHA-256-pinned archives through `scripts/fetch-patched-dependency.py`; CI keeps them
 in a per-runner `MISRC_DEP_CACHE` (`~/.cache/misrc/downloads`) and caps the rtl-sdr CMake build
-with `CMAKE_BUILD_PARALLEL_LEVEL=8` (Reece accepted the downloads, 2026-12-01). PRs build and guard-test on wm and win0. `bump-tag` mints
+with `CMAKE_BUILD_PARALLEL_LEVEL=8` (Reece accepted the downloads, 2026-12-01). PRs build and guard-test on wm and win0, and the merge run on those two promotes the PR's
+tested build (tree-hash store, re-stamped version; `docs/gdh-selfhosted-ci.md` "Build once,
+promote on merge") instead of rebuilding it. `bump-tag` mints
 `v<upstream>-gdh.N` before the build legs so all resolve the same version; its logic is
 `scripts/gdh-ci/bump-gdh-tag.sh`, which reads no global git config (wm's runners run as
 `rdodge`, so steps after checkout see Reece's `~/.gitconfig`) and keeps harrypm's tags out of

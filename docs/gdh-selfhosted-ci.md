@@ -310,6 +310,36 @@ This does not accumulate. The workflow-level `concurrency` group `selfhosted-ins
 `cancel-in-progress: true`, so the next merge to `main` cancels the whole stale run, queued
 leg included, and starts fresh.
 
+### Build once, promote on merge
+
+A tree is built and tested once on wm and win0. The PR run saves its tested build dir;
+the push-to-main run restores it, re-stamps the version and installs it.
+
+- **Key:** the tree hash of the checked-out commit. A PR checks out its merge ref; the
+  commit that lands has the same tree when main has not moved, whichever merge method is used.
+  The ruleset "Protect `main`" is to require up-to-date branches (strict required checks) so
+  that holds; a stale PR must be updated and rebuilt before it can merge.
+- **Store:** `~/.cache/misrc/promote/<tree>/<runner>/{build,manifest}` on each machine
+  (`scripts/gdh-ci/promote-build.sh`), pruned at 14 days / 20 entries. No GitHub artifact is
+  uploaded. The manifest holds the tree, runner, workspace path, deps prefix and its
+  `.build-stamp`, and the SHA-256 of the three binaries; any difference is a MISS.
+- **PR run:** after the build, guards and smoke test pass, step "Keep the tested build for the
+  merge" saves it. A failed or cancelled run never saves.
+- **Merge run (wm, win0):** "Promote the PR's tested build" restores it and sets `PROMOTED`.
+  Every tracked source is touched to an old mtime, then "Re-stamp the promoted build" runs
+  `meson compile -j 8`: `vcs_tag` rewrites `version.h` with the tag `bump-tag` minted, so only
+  what includes it recompiles and relinks (LTO). "Verify the promoted build's version" fails the
+  leg unless `--version` reports the tag at HEAD. The smoke test, static-link contract and
+  install steps run as before. The build, guard and deps steps are skipped.
+- **Not promoted:** cs0 and air0 (they never build PRs, so they have no entry and build as they
+  always did), tag pushes, and `redeploy` dispatches (those exist because a host's libraries
+  changed, which is what a stored build predates). A miss is a normal full build.
+- **Not re-run on a promoted build:** the guard suite (it reads the tree, which the PR passed)
+  and the build itself. For post-build binary checks on the re-linked binary, add
+  `ci_guard_tests.py --post-build` after the re-stamp (about 1 minute).
+- **Guard:** "build once, promote on merge contract" pins the gates and runs the script against
+  a scratch repository (hit, wrong runner, deps rebuilt, tampered binary, different tree).
+
 ### The tag bump is its own job
 
 `bump-tag` runs before either build leg, on wm, and mints at most one `-gdh.N` tag per
