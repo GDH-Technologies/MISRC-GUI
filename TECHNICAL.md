@@ -734,17 +734,77 @@ handshake wait for the whole gated iteration, so no latched push can run
 after the writers' final drain. A/B record counts are now chunk-atomic
 (verified: two consecutive 15 s runs byte-exact equal, read==written).
 
-Residual audio-vs-RF offset: the PCM1802 WAV begins ~3-7 ms after the
-record instant (~1 ms USB delivery quantum + ~2-4 ms observation) and ends
-~2-10 ms after the stop (the record-stop entry stops the audio thread,
-whose exit drain ends the files at "now"); measured span differences vs
-the RF files: +13 to +23 ms across runs (baseline: +275 ms). The RF A/B
-feeds are byte-exact in both counts and content; the audio boundary floor
-is the USB delivery quantum without hardware timestamping.
+Residual audio-vs-RF offset, as spans: the PCM1802 WAV begins ~3-7 ms
+after the record instant (~1 ms USB delivery quantum + ~2-4 ms
+observation) and ends ~2-10 ms after the stop (the record-stop entry stops
+the audio thread, whose exit drain ends the files at "now"); measured span
+differences vs the RF files: +13 to +23 ms across runs (baseline: +275 ms).
+The RF A/B feeds are byte-exact in both counts and content.
+
+Equal spans are not equal starts in content time. Both record cursors are
+latched at the press, but they do not hold equally fresh content: the
+newest audio frame is ~1 ms old, while the newest RF byte is whatever the
+driver had released by then, 0 to one 2 MiB release old (0-52 ms at
+40 MB/s 8-bit, twice that at 10-bit), plus any read backlog the RF thread
+had. Measured on one capture (2026-12-08, cross-correlating the
+clockgen HiFi pair against a demodulation of the HiFi carrier in the RF
+file): the WAV files started 52.7 ms later in content than the RF file,
+inside one release; captures from older builds, which also wrote
+pre-record audio, are off by 116-294 ms the other way. The amount differs
+each capture, so no fixed delay corrects it. Fix 4 measures it.
+
+### Fix 4 — measured audio-vs-RF start skew (gui_stream_sync.c/.h)
+
+Each producer logs a window of anchors, (ring index, `CLOCK_MONOTONIC` ns)
+pairs that say "ring entries [0, index) had been captured by this time",
+after every record start:
+
+- **RF** (`cxadc_capture_thread`, card 0): a read that waited
+  ≥ 4 ms with the fd's consumed count on the 2 MiB grid had caught up with
+  the release frontier, and returns within microseconds of the next release
+  (the crossing `cxadc_sync_card_starts` measures). Anchor: index =
+  (grid position + 2 MiB − the thread's starting fd position) / bytes per
+  sample − samples lost to a full ring. The two-card sync stores its final
+  fd positions (`cxadc_sync_store_consumed`) so the grid holds after it.
+- **Audio** (ALSA reader): `sw_params` set `tstamp_mode = ENABLE`,
+  `tstamp_type = MONOTONIC`; after each 48-frame read, `snd_pcm_status`
+  gives the time of the hardware pointer update and the frames still unread
+  then. Anchor: index = frames committed + `avail`. A timestamp that is zero
+  or more than 200 ms from the reader's clock is replaced by the clock
+  (`audio_method` says which).
+
+The record start marks each stream's first ring index: the RF files'
+first sample is the extract thread's bounded start byte / 4
+(`gui_extract_set_recording`); the WAV files' first frame is the latched
+audio tail, turned into a frame index from the tail the ring had while its
+`bytes_written` was 0 (`gui_audio_begin_recording`, which reads
+`bytes_written` before the tail because a commit moves the tail first).
+Each anchor projects the first index's time with the stream's nominal rate
+(both clocks come from one clockgen); the median projection is the
+stream's start, the median absolute deviation its jitter. 64 RF anchors
+(~3.4 s) and 2048 audio anchors (~2 s) are kept; fewer than 8 / 64, a ring
+drop or an ALSA overrun while the window fills, or mixed card clocks make
+the measurement unusable, with the reason logged. An RF thread that never
+catches up with the driver (a standing read backlog) never blocks, so it
+logs no RF anchors and the recording reads "too few RF anchors".
+
+Log line at finalize (usable):
+
+    Stream sync: audio_minus_rf_ns=52700000 audio_minus_rf_samples=2470
+                 rf_method=release_crossing rf_anchors=64 rf_jitter_ns=11000
+                 audio_method=alsa_htstamp audio_anchors=2048 audio_jitter_ns=260000
+
+Positive: the WAV files' first frame is later content than the RF files'
+first sample. A tool that aligns the audio to the RF shifts the audio by it.
+Expected bias: the ALSA pointer moves per 1 ms USB packet and the ADC/USB
+path adds ~1-2 ms; the RF release crossing adds tens of microseconds. Only
+CXADC capture with its clockgen audio on Linux is measured; elsewhere no
+line is written.
 
 Guard: `ci_guard_tests.py` `audio record alignment contract`,
-`CXADC synchronized start contract`, and the gated-tap ordering in
-`raw direct passthrough contract`.
+`CXADC synchronized start contract`, `audio-vs-RF start skew contract`,
+and the gated-tap ordering in `raw direct passthrough contract`; the meson
+harness `gui_stream_sync`.
 
 ## GUI Readout + Stats Breakdown
 

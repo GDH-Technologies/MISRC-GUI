@@ -7144,6 +7144,87 @@ def check_cxadc_sync_start_contract(repo_root: Path) -> int:
     return 0
 
 
+def check_stream_sync_contract(repo_root: Path) -> int:
+    """Static contract for the audio-vs-RF start skew (gui_stream_sync.h).
+    The record press latches the RF and audio ring cursors together, but the
+    newest RF byte is up to one 2 MiB driver release (~52 ms) old while the
+    newest audio frame is ~1 ms old, so the RF and WAV files start up to a
+    release apart in content time (52.7 ms measured on one capture,
+    2026-12-08). Each producer logs (ring index, CLOCK_MONOTONIC) anchors;
+    each record start marks both files' first ring index; finalize logs the
+    skew. Pinned: the anchor sources, the marks, and the ring-index domains
+    they share."""
+    root = repo_root / "misrc_tools"
+    cxadc_c = read_text(root / "misrc_gui/input/gui_cxadc.c")
+    extract_c = read_text(root / "misrc_gui/processing/gui_extract.c")
+    audio_c = read_text(root / "misrc_gui/output/gui_audio.c")
+    record_c = read_text(root / "misrc_gui/output/gui_record.c")
+    sync_h = read_text(root / "misrc_gui/output/gui_stream_sync.h")
+    meson = read_text(root / "meson.build")
+
+    for snippet in ("void gui_stream_sync_mark_rf_start(bool from_ring, uint64_t first_ring_sample);",
+                    "void gui_stream_sync_mark_audio_start(size_t ring_tail, uint64_t bytes_written_before_tail);",
+                    "void gui_stream_sync_result(gui_stream_sync_result_t *out);"):
+        if snippet not in sync_h:
+            return fail(f"gui_stream_sync.h: {snippet} is gone")
+    for src in ("'misrc_gui/output/gui_stream_sync.c'", "'test/gui_stream_sync_harness.c'"):
+        if src not in meson:
+            return fail(f"meson.build: {src} is not built")
+
+    # RF anchors: a card-0 read that waited at a 2 MiB grid boundary.
+    rf_body = func_body_from(cxadc_c, "static int cxadc_capture_thread")
+    for snippet in ("const uint64_t sync_fd_start = s_cxadc_probe_consumed_bytes[0];",
+                    "sync_fd_total % CXADC_STREAM_SYNC_RELEASE_BYTES == 0",
+                    "CXADC_STREAM_SYNC_BLOCKED_NS",
+                    "gui_stream_sync_note_anchor(GUI_STREAM_SYNC_RF,",
+                    "sync_dropped_samples += output_samples;",
+                    "gui_stream_sync_note_discontinuity(GUI_STREAM_SYNC_RF);"):
+        if snippet not in rf_body:
+            return fail(f"cxadc_capture_thread: stream-sync RF anchor logic missing: {snippet}")
+    # The two-card sync moves the fd: its byte counts must reach the RF thread.
+    sync_body = func_body_from(cxadc_c, "static void cxadc_sync_card_starts")
+    if sync_body.count("cxadc_sync_store_consumed(card_count, consumed_total);") != 2:
+        return fail("cxadc_sync_card_starts: both exits must store the fd positions "
+                    "(cxadc_sync_store_consumed) or the RF anchors leave the release grid")
+
+    # Audio anchors: ALSA's monotonic status timestamps.
+    for snippet in ("snd_pcm_sw_params_set_tstamp_mode(pcm, sw_params, SND_PCM_TSTAMP_ENABLE)",
+                    "snd_pcm_sw_params_set_tstamp_type(pcm, sw_params, SND_PCM_TSTAMP_TYPE_MONOTONIC)"):
+        if snippet not in cxadc_c:
+            return fail(f"gui_cxadc.c: ALSA timestamp setup missing: {snippet}")
+    for snippet in ("snd_pcm_status(ctx->audio_pcm, sync_status)",
+                    "sync_frames_committed + (uint64_t)snd_pcm_status_get_avail(sync_status)",
+                    "gui_stream_sync_note_discontinuity(GUI_STREAM_SYNC_AUDIO);"):
+        if snippet not in cxadc_c:
+            return fail(f"gui_cxadc.c: stream-sync audio anchor logic missing: {snippet}")
+    start_body = func_body_from(
+        cxadc_c, "int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)")
+    tail_pos = start_body.find("const size_t sync_audio_tail0 = atomic_load_explicit(")
+    rf_thread_pos = start_body.find("thrd_create_with_priority(&s_cxadc.rf_thread,")
+    audio_thread_pos = start_body.find("thrd_create_with_priority(&s_cxadc.audio_thread,")
+    begin_pos = start_body.find("gui_stream_sync_begin_capture(")
+    if min(tail_pos, rf_thread_pos, audio_thread_pos, begin_pos) < 0 or \
+            not (tail_pos < rf_thread_pos < audio_thread_pos < begin_pos):
+        return fail("gui_cxadc_start: read the audio ring tail before any producer starts, and "
+                    "begin the stream-sync capture after both threads started")
+    if "gui_stream_sync_end_capture();" not in func_body_from(cxadc_c, "void gui_cxadc_stop(gui_app_t *app)"):
+        return fail("gui_cxadc_stop: gui_stream_sync_end_capture() is gone")
+
+    # Marks: the RF files' first ring sample, the WAV files' first frame.
+    if "gui_stream_sync_mark_rf_start(bounded, start_byte / sizeof(uint32_t));" not in extract_c:
+        return fail("gui_extract_set_recording: the RF stream-sync mark is gone")
+    begin = func_body_from(audio_c, "void gui_audio_begin_recording(")
+    bw_pos = begin.find("written_before_tail = atomic_load(")
+    tail_pos = begin.find("s_audio_record_start_tail = atomic_load_explicit(")
+    mark_pos = begin.find("gui_stream_sync_mark_audio_start(s_audio_record_start_tail, written_before_tail);")
+    if min(bw_pos, tail_pos, mark_pos) < 0 or not (bw_pos < tail_pos < mark_pos):
+        return fail("gui_audio_begin_recording: read bytes_written, then the tail, then mark the "
+                    "audio stream-sync start (a commit moves the tail before the count)")
+    if '"Stream sync: audio_minus_rf_ns=%lld' not in record_c:
+        return fail("gui_record.c: the \"Stream sync: audio_minus_rf_ns=...\" log line is gone")
+    return 0
+
+
 def check_docs_layout_contract(repo_root: Path) -> int:
     """HARD rule (misrc_tools/misrc_gui/dev/docs_folder_rules.md):
     user-facing sub-docs live in docs/.
@@ -7297,6 +7378,7 @@ def main() -> int:
         ("CXADC rate probe contract", lambda: check_cxadc_rate_probe_contract(repo_root)),
         ("audio record alignment contract", lambda: check_audio_record_alignment_contract(repo_root)),
         ("CXADC synchronized start contract", lambda: check_cxadc_sync_start_contract(repo_root)),
+        ("audio-vs-RF start skew contract", lambda: check_stream_sync_contract(repo_root)),
         ("pane menu and per-pane source", lambda: check_pane_menu_contract(repo_root)),
         ("channel gear clears the panel labels", lambda: check_channel_gear_clearance(repo_root)),
         ("preview crop never reaches a recording", lambda: check_preview_crop_never_reaches_a_recording(repo_root)),

@@ -15,6 +15,7 @@
 #include "gui_rf_stream_marks.h"
 #include "../core/gui_app.h"
 #include "../output/gui_record.h"
+#include "../output/gui_stream_sync.h"
 #include "../visualization/gui_oscilloscope.h"
 #include "../signal/gui_cvbs.h"
 #include "../../common/extract.h"
@@ -1054,7 +1055,11 @@ void gui_extract_set_recording(bool enabled, bool use_flac, uint8_t rf_bits_a, u
         if (bounded) s_record_start_byte = record_source_tail(app);
         atomic_store(&s_record_publish_state, generation | RECORD_PUBLISH_OPEN |
                      (bounded ? RECORD_PUBLISH_BOUNDED : 0u));
+        const uint64_t start_byte = bounded ? s_record_start_byte : 0;
         record_cursor_unlock();
+        // The RF files' first sample is this ring sample (packed 4 bytes):
+        // the RF side of the recording's audio-vs-RF start skew.
+        gui_stream_sync_mark_rf_start(bounded, start_byte / sizeof(uint32_t));
     }
     fprintf(stderr, "[EXTRACT] Recording %s (FLAC: %s, bits A:%u B:%u, direct A:%s B:%s)\n",
             enabled ? "enabled" : "disabled",
