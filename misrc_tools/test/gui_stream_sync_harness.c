@@ -61,6 +61,25 @@ static int test_ring_index(void)
     return 0;
 }
 
+static int test_release_frontier(void)
+{
+    const uint64_t rel = 2u * 1024u * 1024u, chunk = 65536u;
+    uint64_t f = 0;
+    /* A read on the grid waits at its start. */
+    CHECK(gui_stream_sync_release_frontier(3 * rel, chunk, rel, &f) && f == 4 * rel);
+    /* The capture case: the probes and the sync leave the fd off the 64 KiB
+     * grid, so the read that catches up starts just before the boundary,
+     * waits there and fills the rest from the next release. */
+    CHECK(gui_stream_sync_release_frontier(3 * rel - 1234, chunk, rel, &f) && f == 4 * rel);
+    CHECK(gui_stream_sync_release_frontier(3 * rel - chunk + 1, chunk, rel, &f) && f == 4 * rel);
+    /* No boundary inside the read: it cannot have waited for a release. */
+    CHECK(!gui_stream_sync_release_frontier(3 * rel - chunk, chunk, rel, &f));
+    CHECK(!gui_stream_sync_release_frontier(3 * rel + 1, chunk, rel, &f));
+    CHECK(!gui_stream_sync_release_frontier(5, 0, rel, &f));
+    CHECK(!gui_stream_sync_release_frontier(5, chunk, 0, &f));
+    return 0;
+}
+
 static int test_estimate(void)
 {
     /* Anchors on the exact line t = 5 s + (n - 1000) / rate, every
@@ -288,6 +307,7 @@ int main(void)
 {
     if (test_samples_to_ns()) return 1;
     if (test_ring_index()) return 1;
+    if (test_release_frontier()) return 1;
     if (test_estimate()) return 1;
     if (test_recordings()) return 1;
     if (test_unusable()) return 1;

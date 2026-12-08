@@ -86,6 +86,16 @@ bool gui_stream_sync_estimate(const gui_stream_sync_anchor_t *anchors, size_t co
 bool gui_stream_sync_ring_index(size_t tail, size_t tail_at_reset, uint64_t bytes_written,
                                 size_t ring_size, size_t unit_bytes, uint64_t *index_out);
 
+/* The release frontier a blocking read saw when it returned. A read that
+ * starts at fd byte `start` and returns `count` bytes waits, if it waits at
+ * all, at the first grid boundary (a multiple of `release_bytes`) at or
+ * after `start`, then copies on to fill the request once the driver
+ * releases the next group: so at its return, bytes [0, boundary +
+ * release_bytes) had been captured. False when no boundary lies inside the
+ * read (it cannot have waited for a release), or release_bytes is 0. */
+bool gui_stream_sync_release_frontier(uint64_t start, uint64_t count, uint64_t release_bytes,
+                                      uint64_t *frontier_out);
+
 /* x * 1e9 / rate_hz, rounded to nearest, without overflowing for any
  * |x| up to ten minutes of samples. */
 int64_t gui_stream_sync_samples_to_ns(int64_t samples, uint32_t rate_hz);

@@ -7217,13 +7217,21 @@ def check_stream_sync_contract(repo_root: Path) -> int:
     # RF anchors: a card-0 read that waited at a 2 MiB grid boundary.
     rf_body = func_body_from(cxadc_c, "static int cxadc_capture_thread")
     for snippet in ("const uint64_t sync_fd_start = s_cxadc_probe_consumed_bytes[0];",
-                    "sync_fd_total % CXADC_STREAM_SYNC_RELEASE_BYTES == 0",
+                    "gui_stream_sync_release_frontier(sync_fd_total, (uint64_t)count,",
+                    "count == CXADC_READ_CHUNK_BYTES",
                     "CXADC_STREAM_SYNC_BLOCKED_NS",
                     "gui_stream_sync_note_anchor(GUI_STREAM_SYNC_RF,",
                     "sync_dropped_samples += output_samples;",
                     "gui_stream_sync_note_discontinuity(GUI_STREAM_SYNC_RF);"):
         if snippet not in rf_body:
             return fail(f"cxadc_capture_thread: stream-sync RF anchor logic missing: {snippet}")
+    # cxadc_char_read fills the whole request, waiting at the grid boundary
+    # inside it: the read that waits starts off the grid, so a test for
+    # "starts on the grid" never fires (0 RF anchors on the first rig
+    # capture, 2026-12-08).
+    if "% CXADC_STREAM_SYNC_RELEASE_BYTES == 0" in rf_body:
+        return fail("cxadc_capture_thread: RF anchors must not require the read to start on the "
+                    "2 MiB grid; use gui_stream_sync_release_frontier")
     # The two-card sync moves the fd: its byte counts must reach the RF thread.
     sync_body = func_body_from(cxadc_c, "static void cxadc_sync_card_starts")
     if sync_body.count("cxadc_sync_store_consumed(card_count, consumed_total);") != 2:

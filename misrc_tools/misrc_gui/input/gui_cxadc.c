@@ -2694,13 +2694,19 @@ static int cxadc_capture_thread(void *ctx_ptr)
 #endif
 #if CXADC_STREAM_SYNC_ANCHORS
             if (card == 0 && count > 0) {
-                // A read that waited at a grid boundary returned on the next
-                // release: every byte before boundary + 2 MiB was captured.
+                // A blocking read that caught up waits at the grid boundary
+                // inside it, then fills the rest of the request from the
+                // next release (cxadc_char_read loops until count is met):
+                // it returns microseconds after that release, with every
+                // byte before boundary + 2 MiB captured. Reads do not start
+                // on the grid (the probes and the sync leave the fd anywhere).
+                // A short read ended on a signal, not on a release.
                 const int64_t sync_read_end_ns = gui_stream_sync_now_ns();
-                if (sync_anchors &&
+                uint64_t frontier = 0;
+                if (sync_anchors && count == CXADC_READ_CHUNK_BYTES &&
                     sync_read_end_ns - sync_read_start_ns >= CXADC_STREAM_SYNC_BLOCKED_NS &&
-                    sync_fd_total % CXADC_STREAM_SYNC_RELEASE_BYTES == 0) {
-                    const uint64_t frontier = sync_fd_total + CXADC_STREAM_SYNC_RELEASE_BYTES;
+                    gui_stream_sync_release_frontier(sync_fd_total, (uint64_t)count,
+                                                     CXADC_STREAM_SYNC_RELEASE_BYTES, &frontier)) {
                     gui_stream_sync_note_anchor(GUI_STREAM_SYNC_RF,
                         (frontier - sync_fd_start) / sample_bytes[0] - sync_dropped_samples,
                         sync_read_end_ns);

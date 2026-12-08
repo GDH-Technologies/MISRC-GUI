@@ -95,6 +95,17 @@ bool gui_stream_sync_ring_index(size_t tail, size_t tail_at_reset, uint64_t byte
     return true;
 }
 
+bool gui_stream_sync_release_frontier(uint64_t start, uint64_t count, uint64_t release_bytes,
+                                      uint64_t *frontier_out)
+{
+    if (!release_bytes || !count) return false;
+    const uint64_t boundary = (start + release_bytes - 1) / release_bytes * release_bytes;
+    /* The read waits at the boundary only with bytes still to copy. */
+    if (boundary >= start + count) return false;
+    if (frontier_out) *frontier_out = boundary + release_bytes;
+    return true;
+}
+
 int64_t gui_stream_sync_now_ns(void)
 {
 #if defined(_WIN32)
