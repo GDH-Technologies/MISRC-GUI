@@ -759,11 +759,14 @@ Each producer logs a window of anchors, (ring index, `CLOCK_MONOTONIC` ns)
 pairs that say "ring entries [0, index) had been captured by this time",
 after every record start:
 
-- **RF** (`cxadc_capture_thread`, card 0): a read that waited
-  ≥ 4 ms with the fd's consumed count on the 2 MiB grid had caught up with
-  the release frontier, and returns within microseconds of the next release
-  (the crossing `cxadc_sync_card_starts` measures). Anchor: index =
-  (grid position + 2 MiB − the thread's starting fd position) / bytes per
+- **RF** (`cxadc_capture_thread`, card 0): `cxadc_char_read` fills the
+  whole request, waiting at a 2 MiB grid boundary when it reaches the
+  release frontier, so a full 64 KiB read that took ≥ 4 ms waited at the
+  boundary inside it and returned microseconds after the next release (the
+  crossing `cxadc_sync_card_starts` measures). The read does not start on
+  the grid: the probes and the sync leave the fd anywhere
+  (`gui_stream_sync_release_frontier` finds the boundary). Anchor: index =
+  (boundary + 2 MiB − the thread's starting fd position) / bytes per
   sample − samples lost to a full ring. The two-card sync stores its final
   fd positions (`cxadc_sync_store_consumed`) so the grid holds after it.
 - **Audio** (ALSA reader): `sw_params` set `tstamp_mode = ENABLE`,
