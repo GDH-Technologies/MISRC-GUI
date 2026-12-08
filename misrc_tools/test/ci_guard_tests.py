@@ -6602,7 +6602,12 @@ CAPTURE_META_SIDECAR_KEYS = (
     "schema", "state", "linked", "asset", "operator", "operator_source", "session_file",
     "misrc_gui_version", "computer_name", "device", "capture_format", "started_at",
     "ended_at", "capture_seconds", "output_path", "base_name", "log_file", "rf_channels", "files",
-    "result",
+    "stream_sync", "result",
+)
+# "stream_sync": the audio-vs-RF start skew (gui_stream_sync.h), or null.
+CAPTURE_META_STREAM_SYNC_KEYS = (
+    "audio_minus_rf_ns", "audio_minus_rf_audio_samples", "rf_method", "audio_method",
+    "anchors", "jitter_ns", "usable", "reason",
 )
 # The two capture-log lines a --session "rf_channels" request adds (only then).
 CAPTURE_META_RF_LOG_KEYS = ("rf_channels_requested", "rf_channels_recorded")
@@ -6691,6 +6696,18 @@ def check_capture_metadata_contract(repo_root: Path) -> int:
         if needle not in sidecar_c:
             return fail(f"gui_capture_sidecar.c: {needle} is gone (the sidecar's rf_channels key: "
                         "requested {a, b} | null, recorded {a, b})")
+    # stream_sync: the audio-vs-RF start skew, filled only by the complete write.
+    for needle in ('sk_key(&k, 1, "stream_sync");', '{\\"audio_minus_rf_ns\\": ',
+                   '\\"anchors\\": {\\"rf\\": %u, \\"audio\\": %u}'):
+        if needle not in sidecar_c:
+            return fail(f"gui_capture_sidecar.c: {needle} is gone (the sidecar's stream_sync key)")
+    gdh_c = read_text(repo_root / "misrc_tools/misrc_gui/output/gui_record_gdh.c")
+    write = func_body_from(gdh_c, "static bool gui_record_gdh_write_sidecar(")
+    complete_at = write.find("if (complete) {")
+    sync_at = write.find("gui_stream_sync_result(&sync_result);")
+    if complete_at < 0 or sync_at < complete_at or "s.have_stream_sync = true;" not in write:
+        return fail("gui_record_gdh_write_sidecar: stream_sync must be filled from "
+                    "gui_stream_sync_result() in the complete write only")
     if "initial_tags" not in flac_c or "initial_tags_dropped" not in flac_c:
         return fail("common/flac_writer.c: the initial_tags hunk is gone -- the capture-metadata FLAC "
                     "tags would only be written at finalize, and a crash would lose the link. Keep "
@@ -6832,6 +6849,32 @@ def _check_sidecar_json(path: Path, data: object) -> Optional[str]:
     if not path.name.endswith("_capture_meta.json") or \
             data["log_file"][:-len("_misrc_capture.log")] != path.name[:-len("_capture_meta.json")]:
         return "the sidecar and the log do not share a stem"
+    sync = data["stream_sync"]
+    if sync is not None:
+        # Only the "complete" write measures it, and only on cxadc with its
+        # clockgen audio (Linux); every other sidecar says null.
+        if not complete:
+            return f"recording but stream_sync {sync!r}"
+        if not isinstance(sync, dict) or tuple(sync.keys()) != CAPTURE_META_STREAM_SYNC_KEYS:
+            return f"stream_sync keys {list(sync.keys()) if isinstance(sync, dict) else sync!r}"
+        if not isinstance(sync["usable"], bool):
+            return f"stream_sync.usable {sync['usable']!r}"
+        for k in ("audio_minus_rf_ns", "audio_minus_rf_audio_samples"):
+            v = sync[k]
+            if sync["usable"] != (isinstance(v, int) and not isinstance(v, bool)) or \
+                    (not sync["usable"] and v is not None):
+                return f"stream_sync.{k} {v!r} with usable={sync['usable']}"
+        if sync["rf_method"] != "release_crossing" or \
+                sync["audio_method"] not in ("alsa_htstamp", "clock", "mixed", "none"):
+            return f"stream_sync methods {sync['rf_method']!r}/{sync['audio_method']!r}"
+        for k in ("anchors", "jitter_ns"):
+            pair = sync[k]
+            if not isinstance(pair, dict) or tuple(pair.keys()) != ("rf", "audio") or \
+                    not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in pair.values()):
+                return f"stream_sync.{k} {pair!r}"
+        if sync["usable"] != (sync["reason"] is None) or \
+                (sync["reason"] is not None and not isinstance(sync["reason"], str)):
+            return f"stream_sync.reason {sync['reason']!r} with usable={sync['usable']}"
     result = data["result"]
     if complete:
         # drops/waits counts, plus the recording verdict (fork, 2026-11-17:

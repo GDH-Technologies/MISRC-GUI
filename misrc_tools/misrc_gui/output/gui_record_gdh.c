@@ -699,6 +699,24 @@ static bool gui_record_gdh_write_sidecar(bool complete, const gui_record_gdh_end
             s.result_complete = end->complete;
             s.source_loss = end->source_loss;
         }
+        /* The audio-vs-RF start skew, for the toolkit's alignment: null
+         * when this recording did not measure it. */
+        gui_stream_sync_result_t sync_result;
+        gui_stream_sync_result(&sync_result);
+        if (sync_result.measured) {
+            gui_capture_sidecar_stream_sync_t *ss = &s.stream_sync;
+            s.have_stream_sync = true;
+            ss->usable = sync_result.usable;
+            ss->reason = sync_result.reason;
+            ss->audio_minus_rf_ns = sync_result.audio_minus_rf_ns;
+            ss->audio_minus_rf_audio_samples = sync_result.audio_minus_rf_audio_samples;
+            ss->rf_method = sync_result.rf_method;
+            ss->audio_method = sync_result.audio_method;
+            ss->rf_anchors = sync_result.rf_anchors;
+            ss->audio_anchors = sync_result.audio_anchors;
+            ss->rf_jitter_ns = sync_result.rf_jitter_ns;
+            ss->audio_jitter_ns = sync_result.audio_jitter_ns;
+        }
     }
 
     size_t len = 0;

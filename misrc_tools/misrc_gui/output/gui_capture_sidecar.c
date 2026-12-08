@@ -189,6 +189,27 @@ size_t gui_capture_sidecar_format(const gui_capture_sidecar_t *s, char *buf, siz
         sk_str(&k, s->audio[i]);
     }
     sk_puts(&k, "}\n  },\n");
+    sk_key(&k, 1, "stream_sync");
+    if (s->have_stream_sync) {
+        const gui_capture_sidecar_stream_sync_t *ss = &s->stream_sync;
+        sk_puts(&k, "{\"audio_minus_rf_ns\": ");
+        if (ss->usable) sk_printf(&k, "%lld", (long long)ss->audio_minus_rf_ns);
+        else sk_puts(&k, "null");
+        sk_puts(&k, ", \"audio_minus_rf_audio_samples\": ");
+        if (ss->usable) sk_printf(&k, "%lld", (long long)ss->audio_minus_rf_audio_samples);
+        else sk_puts(&k, "null");
+        sk_puts(&k, ", \"rf_method\": ");    sk_str(&k, ss->rf_method);
+        sk_puts(&k, ", \"audio_method\": "); sk_str(&k, ss->audio_method);
+        sk_printf(&k, ", \"anchors\": {\"rf\": %u, \"audio\": %u}",
+                  (unsigned)ss->rf_anchors, (unsigned)ss->audio_anchors);
+        sk_printf(&k, ", \"jitter_ns\": {\"rf\": %lld, \"audio\": %lld}",
+                  (long long)ss->rf_jitter_ns, (long long)ss->audio_jitter_ns);
+        sk_printf(&k, ", \"usable\": %s", ss->usable ? "true" : "false");
+        sk_puts(&k, ", \"reason\": ");       sk_str(&k, ss->usable ? NULL : ss->reason);
+        sk_puts(&k, "},\n");
+    } else {
+        sk_puts(&k, "null,\n");
+    }
     sk_key(&k, 1, "result");
     if (s->have_result) {
         sk_printf(&k, "{\"drops\": %llu", (unsigned long long)s->drops);

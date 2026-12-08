@@ -346,6 +346,10 @@ static const char *const s_linked_golden =
     "    \"audio\": {\"audio_4ch\": \"Kuhn_Tape_3_4ch.wav\", \"audio_2ch_12\": null, \"audio_2ch_34\": null, "
     "\"audio_1ch_1\": null, \"audio_1ch_2\": null, \"audio_1ch_3\": null, \"audio_1ch_4\": null}\n"
     "  },\n"
+    "  \"stream_sync\": {\"audio_minus_rf_ns\": 52700000, \"audio_minus_rf_audio_samples\": 2470, "
+    "\"rf_method\": \"release_crossing\", \"audio_method\": \"alsa_htstamp\", "
+    "\"anchors\": {\"rf\": 64, \"audio\": 2048}, \"jitter_ns\": {\"rf\": 11000, \"audio\": 260000}, "
+    "\"usable\": true, \"reason\": null},\n"
     "  \"result\": {\"drops\": 0, \"waits\": 5, \"complete\": true, \"source_loss\": 0}\n"
     "}\n";
 
@@ -392,6 +396,7 @@ static const char *const s_unlinked_golden =
     "    \"audio\": {\"audio_4ch\": null, \"audio_2ch_12\": null, \"audio_2ch_34\": null, "
     "\"audio_1ch_1\": null, \"audio_1ch_2\": null, \"audio_1ch_3\": null, \"audio_1ch_4\": null}\n"
     "  },\n"
+    "  \"stream_sync\": null,\n"
     "  \"result\": null\n"
     "}\n";
 
@@ -434,6 +439,12 @@ static void check_sidecar(void)
     s.waits = 5;
     s.result_complete = true;
     s.source_loss = 0;
+    s.have_stream_sync = true;
+    s.stream_sync = (gui_capture_sidecar_stream_sync_t){
+        .usable = true, .audio_minus_rf_ns = 52700000, .audio_minus_rf_audio_samples = 2470,
+        .rf_method = "release_crossing", .audio_method = "alsa_htstamp",
+        .rf_anchors = 64, .audio_anchors = 2048, .rf_jitter_ns = 11000, .audio_jitter_ns = 260000,
+        .reason = "ignored while usable"};
 
     size_t len = 0;
     char *text = gui_capture_sidecar_format_alloc(&s, &len);
@@ -443,6 +454,20 @@ static void check_sidecar(void)
         failures++;
     }
     checks++;
+    /* An unusable measurement keeps its counts and says why; no offsets. */
+    {
+        gui_capture_sidecar_t bad = s;
+        bad.stream_sync.usable = false;
+        bad.stream_sync.reason = "too few RF anchors";
+        char *btext = gui_capture_sidecar_format_alloc(&bad, NULL);
+        expect(btext && strstr(btext,
+            "  \"stream_sync\": {\"audio_minus_rf_ns\": null, \"audio_minus_rf_audio_samples\": null, "
+            "\"rf_method\": \"release_crossing\", \"audio_method\": \"alsa_htstamp\", "
+            "\"anchors\": {\"rf\": 64, \"audio\": 2048}, \"jitter_ns\": {\"rf\": 11000, \"audio\": 260000}, "
+            "\"usable\": false, \"reason\": \"too few RF anchors\"},\n") != NULL,
+            "unusable stream_sync: null offsets and a reason");
+        free(btext);
+    }
     /* A short buffer truncates but still reports the whole length. */
     char small[16];
     expect(gui_capture_sidecar_format(&s, small, sizeof(small)) == len && strlen(small) == 15,
