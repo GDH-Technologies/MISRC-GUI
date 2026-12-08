@@ -444,11 +444,14 @@ Sidecar example (`<base>_<date>_capture_meta.json`, same stem as the capture log
     "closed_captions": null,
     "audio": {"audio_4ch": null, "audio_2ch_12": "Kuhn_Tape_3_Baseband_stereo_ch1_ch2.wav", "audio_2ch_34": null, "audio_1ch_1": null, "audio_1ch_2": null, "audio_1ch_3": null, "audio_1ch_4": null}
   },
-  "result": {"drops": 0, "waits": 12}
+  "stream_sync": {"audio_minus_rf_ns": 52700000, "audio_minus_rf_audio_samples": 2470, "rf_method": "release_crossing", "audio_method": "alsa_htstamp", "anchors": {"rf": 64, "audio": 2048}, "jitter_ns": {"rf": 11000, "audio": 260000}, "usable": true, "reason": null},
+  "result": {"drops": 0, "waits": 12, "complete": true, "source_loss": 0}
 }
 ```
 
 Every key is always present. `index` is an integer or `null`, the two booleans `true`/`false`/`null`, empty strings are `""`, every file name is a basename (the files sit next to the sidecar), times are UTC. While `"recording"`, `ended_at`, `capture_seconds`, `samples`, `bytes` and `result` are `null`. `rf_channels.requested` is the session's `rf_channels` (`null` when it asked for none, or there was no session) and `rf_channels.recorded` the channels this recording used; they differ when the operator changed a toggle or the seat has no channel B.
+
+`stream_sync` is how much later in content time the WAV files' first frame is than the RF files' first sample (positive: the audio starts later; align by delaying the RF side or trimming that much off the audio start). It is `null` while `"recording"` and on any capture but CXADC with its clockgen audio on Linux. `usable` is `false`, with the two offsets `null` and `reason` saying why, when too few timing anchors were taken (a recording under ~3.5 s) or samples were lost while they were (TECHNICAL.md, "Fix 4 — measured audio-vs-RF start skew").
 
 RF FLAC tags, written when the encoder starts (so a capture that never finishes still carries them), on each channel's file:
 

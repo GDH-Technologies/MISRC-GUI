@@ -641,6 +641,7 @@ if raylib_dep.found()
     'misrc_gui/output/gui_cc_record.c',
     'misrc_gui/output/gui_record_direct.c',
     'misrc_gui/output/gui_audio.c',
+    'misrc_gui/output/gui_stream_sync.c',
     'common/extract.c',
     'common/ringbuffer.c',
     'common/rb_event.c',
@@ -1036,7 +1037,8 @@ if raylib_dep.found()
         ['test/gui_record_paths_test.c', 'common/file_utils.c', version_target,
          'test/gui_record_gdh_stub.c',   # GDH fork: video/captions/metadata stand-ins
          'test/monitor_local_save_stub.c', 'common/flac_writer.c',
-         'misrc_gui/output/gui_record_direct.c', 'misrc_gui/signal/gui_vhs_hifi.c',
+         'misrc_gui/output/gui_record_direct.c', 'misrc_gui/output/gui_stream_sync.c',
+         'misrc_gui/signal/gui_vhs_hifi.c',
          'misrc_gui/net/monitor_local_save_protocol.c',
          'common/buffer_manager.c', 'common/ringbuffer.c', 'common/rb_event.c'],
         dependencies: record_paths_deps, include_directories: gui_includes,
@@ -1134,7 +1136,7 @@ if raylib_dep.found()
     endif
     rf_input_stamps_test = executable('gui_rf_input_stamps_test',
       ['test/gui_rf_input_stamps_test.c', 'test/monitor_local_save_stub.c',
-       'common/file_utils.c'],
+       'common/file_utils.c', 'misrc_gui/output/gui_stream_sync.c'],
       dependencies: overlay_test_deps + [dependency('threads')],
       include_directories: gui_includes,
       c_args: gui_cflags,
@@ -1236,13 +1238,13 @@ if raylib_dep.found()
     # file_open_utf8 stubs get renamed by the macro). The only extra symbol
     # is gui_monitor_server_active (stubbed inside each harness).
     audio_hifi_monitor_test = executable('gui_audio_hifi_monitor_test',
-      'test/gui_audio_hifi_monitor_test.c',
+      ['test/gui_audio_hifi_monitor_test.c', 'misrc_gui/output/gui_stream_sync.c'],
       dependencies: overlay_test_deps + [dependency('threads')],
       include_directories: gui_includes, c_args: gui_cflags, link_args: ldflags)
     test('gui_audio_hifi_monitor', audio_hifi_monitor_test)
     if soxr_dep.found()
       audio_soxr_lifecycle_test = executable('gui_audio_soxr_lifecycle_test',
-        'test/gui_audio_soxr_lifecycle_test.c',
+        ['test/gui_audio_soxr_lifecycle_test.c', 'misrc_gui/output/gui_stream_sync.c'],
         dependencies: overlay_test_deps + [dependency('threads')],
         include_directories: gui_includes, c_args: gui_cflags, link_args: ldflags)
       test('gui_audio_soxr_lifecycle', audio_soxr_lifecycle_test)
@@ -1295,7 +1297,7 @@ if raylib_dep.found()
       # s16le RF and an output directory, so it is not a default CI test.
       rf_reconnect_sources = rf_preview_sources + rf_audio_sources + [
         'test/gui_rf_playback_reconnect_test.c', 'test/gui_playback_audio_stub.c',
-        'test/monitor_local_save_stub.c',
+        'test/monitor_local_save_stub.c', 'misrc_gui/output/gui_stream_sync.c',
         'common/file_utils.c',
         'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c',
         'misrc_gui/input/gui_playback_length_cache.c',
@@ -1565,6 +1567,15 @@ gui_record_direct_test = executable('gui_record_direct_test',
   c_args: cflags,
 )
 test('gui_record_direct', gui_record_direct_test)
+
+# Audio-vs-RF start skew: the anchor windows and the median projection
+# (dependency-free).
+gui_stream_sync_test = executable('gui_stream_sync_test',
+  ['test/gui_stream_sync_harness.c', 'misrc_gui/output/gui_stream_sync.c'],
+  dependencies: [],
+  c_args: cflags,
+)
+test('gui_stream_sync', gui_stream_sync_test)
 
 # CXADC measured feed-rate tier snapping (dependency-free header).
 cxadc_rate_tiers_test = executable('cxadc_rate_tiers_test',

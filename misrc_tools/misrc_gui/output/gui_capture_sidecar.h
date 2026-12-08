@@ -47,6 +47,19 @@ typedef struct {
     uint64_t bytes;
 } gui_capture_sidecar_rf_t;
 
+/* "stream_sync": how much later the audio files' first frame is in content
+ * time than the RF files' first sample (gui_stream_sync.h). */
+typedef struct {
+    bool usable;                    /* false: the two offsets are null */
+    const char *reason;             /* why not usable; NULL when usable */
+    int64_t audio_minus_rf_ns;
+    int64_t audio_minus_rf_audio_samples;
+    const char *rf_method;
+    const char *audio_method;
+    uint32_t rf_anchors, audio_anchors;
+    int64_t rf_jitter_ns, audio_jitter_ns;
+} gui_capture_sidecar_stream_sync_t;
+
 typedef struct {
     bool complete;                          /* "complete" vs "recording" */
     const gui_capture_meta_t *meta;         /* the record-start snapshot */
@@ -70,6 +83,10 @@ typedef struct {
     const char *video;                      /* basename or NULL */
     const char *closed_captions;            /* basename or NULL */
     const char *audio[GUI_CAPTURE_SIDECAR_AUDIO_COUNT];  /* basenames or NULL */
+    /* false = "stream_sync": null (while recording, or not measured: any
+     * capture but cxadc with its clockgen audio on Linux). */
+    bool have_stream_sync;
+    gui_capture_sidecar_stream_sync_t stream_sync;
     bool have_result;                       /* false = "result": null */
     uint64_t drops;
     uint64_t waits;

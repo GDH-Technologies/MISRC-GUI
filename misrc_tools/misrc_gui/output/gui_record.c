@@ -25,6 +25,7 @@
 #endif
 #include "../processing/gui_sdr_rf.h"
 #include "gui_record_direct.h"
+#include "gui_stream_sync.h"
 
 #include "../../common/ringbuffer.h"
 #include "../../common/rb_event.h"
@@ -4001,6 +4002,25 @@ static void gui_record_finalize_stop_sync(gui_app_t *app, double stop_request_ti
         char end_iso[32];
         gui_record_build_iso8601_timestamp(end_iso, sizeof(end_iso));
         gui_record_log_writef("INFO", "datetime_end: %s", end_iso[0] ? end_iso : "unknown");
+    }
+    {
+        /* How much later the WAV files' first frame is in content time than
+         * the RF files' first sample (gui_stream_sync.h). */
+        gui_stream_sync_result_t stream_sync;
+        gui_stream_sync_result(&stream_sync);
+        if (stream_sync.usable) {
+            gui_record_log_writef("INFO",
+                "Stream sync: audio_minus_rf_ns=%lld audio_minus_rf_samples=%lld "
+                "rf_method=%s rf_anchors=%u rf_jitter_ns=%lld "
+                "audio_method=%s audio_anchors=%u audio_jitter_ns=%lld",
+                (long long)stream_sync.audio_minus_rf_ns, (long long)stream_sync.audio_minus_rf_audio_samples,
+                stream_sync.rf_method, stream_sync.rf_anchors, (long long)stream_sync.rf_jitter_ns,
+                stream_sync.audio_method, stream_sync.audio_anchors, (long long)stream_sync.audio_jitter_ns);
+        } else if (stream_sync.measured) {
+            gui_record_log_writef("WARNING", "Stream sync: not measured (%s; rf_anchors=%u audio_anchors=%u)",
+                                  stream_sync.reason ? stream_sync.reason : "unknown", stream_sync.rf_anchors,
+                                  stream_sync.audio_anchors);
+        }
     }
     /* FLAC/WAV close and header rewrites must succeed before COMMIT. */
     bool local_save = gui_monitor_local_save_recording();

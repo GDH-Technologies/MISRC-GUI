@@ -7,6 +7,7 @@
 #include "../output/gui_audio.h"
 #include "../net/gui_monitor_audio.h"
 #include "../output/gui_record.h"
+#include "../output/gui_stream_sync.h"
 #include "../signal/gui_headswitch_lock.h"
 #include "../../common/buffer_manager.h"
 #include "../../common/threading.h"
@@ -582,6 +583,22 @@ extern volatile atomic_int do_exit;
 // old ~21.8 ms (1024-frame) period.
 #define CXADC_AUDIO_READ_FRAMES 48
 #define CXADC_AUDIO_PACKED_FRAME_BYTES 12
+
+// Audio-vs-RF start skew anchors (gui_stream_sync.h): Linux cxadc with ALSA.
+// The driver releases RF in 2 MiB page groups on a grid of the fd's consumed
+// byte count (the grid cxadc_sync_card_starts aligns to); a card-0 read that
+// waited this long had caught up with the release frontier, and returned
+// within microseconds of the next release.
+#if defined(__linux__) && !defined(__ANDROID__) && LIBASOUND_ENABLED
+#define CXADC_STREAM_SYNC_ANCHORS 1
+#else
+#define CXADC_STREAM_SYNC_ANCHORS 0
+#endif
+#define CXADC_STREAM_SYNC_RELEASE_BYTES (2u * 1024u * 1024u)
+#define CXADC_STREAM_SYNC_BLOCKED_NS 4000000LL
+// An ALSA timestamp farther than this from the reader's clock is not on
+// CLOCK_MONOTONIC (or is stale): time that anchor by the clock instead.
+#define CXADC_STREAM_SYNC_TSTAMP_SLACK_NS 200000000LL
 
 typedef enum {
     CXADC_AUDIO_FMT_NONE = 0,
@@ -1646,6 +1663,17 @@ static int cxadc_configure_audio_pcm(snd_pcm_t *pcm,
         fprintf(stderr, "[CXADC] ALSA hw_params apply failed: %s\n", snd_strerror(r));
         return -1;
     }
+    // Status timestamps of the hardware pointer on CLOCK_MONOTONIC, for the
+    // stream-sync anchors. Optional: without them the reader's clock times
+    // each anchor instead.
+    snd_pcm_sw_params_t *sw_params = NULL;
+    snd_pcm_sw_params_alloca(&sw_params);
+    if (snd_pcm_sw_params_current(pcm, sw_params) < 0 ||
+        snd_pcm_sw_params_set_tstamp_mode(pcm, sw_params, SND_PCM_TSTAMP_ENABLE) < 0 ||
+        snd_pcm_sw_params_set_tstamp_type(pcm, sw_params, SND_PCM_TSTAMP_TYPE_MONOTONIC) < 0 ||
+        snd_pcm_sw_params(pcm, sw_params) < 0) {
+        fprintf(stderr, "[CXADC] ALSA monotonic timestamps unavailable; stream sync uses the reader's clock\n");
+    }
     if ((r = snd_pcm_prepare(pcm)) < 0) {
         fprintf(stderr, "[CXADC] ALSA prepare failed: %s\n", snd_strerror(r));
         return -1;
@@ -2456,6 +2484,13 @@ static int cxadc_run_audio_capture(cxadc_ctx_t *ctx)
         gui_app_set_status(app, "CXADC: failed to allocate ALSA audio buffer");
         return -1;
     }
+#if CXADC_STREAM_SYNC_ANCHORS
+    // Frames this thread committed to BUF_CAPTURE_AUDIO: its sole writer, so
+    // the ring index (bytes_written / frame) of the next frame.
+    uint64_t sync_frames_committed = 0;
+    snd_pcm_status_t *sync_status = NULL;
+    snd_pcm_status_alloca(&sync_status);
+#endif
 
     while (atomic_load(&ctx->running) && app->is_capturing && !atomic_load(&do_exit)) {
         snd_pcm_sframes_t frames = snd_pcm_readi(ctx->audio_pcm, input_buf, CXADC_AUDIO_READ_FRAMES);
@@ -2464,6 +2499,9 @@ static int cxadc_run_audio_capture(cxadc_ctx_t *ctx)
             continue;
         }
         if (frames < 0 && !atomic_load(&ctx->running)) break;
+#if CXADC_STREAM_SYNC_ANCHORS
+        if (frames < 0) gui_stream_sync_note_discontinuity(GUI_STREAM_SYNC_AUDIO);
+#endif
         if (frames == -EPIPE) {
             fprintf(stderr, "[CXADC] ALSA capture overrun (EPIPE) on %s, preparing\n",
                     ctx->audio_device_name);
@@ -2496,6 +2534,9 @@ static int cxadc_run_audio_capture(cxadc_ctx_t *ctx)
         uint8_t *out = (uint8_t *)bufmgr_write_begin(&app->buffers, BUF_CAPTURE_AUDIO, output_bytes, NULL);
         if (!out) {
             atomic_fetch_add(&app->rb_drop_count, 1);
+#if CXADC_STREAM_SYNC_ANCHORS
+            gui_stream_sync_note_discontinuity(GUI_STREAM_SYNC_AUDIO);
+#endif
             continue;
         }
 
@@ -2530,6 +2571,23 @@ static int cxadc_run_audio_capture(cxadc_ctx_t *ctx)
 
         bufmgr_write_end(&app->buffers, BUF_CAPTURE_AUDIO, output_bytes);
         bufmgr_signal_data(&app->buffers, BUF_CAPTURE_AUDIO);
+#if CXADC_STREAM_SYNC_ANCHORS
+        // Every frame up to the ones still waiting in ALSA's buffer had been
+        // captured when the hardware pointer was last updated.
+        sync_frames_committed += (uint64_t)frames;
+        if (snd_pcm_status(ctx->audio_pcm, sync_status) == 0) {
+            const int64_t now_ns = gui_stream_sync_now_ns();
+            snd_htimestamp_t ts;
+            snd_pcm_status_get_htstamp(sync_status, &ts);
+            const int64_t ts_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+            const int64_t lag_ns = now_ns - ts_ns;
+            const bool hw = ts_ns != 0 && lag_ns >= -CXADC_STREAM_SYNC_TSTAMP_SLACK_NS &&
+                            lag_ns <= CXADC_STREAM_SYNC_TSTAMP_SLACK_NS;
+            gui_stream_sync_note_audio_anchor(
+                sync_frames_committed + (uint64_t)snd_pcm_status_get_avail(sync_status),
+                hw ? ts_ns : now_ns, hw);
+        }
+#endif
         gui_monitor_audio_server_tap(app,out,output_bytes);
         atomic_store(&app->audio_sample_rate, ctx->audio_sample_rate_hz);
         atomic_store(&app->last_callback_time_ms, get_time_ms());
@@ -2579,6 +2637,16 @@ static int cxadc_capture_thread(void *ctx_ptr)
 #if defined(__APPLE__)
     uint64_t native_last_data=get_time_ms();
 #endif
+#if CXADC_STREAM_SYNC_ANCHORS
+    // Card 0's position in its fd session (the start-up probes and the
+    // two-card sync read before this thread), and the card-0 samples lost to
+    // a full ring: card-0 sample s of this thread is ring sample s - dropped.
+    // Mixed clocks do not pair card 0's samples into the ring one-to-one.
+    const uint64_t sync_fd_start = s_cxadc_probe_consumed_bytes[0];
+    uint64_t sync_fd_total = sync_fd_start;
+    uint64_t sync_dropped_samples = 0;
+    const bool sync_anchors = !native_rates_differ;
+#endif
 
     atomic_store(&app->stream_synced, true);
     atomic_store(&app->sample_rate, ctx->rf_sample_rate_hz);
@@ -2590,6 +2658,9 @@ static int cxadc_capture_thread(void *ctx_ptr)
             // other card catches up. Unequal clocks feed their native RAW
             // taps on every read instead of making the faster card wait.
             if (queued[card] >= sample_bytes[card]) continue;
+#if CXADC_STREAM_SYNC_ANCHORS
+            const int64_t sync_read_start_ns = card == 0 ? gui_stream_sync_now_ns() : 0;
+#endif
 #if defined(_WIN32)
             int count = cxadc_read_card(ctx->card_handles[card], card_buffer[card] + queued[card],
                                         CXADC_READ_CHUNK_BYTES);
@@ -2619,6 +2690,22 @@ static int cxadc_capture_thread(void *ctx_ptr)
                 atomic_store(&app->dropout_stop_reason, GUI_DROPOUT_CALLBACK_GAP);
                 atomic_store(&app->dropout_stop_requested, true);
                 goto done;
+            }
+#endif
+#if CXADC_STREAM_SYNC_ANCHORS
+            if (card == 0 && count > 0) {
+                // A read that waited at a grid boundary returned on the next
+                // release: every byte before boundary + 2 MiB was captured.
+                const int64_t sync_read_end_ns = gui_stream_sync_now_ns();
+                if (sync_anchors &&
+                    sync_read_end_ns - sync_read_start_ns >= CXADC_STREAM_SYNC_BLOCKED_NS &&
+                    sync_fd_total % CXADC_STREAM_SYNC_RELEASE_BYTES == 0) {
+                    const uint64_t frontier = sync_fd_total + CXADC_STREAM_SYNC_RELEASE_BYTES;
+                    gui_stream_sync_note_anchor(GUI_STREAM_SYNC_RF,
+                        (frontier - sync_fd_start) / sample_bytes[0] - sync_dropped_samples,
+                        sync_read_end_ns);
+                }
+                sync_fd_total += (uint64_t)count;
             }
 #endif
             queued[card] += (size_t)count;
@@ -2668,6 +2755,10 @@ static int cxadc_capture_thread(void *ctx_ptr)
         uint32_t *raw_out = output_bytes ? bufmgr_write_begin(&app->buffers, BUF_CAPTURE_RF, output_bytes, NULL) : NULL;
         if (output_bytes && !raw_out) {
             atomic_fetch_add(&app->rb_drop_count, 1);
+#if CXADC_STREAM_SYNC_ANCHORS
+            sync_dropped_samples += output_samples;
+            gui_stream_sync_note_discontinuity(GUI_STREAM_SYNC_RF);
+#endif
 #if defined(__APPLE__)
             gui_cxadc_macos_mark_failed();
             atomic_store(&app->dropout_stop_reason,GUI_DROPOUT_BACKPRESSURE);
@@ -2884,6 +2975,14 @@ static void cxadc_sync_land_on_sample(cxadc_ctx_t *ctx, int card_count, uint8_t 
     }
 }
 
+// Hand the fd positions the sync leaves to the RF thread, which starts its
+// release-grid count (the stream-sync RF anchors) from them.
+static void cxadc_sync_store_consumed(int card_count, const size_t consumed_total[CXADC_MAX_CARDS])
+{
+    for (int i = 0; i < card_count && i < CXADC_MAX_CARDS; i++)
+        s_cxadc_probe_consumed_bytes[i] = consumed_total[i];
+}
+
 static void cxadc_sync_card_starts(cxadc_ctx_t *ctx, int card_count)
 {
     if (!ctx || card_count < 2) return;
@@ -2977,6 +3076,7 @@ static void cxadc_sync_card_starts(cxadc_ctx_t *ctx, int card_count)
         fprintf(stderr, "[CXADC] sync-start: no boundary crossing measured within "
                         "budget (caps or read errors); streams left at drain positions (unaligned)\n");
         cxadc_sync_land_on_sample(ctx, card_count, buf, consumed_total);
+        cxadc_sync_store_consumed(card_count, consumed_total);
         free(buf);
         return;
     }
@@ -3003,6 +3103,7 @@ static void cxadc_sync_card_starts(cxadc_ctx_t *ctx, int card_count)
     }
 
     cxadc_sync_land_on_sample(ctx, card_count, buf, consumed_total);
+    cxadc_sync_store_consumed(card_count, consumed_total);
     free(buf);
 
     fprintf(stderr, "[CXADC] sync-start: exact boundary alignment to a common content instant;");
@@ -3273,6 +3374,11 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
     atomic_store(&app->rf_source_rate_hz[1], s_cxadc.card_sample_rate_hz[1]);
     atomic_store(&app->rf_preview_input_supported,
                   card_count < 2 || s_cxadc.card_sample_rate_hz[0] == s_cxadc.card_sample_rate_hz[1]);
+    // Where the audio ring's write cursor sits while its bytes_written is
+    // still 0 (reset above, no writer yet): the record start maps its
+    // latched cursor to a frame index from it.
+    const size_t sync_audio_tail0 = atomic_load_explicit(
+        &app->buffers.buffers[BUF_CAPTURE_AUDIO].tail, memory_order_acquire);
     // The RF card-reading thread only applies when there are cxadcN cards.
     // In audio-only MISRC Clockgen mode (card_count == 0) the clockgen USB-audio
     // feed is the sole source, so skip the RF thread and run audio-only.
@@ -3308,6 +3414,20 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
             s_cxadc.audio_thread_started = true;
         }
     }
+
+#if CXADC_STREAM_SYNC_ANCHORS
+    // Measure each recording's audio-vs-RF start skew when both streams run
+    // on one clock (paired cards, or one card, with the clockgen's audio).
+    if (s_cxadc.rf_thread_started && s_cxadc.audio_thread_started &&
+        (card_count < 2 || s_cxadc.card_sample_rate_hz[0] == s_cxadc.card_sample_rate_hz[1])) {
+        gui_stream_sync_begin_capture(s_cxadc.card_sample_rate_hz[0], s_cxadc.audio_sample_rate_hz,
+                                      sync_audio_tail0,
+                                      app->buffers.buffers[BUF_CAPTURE_AUDIO].buffer_size,
+                                      CXADC_AUDIO_PACKED_FRAME_BYTES);
+    }
+#else
+    (void)sync_audio_tail0;
+#endif
 
     // Status is mode-aware: MISRC Clockgen is reported regardless of card_count
     // (audio-only rigs have 0 cards); CXADC Clockgen only applies with >1 card.
@@ -3348,6 +3468,7 @@ void gui_cxadc_stop(gui_app_t *app)
         thrd_join(s_cxadc.audio_thread, NULL);
         s_cxadc.audio_thread_started = false;
     }
+    gui_stream_sync_end_capture();
 
     if (app && app->display_thread) {
         gui_display_thread_stop(app->display_thread);

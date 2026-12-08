@@ -1,4 +1,5 @@
 #include "gui_audio.h"
+#include "gui_stream_sync.h"
 #include "../net/monitor_local_save_proxy.h"
 
 #include "raylib.h"
@@ -1413,9 +1414,15 @@ void gui_audio_begin_recording(const gui_app_t *app,
         has_output |= paths[i][0] != '\0';
     atomic_store(&s_audio_record_failed, unavailable && has_output);
     if (has_output && !unavailable) {
+        // bytes_written first: a commit advances the tail before the count,
+        // so the tail read after it is never behind it.
+        const uint64_t written_before_tail = atomic_load(
+            &app->buffers.stats[BUF_CAPTURE_AUDIO].bytes_written);
         s_audio_record_start_tail = atomic_load_explicit(
             &app->buffers.buffers[BUF_CAPTURE_AUDIO].tail, memory_order_acquire);
         atomic_store(&s_audio_record_state, AUDIO_RECORD_ACTIVE);
+        // The WAV files' first frame: the audio side of the start skew.
+        gui_stream_sync_mark_audio_start(s_audio_record_start_tail, written_before_tail);
     }
     audio_record_unlock();
 }
