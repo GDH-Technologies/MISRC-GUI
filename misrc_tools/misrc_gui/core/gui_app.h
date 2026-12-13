@@ -9,6 +9,7 @@
 #include <time.h>
 #include "raylib.h"
 #include "../../common/buffer_manager.h"
+#include "gui_step_sync.h"
 #include "../../common/file_utils.h"
 #ifdef ENABLE_DDD
 #include "../../common/ddd_protocol.h"
@@ -73,7 +74,50 @@ typedef struct channel_panel_config {
     void *left_cached_state;
     panel_view_type_t right_cached_view;
     void *right_cached_state;
+    // Quad layout (harrypm 2026-12-07: "Add Quad Pannel to the layout mode
+    // so 1ch can have 4 pannels"): a 2x2 grid. The top row is the left /
+    // right pair above (split stays true in quad, so every split path still
+    // covers the top-right panel); the bottom row is slots 2 / 3 here. Walk
+    // a channel's panels with panel_slot_count / panel_slot_view /
+    // panel_slot_state, not left/right alone.
+    bool quad;
+    // Quad Full: with quad, this channel's grid takes both channel rows (the
+    // other channel's row is hidden; harrypm 2026-12-07).
+    bool whole;
+    panel_view_type_t bottom_view[2];
+    void *bottom_state[2];
+    Rectangle bottom_bounds[2];
+    panel_view_type_t bottom_cached_view[2];
+    void *bottom_cached_state[2];
 } channel_panel_config_t;
+
+#define PANEL_SLOT_MAX 4   // panels per channel: 0 left, 1 right, 2 bottom-left, 3 bottom-right
+
+static inline int panel_slot_count(const channel_panel_config_t *c) {
+    return c->quad ? 4 : c->split ? 2 : 1;
+}
+static inline panel_view_type_t panel_slot_view(const channel_panel_config_t *c, int slot) {
+    return slot == 0 ? c->left_view : slot == 1 ? c->right_view : c->bottom_view[slot - 2];
+}
+static inline void *panel_slot_state(const channel_panel_config_t *c, int slot) {
+    if (slot >= panel_slot_count(c)) return NULL;
+    return slot == 0 ? c->left_state : slot == 1 ? c->right_state : c->bottom_state[slot - 2];
+}
+static inline Rectangle panel_slot_bounds(const channel_panel_config_t *c, int slot) {
+    return slot == 0 ? c->left_bounds : slot == 1 ? c->right_bounds : c->bottom_bounds[slot - 2];
+}
+// Any active slot showing `view`.
+static inline bool panel_has_view(const channel_panel_config_t *c, panel_view_type_t view) {
+    for (int s = 0; s < panel_slot_count(c); ++s)
+        if (panel_slot_view(c, s) == view) return true;
+    return false;
+}
+// First active slot showing `view` (its state), or NULL.
+static inline void *panel_find_view_state(const channel_panel_config_t *c, panel_view_type_t view) {
+    for (int s = 0; s < panel_slot_count(c); ++s)
+        if (panel_slot_view(c, s) == view && panel_slot_state(c, s)) return panel_slot_state(c, s);
+    return NULL;
+}
 
 // Display buffer size (samples per channel for oscilloscope)
 #define DISPLAY_BUFFER_SIZE 4096
@@ -344,6 +388,9 @@ typedef struct gui_app {
     // Decoded Hi-Fi owns CH3/4 (meters + monitor): written by gui_hifi34.c,
     // read by the toolbar. Peaks use the audio_peak scale (24-bit magnitude).
     atomic_bool hifi34_owns_ch34;
+    // Paused field / frame steps: the channel's panels show a new playhead
+    // in the same frame (core/gui_step_sync.h; render thread only).
+    gui_step_sync_t step_sync;
     atomic_uint_fast32_t hifi34_peak[2];
     // Radio panel audio level on the CH3/4 meters (harrypm 2026-11-27: "working
     // level meters in Ch3/4 when decoding FM like HiFi-Decoding"): peak of the
@@ -487,6 +534,17 @@ typedef struct gui_app {
     atomic_size_t net_audio_server_queue_bytes;
     atomic_bool net_rf_client_stream_live;
     atomic_int net_rf_client_discard_state;
+    /* Slow stream: a client on a link slower than the capture gets the RF
+     * late, from spool files on the server (net/gui_net_fanout.c). The
+     * server publishes its own numbers; a client mirrors the server's fault
+     * state from /stats and publishes how far behind it is itself. */
+    atomic_uint_fast64_t net_rf_server_backlog_bytes;  // largest backlog of a late client
+    atomic_uint_fast64_t net_rf_server_spool_bytes;    // bytes in the server's spool files
+    atomic_int net_rf_server_spool_fault;              // net_fanout_drop_t; 0 = spool fine
+    atomic_int net_rf_server_last_drop;                // net_fanout_drop_t of the latest cut stream
+    atomic_uint_fast64_t net_rf_client_behind_bytes;   // RF the server holds that has not arrived
+    atomic_uint_fast64_t net_rf_client_rate_bytes;     // receive rate of the RF stream, bytes/s
+    atomic_bool net_rf_client_draining;                // server capture ended, the rest is arriving
     /* Set by the async net mode transition worker (gui_net_request_apply_mode)
      * when the main loop should re-enumerate local devices once (leaving a
      * client mode / returning to Local). Consumed on the main thread; the
@@ -576,7 +634,6 @@ bool gui_app_control_capturing(const gui_app_t *app);
 
 // Update functions (called each frame)
 void gui_app_update_vu_meters(gui_app_t *app, float dt);
-void gui_app_update_display_buffer(gui_app_t *app);
 
 // Clear display (called when device disconnects)
 void gui_app_clear_display(gui_app_t *app);

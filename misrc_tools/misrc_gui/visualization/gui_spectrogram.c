@@ -15,8 +15,12 @@
  *   magnitude frame (resampled to SPEC_FREQ_BINS, mapped through a 256-entry
  *   heatmap LUT that replicates the GPU phosphor intensityToHeatmap ramp) into
  *   the freed slot, upload the whole buffer to a Texture2D, and draw it with
- *   DrawTexturePro using a negative source height so buffer row 0 maps to the
- *   top of the screen.
+ *   DrawTexturePro the right way up: buffer row 0 at the top of the screen.
+ *   (Until 2026-12-04 the source height was negative - the render-target
+ *   idiom - which flips an ordinary texture: row 0 was drawn at the BOTTOM.
+ *   Paused windows ran the other way from their field marks and labels, and
+ *   a tape dropout showed mirrored against the Video panel; harrypm, Tape_04
+ *   at 01:41:33.)
  *
  *   Vertical:     freq on X (tex_w = SPEC_FREQ_BINS), time on Y scrolling down,
  *                 newest written at buffer row 0 (drawn at the top).
@@ -70,10 +74,34 @@
 // Engine State
 //-----------------------------------------------------------------------------
 
+// Paused frame / field spans: the windows either side of the playhead are
+// read ahead and kept, so a field / frame step shows its window at once
+// (harrypm 2026-12-04: "these backwards and forwards steps should be
+// lock-step and instant if there is a before and after pos buffering").
+// One kept window = the history texture (512 x 1024 x 4 = 2 MB) plus its
+// marks; 9 = the window shown and four steps each side.
+#define SPECTRO_STEP_CACHE 9
+#define SPECTRO_STEP_REACH 4
+typedef struct {
+    bool valid;
+    uint32_t gen;                    // == engine cache_gen while current
+    uint64_t center;                 // Centre sample requested
+    double t0;                       // Window start (s)
+    unsigned char *pixels;           // tex_w * tex_h * 4
+    double hs_t[32];
+    int hs_head[32];
+    size_t hs_count;
+    double mark_t[64];
+    int mark_field[64];
+    size_t mark_count;
+    int found_mode;
+} spectro_window_t;
+
 typedef struct spectro_engine {
     fft_state_t fft;                 // Reusable FFT engine (display thread writes back buffer)
 
-    bool time_on_x;                  // Dir: true = Horizontal (time X, freq Y), false = Vertical (freq X, time Y)
+    bool time_on_x;                  // Layout drawn: true = time X, freq Y; false = freq X, time Y
+    bool dir_horizontal;             // Dir picked: Horizontal / Vertical (see spectro_apply_dir)
     int  freq_bins;                  // == SPEC_FREQ_BINS (frequency axis length in the texture)
     int  time_bins;                  // == SPEC_TIME_BINS (time axis length in the texture)
 
@@ -110,7 +138,21 @@ typedef struct spectro_engine {
     bool analysis_rerequest;         // Span/palette changed; re-request on next render
     uint64_t analysis_playhead;      // Playhead sample of the last request
     uint64_t analysis_req_center;    // Centre sample of the last request (snapped for field spans)
-    double analysis_t0;              // Window start (s) of the last request
+    double analysis_t0;              // Window start (s) of the window on screen
+    double analysis_req_t0;          // ... of the last request (becomes analysis_t0 when it publishes)
+    bool analysis_shown;             // A window has been published this paused session
+    // Kept windows (frame / field spans; see spectro_window_t).
+    spectro_window_t cache[SPECTRO_STEP_CACHE];
+    uint32_t cache_gen;              // Bumped to drop every kept window
+    bool shown_valid;                // A kept window is on screen ...
+    uint64_t shown_center;           // ... this one
+    bool engine_valid;               // The engine's pixels / marks hold a kept window ...
+    uint64_t engine_center;          // ... this one (a read-ahead result passes through them)
+    bool inflight;                   // A request has not been taken yet ...
+    bool inflight_prefetch;          // ... a read-ahead, not the playhead's window
+    uint64_t inflight_center;
+    double inflight_t0;
+    int step_dir;                    // Last playhead move (+1 / -1): read ahead that way first
     double line_seconds;             // One line of the Video System setting (64 / 63.56 us)
     // Field lock (harrypm 2026-11-19: "frame/field locked with the decoder
     // mode that is active"): the field lattice is anchored at lattice_t0, the
@@ -160,6 +202,8 @@ typedef struct spectro_engine {
     // the spectrogram texture, gridlines and "now" marker keep rendering.
     gui_chrome_hide_t chrome_hide;
 } spectro_engine_t;
+
+static void spectro_cache_free(spectro_engine_t *e);
 
 //-----------------------------------------------------------------------------
 // Availability
@@ -396,6 +440,7 @@ bool gui_spectrogram_apply_launch_arg(const char *arg) {
 static void spectro_set_time_on_x(spectro_engine_t *e, bool time_on_x) {
     if (!e || e->time_on_x == time_on_x) return;
     e->time_on_x = time_on_x;
+    e->dir_horizontal = time_on_x;
     e->tex_w = time_on_x ? e->time_bins : e->freq_bins;
     e->tex_h = time_on_x ? e->freq_bins : e->time_bins;
     if (e->pixels) memset(e->pixels, 0, (size_t)e->tex_w * e->tex_h * 4);
@@ -420,8 +465,27 @@ static void spectro_set_span(spectro_engine_t *e, int idx) {
     e->analysis_rerequest = true;
 }
 
+// The layout drawn: the Dir picked, except that a paused field / frame span
+// is always laid out like Vertical - time running down, field 1 on top, as
+// the Video panel's Split view (harrypm 2026-12-04: "in horisontal mode they
+// should be top / bottom", "visually 1:1", "Same as Vertical"). The rolling
+// view and spans in seconds keep Horizontal.
+static void spectro_apply_dir(spectro_engine_t *e) {
+    if (!e) return;
+    spectro_set_time_on_x(e, e->dir_horizontal && !(e->analysis_active && e->analysis_span_fields > 0));
+}
+
 void gui_spectrogram_set_vertical(void *state, bool vertical) {
-    spectro_set_time_on_x((spectro_engine_t *)state, !vertical);
+    spectro_engine_t *e = (spectro_engine_t *)state;
+    if (!e) return;
+    e->dir_horizontal = !vertical;
+    spectro_apply_dir(e);
+}
+
+int gui_spectrogram_step_fields(const void *state) {
+    const spectro_engine_t *e = (const spectro_engine_t *)state;
+    if (!e || e->analysis_span_fields <= 0) return 0;
+    return (e->analysis_span_fields % 2 == 0) ? 2 : 1;
 }
 
 //-----------------------------------------------------------------------------
@@ -485,6 +549,7 @@ static void spectro_vtable_destroy(void *state_ptr) {
         e->tex_valid = false;
     }
     gui_fft_cleanup(&e->fft);
+    spectro_cache_free(e);
     free(e->pixels);
     free(e->frame);
     free(e);
@@ -563,13 +628,16 @@ static void spectro_append_frame(spectro_engine_t *e) {
 
 // Write the current e->frame as time slice `index` (0 = window start).
 // Horizontal: slice 0 at the LEFT edge, newest (window end) at the right.
-// Vertical: slice 0 at the BOTTOM, newest at the top (matches live flow).
+// Vertical: slice 0 at the TOP, time running down like the picture's lines
+// (harrypm 2026-12-04: "The lines should match up with dropouts" - field 1
+// on top, as the Video panel's Split view; the rolling view keeps newest at
+// the top).
 static void spectro_write_slice_index(spectro_engine_t *e, int index) {
     if (!e || !e->frame_valid || index < 0) return;
 
     if (!e->time_on_x) {
-        // Vertical: freq on X (cols), time on Y (rows). Oldest at bottom.
-        int row = e->time_bins - 1 - index;
+        // Vertical: freq on X (cols), time on Y (rows). Oldest at the top.
+        int row = index;
         if (row < 0 || row >= e->tex_h) return;
         for (int f = 0; f < e->freq_bins && f < e->tex_w; f++) {
             const unsigned char *c = lut_lookup(e, e->frame[f]);
@@ -587,6 +655,250 @@ static void spectro_write_slice_index(spectro_engine_t *e, int index) {
             put_pixel(e, col, row, c);
         }
     }
+}
+
+// Take a finished analysis window into the engine: its columns into the
+// history texture, its field marks and head switches, and (anchor: the
+// window for the playhead, not a read-ahead) the lattice re-anchored on it.
+static void spectro_take_window(spectro_engine_t *e, gui_app_t *app, int channel, double rate,
+                                const float *mags, size_t slice_count, size_t bins, double t0, bool anchor) {
+    e->analysis_t0 = t0;
+    e->analysis_shown = true;
+    // The worker already FFT'd the full contiguous columns (gui_playback.c):
+    // the render only resamples each magnitude frame to the panel's
+    // frequency resolution and writes the column — no render-thread
+    // FFTs (512 columns render in ~ms, no frame stalls).
+    size_t limit = (slice_count < (size_t)e->time_bins)
+        ? slice_count : (size_t)e->time_bins;
+    for (size_t i = 0; i < limit; i++) {
+        resample_magnitude(mags + i * bins, (int)bins, e->frame, e->freq_bins);
+        e->frame_valid = true;
+        spectro_write_slice_index(e, (int)i);
+    }
+    // This window's field starts (frame / field spans): the markers, and
+    // the lattice re-anchored on a detected field 1. A window that sat
+    // more than half a line off the real lattice is requested again.
+    gui_field_mark_t marks[64];
+    size_t nm = e->analysis_span_fields > 0
+        ? gui_playback_analysis_field_marks(app, channel, marks, 64) : 0;
+    // Head switches (FM): drawn as HS marks (format-independent reference).
+    {
+        uint64_t hp[32];
+        int hh[32];
+        size_t nh = e->analysis_span_fields > 0
+            ? gui_playback_analysis_head_switches(app, channel, hp, hh, 32) : 0;
+        e->hs_count = 0;
+        for (size_t i = 0; i < nh && rate > 0.0; i++) {
+            e->hs_t[e->hs_count] = (double)hp[i] / rate;
+            e->hs_head[e->hs_count] = hh[i];
+            e->hs_count++;
+        }
+    }
+    // Format-agnostic lock (harrypm 2026-11-19): the locator measured the
+    // mode and system from the file; adopt its line count.
+    if (anchor) {
+        int fm = 0, fln = 0;
+        if (nm && gui_playback_analysis_field_info(app, channel, &fm, &fln) && fln) {
+            e->found_mode = fm;
+            if (fln != e->found_lines || fln != e->sync_lines) {
+                e->found_lines = fln;
+                if (fln != e->sync_lines) {
+                    if (getenv("MISRC_PAUSED_TRACE"))
+                        fprintf(stderr, "[TRACE] spectro ch%d system %d -> %d (found)\n", channel, e->sync_lines, fln);
+                    e->sync_lines = fln;
+                    e->lattice_locked = false;
+                    e->lattice_pending = false;
+                    e->analysis_rerequest = true;
+                }
+            }
+        }
+    }
+    e->mark_count = 0;
+    for (size_t i = 0; i < nm && rate > 0.0; i++) {
+        e->mark_t[e->mark_count] = (double)marks[i].pos / rate;
+        e->mark_field[e->mark_count] = marks[i].field;
+        e->mark_count++;
+    }
+    // Coherence (harrypm 2026-11-25 "on the hifi-audio fm file its a bit
+    // glitchy"): a Hi-Fi audio carrier has no video fields, so the
+    // window's "field 1" marks land anywhere (traced: each window put
+    // field 1 10 / -160 / +149 lines off the last, every one a gross
+    // re-anchor + re-read, for ever). Anchor only on a field 1 that most
+    // of the window's field 1 marks agree with (same frame lattice within
+    // 3 lines); a window with no such majority leaves the lattice alone.
+    // A read-ahead window leaves the lattice alone: only the window for the
+    // playhead moves it.
+    if (!anchor) return;
+    const double frame_s = 2.0 * e->field_seconds;
+    size_t anchor_mark = e->mark_count;
+    {
+        size_t n_f1 = 0, best = 0;
+        for (size_t i = 0; i < e->mark_count; i++) {
+            if (e->mark_field[i] != 1) continue;
+            n_f1++;
+            size_t agree = 0;
+            for (size_t j = 0; j < e->mark_count; j++) {
+                if (e->mark_field[j] != 1) continue;
+                const double d = e->mark_t[j] - e->mark_t[i];
+                if (fabs(d - floor(d / frame_s + 0.5) * frame_s) < 3.0 * e->line_seconds) agree++;
+            }
+            if (agree > best) { best = agree; anchor_mark = i; }
+        }
+        if (n_f1 >= 3 && best * 2 <= n_f1) {
+            if (getenv("MISRC_PAUSED_TRACE"))
+                fprintf(stderr, "[TRACE] spectro ch%d marks incoherent (%zu of %zu field 1 agree): lattice kept\n",
+                        channel, best, n_f1);
+            anchor_mark = e->mark_count;
+        }
+    }
+    // Not locked yet and no field 1 start in the window (the 1-field span
+    // often holds only a field 2 start; traced 2026-12-04: it stayed on the
+    // nominal lattice, 17 lines off the picture): field 1 started one field
+    // before a field 2 start.
+    if (!e->lattice_locked && anchor_mark == e->mark_count) {
+        bool any_f1 = false;
+        for (size_t i = 0; i < e->mark_count; i++) any_f1 |= e->mark_field[i] == 1;
+        for (size_t i = 0; !any_f1 && i < e->mark_count; i++) {
+            if (e->mark_field[i] != 2) continue;
+            const double t1 = e->mark_t[i] - e->field_seconds;
+            if (getenv("MISRC_PAUSED_TRACE"))
+                fprintf(stderr, "[TRACE] spectro ch%d lock lattice %.6f -> %.6f from a field 2 start\n",
+                        channel, e->lattice_t0, t1);
+            e->lattice_t0 = t1;
+            e->lattice_locked = true;
+            e->lattice_pending = false;
+            e->analysis_rerequest = true;
+            return;
+        }
+    }
+    for (size_t i = anchor_mark; i < e->mark_count; i++) {
+        if (e->mark_field[i] != 1) continue;
+        const double off = e->mark_t[i] - e->lattice_t0;
+        const double drift = off - floor(off / frame_s + 0.5) * frame_s;
+        // Locked, a "field 1" one FIELD off the lattice is a parity misread
+        // of a field 2 start (tape RF H-sync phase wobble; traced: the
+        // lattice flipped +-261 lines between windows): ignore it.
+        if (e->lattice_locked &&
+            fabs(fabs(drift) - e->field_seconds) < 15.0 * e->line_seconds) {
+            if (getenv("MISRC_PAUSED_TRACE"))
+                fprintf(stderr, "[TRACE] spectro ch%d ignore parity misread (drift %.2f lines)\n",
+                        channel, drift / e->line_seconds);
+            break;
+        }
+        // Dead band 2.5 lines: the field-1 estimate wobbles by a line with
+        // the window position (traced +-1.00 line at 2-3 frames); only a
+        // real drift beyond that moves the lattice.
+        if (!e->lattice_locked || fabs(drift) > 2.5 * e->line_seconds) {
+            // Tape timing drifts the extrapolated lattice a little per
+            // frame. A small drift re-anchors QUIETLY (the next step or
+            // zoom places its window from this fresh anchor); only no
+            // lock yet or a gross miss re-requests at once - each of
+            // those re-requests was a second visible jump per step
+            // (harrypm 2026-11-19 "spectro is still jumping").
+            const bool gross = !e->lattice_locked || fabs(drift) > 10.0 * e->line_seconds;
+            // Locked, a gross miss must be seen in two windows in a row
+            // before it moves the lattice: the first sighting only arms
+            // it (no re-read), so a one-off misread can't start a loop.
+            if (gross && e->lattice_locked) {
+                bool confirmed = false;
+                if (e->lattice_pending) {
+                    const double pd = e->mark_t[i] - e->lattice_pending_t0;
+                    confirmed = fabs(pd - floor(pd / frame_s + 0.5) * frame_s) < 3.0 * e->line_seconds;
+                }
+                if (!confirmed) {
+                    if (getenv("MISRC_PAUSED_TRACE"))
+                        fprintf(stderr, "[TRACE] spectro ch%d gross drift %.2f lines held (awaiting a second window)\n",
+                                channel, drift / e->line_seconds);
+                    e->lattice_pending = true;
+                    e->lattice_pending_t0 = e->mark_t[i];
+                    break;
+                }
+            }
+            e->lattice_pending = false;
+            if (getenv("MISRC_PAUSED_TRACE"))
+                fprintf(stderr, "[TRACE] spectro ch%d re-anchor lattice %.6f -> %.6f (drift %.2f lines, locked %d)%s\n",
+                        channel, e->lattice_t0, e->mark_t[i], drift / e->line_seconds, (int)e->lattice_locked,
+                        gross ? " re-request" : " quiet");
+            e->lattice_t0 = e->mark_t[i];
+            e->lattice_locked = true;
+            if (gross) e->analysis_rerequest = true;
+        } else {
+            e->lattice_pending = false;
+        }
+        break;
+    }
+}
+
+// --- Kept windows ---------------------------------------------------------
+static void spectro_cache_flush(spectro_engine_t *e) {
+    e->cache_gen++;
+    e->shown_valid = e->engine_valid = e->inflight = e->inflight_prefetch = false;
+}
+
+static void spectro_cache_free(spectro_engine_t *e) {
+    for (int i = 0; i < SPECTRO_STEP_CACHE; i++) {
+        free(e->cache[i].pixels);
+        e->cache[i].pixels = NULL;
+        e->cache[i].valid = false;
+    }
+}
+
+static spectro_window_t *spectro_cache_find(spectro_engine_t *e, uint64_t center, double tol) {
+    for (int i = 0; i < SPECTRO_STEP_CACHE; i++) {
+        spectro_window_t *w = &e->cache[i];
+        if (w->valid && w->gen == e->cache_gen && fabs((double)w->center - (double)center) <= tol) return w;
+    }
+    return NULL;
+}
+
+// Keep the window the engine holds (just taken) as `center`'s. A full cache
+// drops the window farthest from `near` (the playhead's), never the one shown.
+static void spectro_cache_store(spectro_engine_t *e, uint64_t center, uint64_t near) {
+    const size_t bytes = (size_t)e->tex_w * e->tex_h * 4;
+    spectro_window_t *w = spectro_cache_find(e, center, 0.0);
+    for (int i = 0; i < SPECTRO_STEP_CACHE && !w; i++)
+        if (!e->cache[i].valid || e->cache[i].gen != e->cache_gen) w = &e->cache[i];
+    if (!w) {
+        double far = -1.0;
+        for (int i = 0; i < SPECTRO_STEP_CACHE; i++) {
+            if (e->shown_valid && e->cache[i].center == e->shown_center) continue;
+            const double d = fabs((double)e->cache[i].center - (double)near);
+            if (d > far) { far = d; w = &e->cache[i]; }
+        }
+    }
+    if (!w || !e->pixels) return;
+    if (!w->pixels) w->pixels = malloc(bytes);
+    if (!w->pixels) { w->valid = false; return; }
+    memcpy(w->pixels, e->pixels, bytes);
+    w->valid = true;
+    w->gen = e->cache_gen;
+    w->center = center;
+    w->t0 = e->analysis_t0;
+    memcpy(w->hs_t, e->hs_t, sizeof(w->hs_t));
+    memcpy(w->hs_head, e->hs_head, sizeof(w->hs_head));
+    w->hs_count = e->hs_count;
+    memcpy(w->mark_t, e->mark_t, sizeof(w->mark_t));
+    memcpy(w->mark_field, e->mark_field, sizeof(w->mark_field));
+    w->mark_count = e->mark_count;
+    w->found_mode = e->found_mode;
+    e->engine_valid = true;
+    e->engine_center = center;
+}
+
+// Put a kept window into the engine (the texture, axis and marks follow).
+static void spectro_cache_show(spectro_engine_t *e, const spectro_window_t *w) {
+    if (e->engine_valid && e->engine_center == w->center) return;
+    memcpy(e->pixels, w->pixels, (size_t)e->tex_w * e->tex_h * 4);
+    e->analysis_t0 = w->t0;
+    memcpy(e->hs_t, w->hs_t, sizeof(e->hs_t));
+    memcpy(e->hs_head, w->hs_head, sizeof(e->hs_head));
+    e->hs_count = w->hs_count;
+    memcpy(e->mark_t, w->mark_t, sizeof(e->mark_t));
+    memcpy(e->mark_field, w->mark_field, sizeof(e->mark_field));
+    e->mark_count = w->mark_count;
+    e->found_mode = w->found_mode;
+    e->engine_valid = true;
+    e->engine_center = w->center;
 }
 
 // Request/poll/render the paused analysis window into the history texture.
@@ -627,174 +939,118 @@ static void spectro_update_paused_window(spectro_engine_t *e, gui_app_t *app, in
     // not re-read: at 2-3 frames that wobble alternated the window one line
     // each read (traced: centre 46331379 <-> 46332651 for ever = the jump).
     const double center_tol = rate > 0.0 && e->line_seconds > 0.0 ? 2.0 * e->line_seconds * rate : 0.0;
+    // Frame / field spans keep the windows around the playhead (the cache);
+    // a changed request (span, palette, lattice) drops them.
+    const bool caching = e->analysis_span_fields > 0 && rate > 0.0;
+    if (e->analysis_rerequest || !caching) spectro_cache_flush(e);
+    if (playhead != e->analysis_playhead) e->step_dir = playhead > e->analysis_playhead ? 1 : -1;
+    spectro_window_t *hit = caching ? spectro_cache_find(e, center, center_tol) : NULL;
     const bool center_moved = fabs((double)center - (double)e->analysis_req_center) > center_tol;
-    if (!e->analysis_requested || e->analysis_rerequest || center_moved) {
+    const int lines = gui_playback_measured_lines(app, channel)
+                          ? gui_playback_measured_lines(app, channel)
+                          : e->found_lines ? e->found_lines : e->sync_lines;
+    if (hit) {
+        // Kept: nothing to read for this playhead.
+        e->analysis_requested = true;
+        e->analysis_req_center = hit->center;
+    } else if (caching && e->inflight && fabs((double)center - (double)e->inflight_center) <= center_tol) {
+        // The read-ahead in flight is this playhead's window: it becomes the request.
+        e->inflight_prefetch = false;
+        e->analysis_requested = true;
+        e->analysis_req_center = e->inflight_center;
+        e->analysis_req_t0 = e->inflight_t0;
+    } else if (!e->analysis_requested || e->analysis_rerequest || center_moved) {
         if (getenv("MISRC_PAUSED_TRACE"))
             fprintf(stderr, "[TRACE] spectro ch%d request center=%llu (prev %llu) rereq=%d lattice_t0=%.6f lines=%d span=%.4f\n",
                     channel, (unsigned long long)center, (unsigned long long)e->analysis_req_center,
                     (int)e->analysis_rerequest, e->lattice_t0, e->sync_lines, e->analysis_span_seconds);
         if (e->analysis_span_fields > 0) {
             gui_playback_request_analysis_window_fields(app, channel, center, e->analysis_span_seconds,
-                                                        GUI_FIELD_LOCATE_AUTO,
-                                                        gui_playback_measured_lines(app, channel)
-                                                            ? gui_playback_measured_lines(app, channel)
-                                                            : e->found_lines ? e->found_lines : e->sync_lines);
+                                                        GUI_FIELD_LOCATE_AUTO, lines);
         } else {
             gui_playback_request_analysis_window(app, channel, center, e->analysis_span_seconds);
         }
         e->analysis_requested = true;
         e->analysis_rerequest = false;
         e->analysis_req_center = center;
-        e->analysis_t0 = t0;
-        e->mark_count = 0;          // until this window's marks publish
+        // The axis and the field marks stay with the window on screen until
+        // this one publishes (no blank marks or shifted labels in between).
+        e->analysis_req_t0 = t0;
+        if (!e->analysis_shown) {
+            e->analysis_t0 = t0;
+            e->mark_count = 0;
+        }
+        e->inflight = caching;
+        e->inflight_prefetch = false;
+        e->inflight_center = center;
+        e->inflight_t0 = t0;
     }
     e->analysis_playhead = playhead;
 
     const float *mags = NULL;
     size_t slice_count = 0;
     size_t bins = 0;
-    if (gui_playback_poll_analysis_window(app, channel, &e->analysis_seq,
-                                           &mags, &slice_count, &bins) &&
-        mags && bins > 0) {
-        // The worker already FFT'd the full contiguous columns (gui_playback.c):
-        // the render only resamples each magnitude frame to the panel's
-        // frequency resolution and writes the column — no render-thread
-        // FFTs (512 columns render in ~ms, no frame stalls).
-        size_t limit = (slice_count < (size_t)e->time_bins)
-            ? slice_count : (size_t)e->time_bins;
-        for (size_t i = 0; i < limit; i++) {
-            resample_magnitude(mags + i * bins, (int)bins, e->frame, e->freq_bins);
-            e->frame_valid = true;
-            spectro_write_slice_index(e, (int)i);
+    const bool pending = gui_playback_analysis_window_pending(app, channel);
+    gui_step_sync_t *sync = app ? &app->step_sync : NULL;
+    if (!caching) {
+        // Lockstep with the channel's other paused panels (the Video panel):
+        // the finished window goes on screen in the frame they show the same
+        // playhead.
+        if (gui_step_sync_present(sync, channel, e, playhead, !pending) &&
+            gui_playback_poll_analysis_window(app, channel, &e->analysis_seq, &mags, &slice_count, &bins) &&
+            mags && bins > 0)
+            spectro_take_window(e, app, channel, rate, mags, slice_count, bins, e->analysis_req_t0, true);
+        return;
+    }
+
+    // A finished read goes into the cache first, whichever window it is.
+    if (e->inflight && !pending) {
+        const bool prefetch = e->inflight_prefetch;
+        e->inflight = e->inflight_prefetch = false;
+        if (gui_playback_poll_analysis_window(app, channel, &e->analysis_seq, &mags, &slice_count, &bins) &&
+            mags && bins > 0) {
+            spectro_take_window(e, app, channel, rate, mags, slice_count, bins, e->inflight_t0, !prefetch);
+            spectro_cache_store(e, e->inflight_center, center);
+            // Taking the playhead's window can move the lattice (a re-request
+            // next frame drops the cache); otherwise it is the hit now.
+            if (!e->analysis_rerequest) hit = spectro_cache_find(e, center, center_tol);
         }
-        // This window's field starts (frame / field spans): the markers, and
-        // the lattice re-anchored on a detected field 1. A window that sat
-        // more than half a line off the real lattice is requested again.
-        gui_field_mark_t marks[64];
-        size_t nm = e->analysis_span_fields > 0
-            ? gui_playback_analysis_field_marks(app, channel, marks, 64) : 0;
-        // Head switches (FM): drawn as HS marks (format-independent reference).
-        {
-            uint64_t hp[32];
-            int hh[32];
-            size_t nh = e->analysis_span_fields > 0
-                ? gui_playback_analysis_head_switches(app, channel, hp, hh, 32) : 0;
-            e->hs_count = 0;
-            for (size_t i = 0; i < nh && rate > 0.0; i++) {
-                e->hs_t[e->hs_count] = (double)hp[i] / rate;
-                e->hs_head[e->hs_count] = hh[i];
-                e->hs_count++;
+    }
+    // On screen: the playhead's window once the channel's other paused panels
+    // show the same playhead (lockstep), until then the window shown before.
+    const bool present = gui_step_sync_present(sync, channel, e, playhead, hit != NULL);
+    if (present && hit) {
+        if (app && getenv("MISRC_STEP_TRACE") && (!e->shown_valid || e->shown_center != hit->center))
+            fprintf(stderr, "[STEP] spectro ch=%d frame=%llu window shown cue=%llu t0=%.7f span=%.4f lattice=%.7f locked=%d\n",
+                    channel, (unsigned long long)app->step_sync.frame, (unsigned long long)playhead,
+                    hit->t0, e->analysis_span_seconds, e->lattice_t0, (int)e->lattice_locked);
+        spectro_cache_show(e, hit);
+        e->shown_valid = true;
+        e->shown_center = hit->center;
+    } else if (e->shown_valid) {
+        const spectro_window_t *shown = spectro_cache_find(e, e->shown_center, 0.0);
+        if (shown) spectro_cache_show(e, shown);
+    }
+    // Read ahead: with the playhead's window shown and the reader idle, the
+    // nearest window not kept yet, the way the playhead last moved first.
+    if (hit && e->shown_valid && e->shown_center == hit->center && !e->inflight && !pending &&
+        !e->analysis_rerequest && e->lattice_locked && e->field_seconds > 0.0) {
+        const double step = ((e->analysis_span_fields % 2 == 0) ? 2.0 : 1.0) * e->field_seconds * rate;
+        const double half = e->analysis_span_seconds * rate / 2.0;
+        const double total = (double)info.total_samples;
+        const int dir = e->step_dir < 0 ? -1 : 1;
+        for (int k = 1; k <= SPECTRO_STEP_REACH && !e->inflight; k++) {
+            for (int side = 0; side < 2 && !e->inflight; side++) {
+                const double c = (double)hit->center + (side == 0 ? dir : -dir) * k * step;
+                if (c < half || c + half > total) continue;
+                const uint64_t next = (uint64_t)(c + 0.5);
+                if (spectro_cache_find(e, next, center_tol)) continue;
+                gui_playback_request_analysis_window_fields(app, channel, next, e->analysis_span_seconds,
+                                                            GUI_FIELD_LOCATE_AUTO, lines);
+                e->inflight = e->inflight_prefetch = true;
+                e->inflight_center = next;
+                e->inflight_t0 = (c - half) / rate;
             }
-        }
-        // Format-agnostic lock (harrypm 2026-11-19): the locator measured the
-        // mode and system from the file; adopt its line count.
-        {
-            int fm = 0, fln = 0;
-            if (nm && gui_playback_analysis_field_info(app, channel, &fm, &fln) && fln) {
-                e->found_mode = fm;
-                if (fln != e->found_lines || fln != e->sync_lines) {
-                    e->found_lines = fln;
-                    if (fln != e->sync_lines) {
-                        if (getenv("MISRC_PAUSED_TRACE"))
-                            fprintf(stderr, "[TRACE] spectro ch%d system %d -> %d (found)\n", channel, e->sync_lines, fln);
-                        e->sync_lines = fln;
-                        e->lattice_locked = false;
-                        e->lattice_pending = false;
-                        e->analysis_rerequest = true;
-                    }
-                }
-            }
-        }
-        e->mark_count = 0;
-        for (size_t i = 0; i < nm && rate > 0.0; i++) {
-            e->mark_t[e->mark_count] = (double)marks[i].pos / rate;
-            e->mark_field[e->mark_count] = marks[i].field;
-            e->mark_count++;
-        }
-        // Coherence (harrypm 2026-11-25 "on the hifi-audio fm file its a bit
-        // glitchy"): a Hi-Fi audio carrier has no video fields, so the
-        // window's "field 1" marks land anywhere (traced: each window put
-        // field 1 10 / -160 / +149 lines off the last, every one a gross
-        // re-anchor + re-read, for ever). Anchor only on a field 1 that most
-        // of the window's field 1 marks agree with (same frame lattice within
-        // 3 lines); a window with no such majority leaves the lattice alone.
-        const double frame_s = 2.0 * e->field_seconds;
-        size_t anchor = e->mark_count;
-        {
-            size_t n_f1 = 0, best = 0;
-            for (size_t i = 0; i < e->mark_count; i++) {
-                if (e->mark_field[i] != 1) continue;
-                n_f1++;
-                size_t agree = 0;
-                for (size_t j = 0; j < e->mark_count; j++) {
-                    if (e->mark_field[j] != 1) continue;
-                    const double d = e->mark_t[j] - e->mark_t[i];
-                    if (fabs(d - floor(d / frame_s + 0.5) * frame_s) < 3.0 * e->line_seconds) agree++;
-                }
-                if (agree > best) { best = agree; anchor = i; }
-            }
-            if (n_f1 >= 3 && best * 2 <= n_f1) {
-                if (getenv("MISRC_PAUSED_TRACE"))
-                    fprintf(stderr, "[TRACE] spectro ch%d marks incoherent (%zu of %zu field 1 agree): lattice kept\n",
-                            channel, best, n_f1);
-                anchor = e->mark_count;
-            }
-        }
-        for (size_t i = anchor; i < e->mark_count; i++) {
-            if (e->mark_field[i] != 1) continue;
-            const double off = e->mark_t[i] - e->lattice_t0;
-            const double drift = off - floor(off / frame_s + 0.5) * frame_s;
-            // Locked, a "field 1" one FIELD off the lattice is a parity misread
-            // of a field 2 start (tape RF H-sync phase wobble; traced: the
-            // lattice flipped +-261 lines between windows): ignore it.
-            if (e->lattice_locked &&
-                fabs(fabs(drift) - e->field_seconds) < 15.0 * e->line_seconds) {
-                if (getenv("MISRC_PAUSED_TRACE"))
-                    fprintf(stderr, "[TRACE] spectro ch%d ignore parity misread (drift %.2f lines)\n",
-                            channel, drift / e->line_seconds);
-                break;
-            }
-            // Dead band 2.5 lines: the field-1 estimate wobbles by a line with
-            // the window position (traced +-1.00 line at 2-3 frames); only a
-            // real drift beyond that moves the lattice.
-            if (!e->lattice_locked || fabs(drift) > 2.5 * e->line_seconds) {
-                // Tape timing drifts the extrapolated lattice a little per
-                // frame. A small drift re-anchors QUIETLY (the next step or
-                // zoom places its window from this fresh anchor); only no
-                // lock yet or a gross miss re-requests at once - each of
-                // those re-requests was a second visible jump per step
-                // (harrypm 2026-11-19 "spectro is still jumping").
-                const bool gross = !e->lattice_locked || fabs(drift) > 10.0 * e->line_seconds;
-                // Locked, a gross miss must be seen in two windows in a row
-                // before it moves the lattice: the first sighting only arms
-                // it (no re-read), so a one-off misread can't start a loop.
-                if (gross && e->lattice_locked) {
-                    bool confirmed = false;
-                    if (e->lattice_pending) {
-                        const double pd = e->mark_t[i] - e->lattice_pending_t0;
-                        confirmed = fabs(pd - floor(pd / frame_s + 0.5) * frame_s) < 3.0 * e->line_seconds;
-                    }
-                    if (!confirmed) {
-                        if (getenv("MISRC_PAUSED_TRACE"))
-                            fprintf(stderr, "[TRACE] spectro ch%d gross drift %.2f lines held (awaiting a second window)\n",
-                                    channel, drift / e->line_seconds);
-                        e->lattice_pending = true;
-                        e->lattice_pending_t0 = e->mark_t[i];
-                        break;
-                    }
-                }
-                e->lattice_pending = false;
-                if (getenv("MISRC_PAUSED_TRACE"))
-                    fprintf(stderr, "[TRACE] spectro ch%d re-anchor lattice %.6f -> %.6f (drift %.2f lines, locked %d)%s\n",
-                            channel, e->lattice_t0, e->mark_t[i], drift / e->line_seconds, (int)e->lattice_locked,
-                            gross ? " re-request" : " quiet");
-                e->lattice_t0 = e->mark_t[i];
-                e->lattice_locked = true;
-                if (gross) e->analysis_rerequest = true;
-            } else {
-                e->lattice_pending = false;
-            }
-            break;
         }
     }
 }
@@ -901,6 +1157,9 @@ static void spectro_draw_overlay(spectro_engine_t *e, double real_rate_hz,
     (void)plot;  // Labels are drawn inside bounds, so plot == bounds.
     uint32_t sr = e->last_sample_rate;
     double nyq = (double)sr * 0.5;
+    // Opened paused (e.g. --seek with --auto-pause 0): no live frame has set
+    // the rate yet; the paused window is the file's, at its real rate.
+    if (nyq <= 0.0 && e->analysis_active && real_rate_hz > 0.0) nyq = real_rate_hz * 0.5;
     if (nyq <= 0.0) nyq = 1.0;   // before first data, avoid divide-by-zero / nonsense labels
     // Axis labels are overlay chrome: hidden while the panel's chrome is
     // toggled off (gridlines, "now" marker and border keep rendering).
@@ -953,7 +1212,8 @@ static void spectro_draw_overlay(spectro_engine_t *e, double real_rate_hz,
                 double t = -time_window_s * (double)frac;
                 char tb[24];
                 if (time_absolute) {
-                    format_window_time(tb, sizeof(tb), e, time_center_s - time_window_s / 2.0 + (double)(t_divs - d) / (double)t_divs * time_window_s, time_window_s);
+                    // Paused window: the start at the top (time runs down).
+                    format_window_time(tb, sizeof(tb), e, time_center_s - time_window_s / 2.0 + (double)d / (double)t_divs * time_window_s, time_window_s);
                 } else {
                     snprintf(tb, sizeof(tb), "%.2fs", t);
                 }
@@ -965,9 +1225,11 @@ static void spectro_draw_overlay(spectro_engine_t *e, double real_rate_hz,
                 gui_text_draw_mono(tb, tx, ly, FONT_SIZE_OSC_SCALE, COLOR_TEXT);
             }
         }
-        // "Now" marker at the top edge (newest slice).
-        DrawLineEx((Vector2){bounds.x, bounds.y}, (Vector2){bounds.x + bounds.width, bounds.y},
-                   2.0f, COLOR_GRID_MAJOR);
+        // "Now" marker at the top edge (newest slice; rolling only).
+        if (!time_absolute) {
+            DrawLineEx((Vector2){bounds.x, bounds.y}, (Vector2){bounds.x + bounds.width, bounds.y},
+                       2.0f, COLOR_GRID_MAJOR);
+        }
     } else {
         // Horizontal: frequency on Y (0 at bottom, Nyquist at top).
         // Labels drawn just inside the left edge, vertically centered on each gridline.
@@ -1071,7 +1333,7 @@ static void spectro_draw_field_marks(spectro_engine_t *e, double real_rate_hz, R
                         DrawLineV((Vector2){ x, bounds.y + bounds.height - tl },
                                   (Vector2){ x, bounds.y + bounds.height }, tc);
                     } else {
-                        const float y = bounds.y + (1.0f - frac) * bounds.height;
+                        const float y = bounds.y + frac * bounds.height;   // paused: time runs down
                         DrawLineV((Vector2){ bounds.x, y }, (Vector2){ bounds.x + tl, y }, tc);
                     }
                 }
@@ -1092,7 +1354,7 @@ static void spectro_draw_field_marks(spectro_engine_t *e, double real_rate_hz, R
             if (tags) gui_text_draw_mono(e->hs_head[i] ? "HS2" : "HS1", x + 3.0f, bounds.y + 40.0f,
                                          FONT_SIZE_OSC_SCALE, hc);
         } else {
-            const float y = bounds.y + (1.0f - frac) * bounds.height;
+            const float y = bounds.y + frac * bounds.height;   // paused: time runs down
             for (float x = bounds.x; x < bounds.x + bounds.width; x += 8.0f)
                 DrawLineV((Vector2){ x, y }, (Vector2){ fminf(x + 4.0f, bounds.x + bounds.width), y }, hc);
             if (tags) gui_text_draw_mono(e->hs_head[i] ? "HS2" : "HS1", bounds.x + bounds.width - 44.0f,
@@ -1128,7 +1390,7 @@ static void spectro_draw_field_marks(spectro_engine_t *e, double real_rate_hz, R
             const float x = bounds.x + frac * bounds.width;
             DrawLineEx((Vector2){ x, bounds.y }, (Vector2){ x, bounds.y + bounds.height }, thick, c);
         } else {
-            const float y = bounds.y + (1.0f - frac) * bounds.height;   // newest at the top
+            const float y = bounds.y + frac * bounds.height;   // paused: time runs down
             DrawLineEx((Vector2){ bounds.x, y }, (Vector2){ bounds.x + bounds.width, y }, thick, c);
         }
         // Tag the field that starts here, if it has room on screen.
@@ -1140,8 +1402,9 @@ static void spectro_draw_field_marks(spectro_engine_t *e, double real_rate_hz, R
                     gui_text_draw_mono(tag, x, bounds.y + 26.0f, FONT_SIZE_OSC_SCALE, c);
                 }
             } else {
-                const float y = bounds.y + (1.0f - frac) * bounds.height - FONT_SIZE_OSC_SCALE - 2.0f;
-                if (y > bounds.y + 26.0f) {
+                // Just below the line: the field runs down from it.
+                const float y = bounds.y + frac * bounds.height + 2.0f;
+                if (y > bounds.y + 26.0f && y + FONT_SIZE_OSC_SCALE < bounds.y + bounds.height) {
                     gui_text_draw_mono(tag, bounds.x + bounds.width - 22.0f, y, FONT_SIZE_OSC_SCALE, c);
                 }
             }
@@ -1176,11 +1439,11 @@ static void spectro_draw_cut_marks(spectro_engine_t *e, gui_app_t *app, int chan
                 gui_text_draw_mono(tag, tx, bounds.y + bounds.height - 40.0f, FONT_SIZE_OSC_SCALE, c);
             }
         } else {
-            const float y = bounds.y + (1.0f - frac) * bounds.height;   // newest at the top
+            const float y = bounds.y + frac * bounds.height;   // paused: time runs down
             DrawRectangleRec((Rectangle){ bounds.x, y - 2.0f, bounds.width, 4.0f }, edge);
             DrawRectangleRec((Rectangle){ bounds.x, y - 1.0f, bounds.width, 2.0f }, c);
             if (tags) {
-                const float ty = k == 0 ? y - FONT_SIZE_OSC_SCALE - 3.0f : y + 3.0f;
+                const float ty = k == 0 ? y + 3.0f : y - FONT_SIZE_OSC_SCALE - 3.0f;
                 gui_text_draw_mono(tag, bounds.x + 30.0f, ty, FONT_SIZE_OSC_SCALE, c);
             }
         }
@@ -1195,16 +1458,19 @@ static void spectro_draw_hover(spectro_engine_t *e, double real_rate_hz, Rectang
     if (gui_chrome_hide_hidden(&e->chrome_hide) || e->palette_dropdown_open || e->dir_dropdown_open ||
         e->span_dropdown_open) return;
     Vector2 m = gui_ui_get_mouse_position();
-    if (!CheckCollisionPointRec(m, bounds) || e->last_sample_rate == 0) return;
+    const double rate_hz = e->last_sample_rate ? (double)e->last_sample_rate
+                         : e->analysis_active ? real_rate_hz : 0.0;   // opened paused: the file's rate
+    if (!CheckCollisionPointRec(m, bounds) || !(rate_hz > 0.0)) return;
     if (CheckCollisionPointRec(m, e->palette_btn_rect) || CheckCollisionPointRec(m, e->dir_btn_rect) ||
         (e->analysis_active && (CheckCollisionPointRec(m, e->span_btn_rect) ||
                                 CheckCollisionPointRec(m, e->marks_btn_rect)))) return;
     const double fx = (m.x - bounds.x) / bounds.width, fy = (m.y - bounds.y) / bounds.height;
-    const double nyq = (double)e->last_sample_rate * 0.5;
+    const double nyq = rate_hz * 0.5;
     // Frequency: Horizontal = Y (Nyquist at the top), Vertical = X.
     const double hz = nyq * (e->time_on_x ? 1.0 - fy : fx);
-    // Time: the fraction of the window from its oldest edge.
-    const double tf = e->time_on_x ? fx : 1.0 - fy;
+    // Time: the fraction of the window from its oldest edge (Vertical:
+    // paused windows run down, the rolling view has the newest at the top).
+    const double tf = e->time_on_x ? fx : e->analysis_active ? fy : 1.0 - fy;
     char fbuf[24], tbuf[24], line[64];
     if (hz >= 1.0e6)      snprintf(fbuf, sizeof(fbuf), "%.3f MHz", hz / 1.0e6);
     else if (hz >= 1.0e3) snprintf(fbuf, sizeof(fbuf), "%.1f kHz", hz / 1.0e3);
@@ -1311,6 +1577,10 @@ static void spectro_vtable_render(void *state_ptr, gui_app_t *app, int channel,
         return;
     }
 
+    // The layout for the state the last frame left (pause, span, Dir), before
+    // the texture is made for it.
+    spectro_apply_dir(e);
+
     // A direction change swapped the history's dimensions: re-create the
     // texture at the new size.
     if (e->tex_recreate) {
@@ -1370,8 +1640,8 @@ static void spectro_vtable_render(void *state_ptr, gui_app_t *app, int channel,
     {
         const channel_panel_config_t *cfg = channel == 1 ? &app->panel_config_b : &app->panel_config_a;
         const void *video = NULL;
-        if (cfg->left_view == PANEL_VIEW_CVBS) video = cfg->left_state;
-        else if (cfg->split && cfg->right_view == PANEL_VIEW_CVBS) video = cfg->right_state;
+        for (int s = 0; s < panel_slot_count(cfg) && !video; ++s)
+            if (panel_slot_view(cfg, s) == PANEL_VIEW_CVBS) video = panel_slot_state(cfg, s);
         // The field lock is format-agnostic (AUTO: the locator measures mode
         // and system from the file); the Video panel / Video System setting
         // only seed the nominal lattice until a lock lands.
@@ -1433,6 +1703,8 @@ static void spectro_vtable_render(void *state_ptr, gui_app_t *app, int channel,
             e->analysis_rerequest = false;
             e->analysis_playhead = 0;
             e->analysis_seq = 0;
+            e->analysis_shown = false;
+            spectro_cache_flush(e);
             spectro_set_span(e, s_spec_launch.span);
             e->lattice_t0 = 0.0;
             e->lattice_locked = false;
@@ -1497,7 +1769,7 @@ static void spectro_vtable_render(void *state_ptr, gui_app_t *app, int channel,
     // Background + spectrogram.
     DrawRectangleRec(bounds, COLOR_METER_BG);
     DrawTexturePro(e->tex,
-                   (Rectangle){0, 0, (float)e->tex_w, -(float)e->tex_h},
+                   (Rectangle){0, 0, (float)e->tex_w, (float)e->tex_h},
                    (Rectangle){plot.x, plot.y, plot.width, plot.height},
                    (Vector2){0, 0}, 0.0f, WHITE);
 
@@ -1559,7 +1831,7 @@ static void spectro_vtable_render(void *state_ptr, gui_app_t *app, int channel,
         };
         // No text label (harrypm 2026-11-18): the button reads Horizontal /
         // Vertical on its own, like the palette button.
-        spec_draw_dropdown_button(e->dir_btn_rect, s_dir_names[e->time_on_x ? SPEC_DIR_HORIZONTAL
+        spec_draw_dropdown_button(e->dir_btn_rect, s_dir_names[e->dir_horizontal ? SPEC_DIR_HORIZONTAL
                                                                             : SPEC_DIR_VERTICAL],
                                   e->dir_dropdown_open, to_logical_w);
         spec_draw_dropdown_button(e->palette_btn_rect, s_palette_names[s_spec_palette],
@@ -1587,7 +1859,7 @@ static void spectro_vtable_render(void *state_ptr, gui_app_t *app, int channel,
         }
         if (e->dir_dropdown_open) {
             spec_draw_dropdown_options(e->dir_btn_rect, s_dir_names, SPEC_DIR_COUNT,
-                                       e->time_on_x ? SPEC_DIR_HORIZONTAL : SPEC_DIR_VERTICAL,
+                                       e->dir_horizontal ? SPEC_DIR_HORIZONTAL : SPEC_DIR_VERTICAL,
                                        e->dir_opts_rect, to_logical_w);
         }
         if (e->palette_dropdown_open) {
@@ -1638,10 +1910,12 @@ static bool spectro_handle_palette_click(spectro_engine_t *e, gui_app_t *app, in
     if (e->dir_dropdown_open) {
         for (int i = 0; i < SPEC_DIR_COUNT; i++) {
             if (CheckCollisionPointRec(click, e->dir_opts_rect[i])) {
-                const bool time_on_x = i == SPEC_DIR_HORIZONTAL;
-                if (e->time_on_x != time_on_x) {
-                    spectro_set_time_on_x(e, time_on_x);
-                    spectro_palette_reload(e, app, channel);
+                const bool horizontal = i == SPEC_DIR_HORIZONTAL;
+                if (e->dir_horizontal != horizontal) {
+                    e->dir_horizontal = horizontal;
+                    const bool was = e->time_on_x;
+                    spectro_apply_dir(e);
+                    if (e->time_on_x != was) spectro_palette_reload(e, app, channel);
                 }
                 e->dir_dropdown_open = false;
                 return true;

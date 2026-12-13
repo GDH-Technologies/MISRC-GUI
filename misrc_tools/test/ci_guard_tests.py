@@ -3613,6 +3613,7 @@ def check_pane_menu_contract(repo_root: Path) -> int:
     try:
         interactions = extract_function_body(ui, "void gui_handle_interactions(gui_app_t *app)")
         process = extract_function_body(registry, "static void process_config_panels(channel_panel_config_t *config,\n"
+                                                  "                                  int row,\n"
                                                   "                                  const int16_t *samples_a,\n"
                                                   "                                  const int16_t *samples_b,\n"
                                                   "                                  size_t count, uint32_t sample_rate)")
@@ -3843,18 +3844,20 @@ def check_about_dialog_never_scrolls_sideways(repo_root: Path) -> int:
 
 
 def check_net_capture_boundaries(repo_root: Path) -> int:
-    """GDH: the fork's /rf + /baseband fanout implements upstream v1.2.8's
-    capture-boundary contract (2026-12-02). Before it, gui_net_end_capture was a
-    no-op and no stream carried X-MISRC-Capture-Id, so a legacy client's local
-    recording ran on across a server stop/start with nothing telling the
-    captures apart. Checks the server side (the id each stream is told comes
-    from the fanout subscribe and goes out in the header; /stats advertises
-    capture_boundaries and the current capture_id; ending a capture mints one
-    id and ends both fanouts; gui_app_stop_capture calls it) and the fork's
-    client hunk in upstream's code (a stream the server closed because its
-    capture ended is not source loss, so a clean server stop records as
-    complete; Reece, 2026-12-02). A sync that resolves gui_net.c toward
-    upstream must keep all of it."""
+    """GDH: capture boundaries on the legacy /rf + /baseband streams. Since the
+    v1.2.9 sync (Reece, 2026-12-12) the fanout is upstream's
+    (net/gui_net_fanout.c: spool, RF-paced audio, per-capture byte counts) and
+    the fork keeps three things around it. (1) The feeder: the buffer-manager
+    write tap pushes every backend's RF and RF-stamped audio into it (upstream
+    feeds it from the hsdaoh callback only). (2) The server's verdict:
+    gui_net_end_capture publishes ended_capture_id / ended_capture_lost (source
+    loss, or a failure stop noted by gui_net_note_failed_stop) BEFORE it ends
+    the fanouts, and /stats carries it beside upstream's byte counts. (3) The
+    client: upstream's client_stream_complete accepts a closed stream as
+    complete when its bytes are all there, and the fork's hunk also refuses a
+    capture the server reports lost (Reece, 2026-12-02: a clean server stop is
+    "Session complete", a server-side failure is not). A sync that resolves
+    gui_net.c toward upstream must keep all of it."""
     net_c = repo_root / "misrc_tools/misrc_gui/net/gui_net.c"
     capture_c = repo_root / "misrc_tools/misrc_gui/input/gui_capture.c"
     for required in (net_c, capture_c):
@@ -3863,30 +3866,43 @@ def check_net_capture_boundaries(repo_root: Path) -> int:
     src = strip_c_comments(read_text(net_c))
     flat = re.sub(r"\s+", " ", src)
 
-    if not re.search(r"uint64_t capture_id = net_fanout_subscribe\(f, &sub\);", flat):
-        return fail("gui_net.c: the /rf handler no longer takes its capture id from "
-                    "net_fanout_subscribe(); the header must name the capture the stream carries")
-    if 'X-MISRC-Capture-Id: %" PRIu64' not in flat:
-        return fail("gui_net.c: the /rf and /baseband response no longer sends X-MISRC-Capture-Id; "
-                    "upstream's client then cannot tell one capture from the next")
+    if 'X-MISRC-Capture-Id: %" PRIu64' not in flat or "info.capture_id" not in flat:
+        return fail("gui_net.c: the /rf and /baseband response no longer sends X-MISRC-Capture-Id "
+                    "from the fanout subscription; the client then cannot tell one capture from the next")
     if '\\"capture_boundaries\\":true' not in flat or '\\"capture_id\\":%" PRIu64' not in flat:
         return fail("gui_net.c: /stats must advertise \"capture_boundaries\":true and the current "
-                    "\"capture_id\" (the client's clean-end check compares against it)")
-    for fanout in ("rf", "audio"):
-        if f"net_fanout_init(&srv->{fanout}, 0, capture_id);" not in flat:
-            return fail(f"gui_net.c: server_start must give both fanouts ONE capture id "
-                        f"(net_fanout_init(&srv->{fanout}, 0, capture_id)); the client accepts audio "
-                        "only from its RF stream's capture")
+                    "\"capture_id\"")
+    if '\\"rf_ended_capture_bytes\\":%llu' not in flat:
+        return fail("gui_net.c: /stats lost upstream's rf_ended_capture_bytes (the client's "
+                    "byte-count completeness check reads it)")
+    try:
+        tap_body = extract_function_body(
+            src, "static void server_write_tap(void *ctx, buffer_id_t id, const void *data, size_t bytes)")
+    except RuntimeError:
+        return fail("gui_net.c: server_write_tap() is missing (the fork's every-backend /rf feeder)")
+    for needle in ("net_fanout_push(srv->rf, data, bytes)",
+                   "net_fanout_push_stamped(srv->audio, data, bytes, net_fanout_write_pos(srv->rf))"):
+        if needle not in tap_body:
+            return fail(f"gui_net.c: server_write_tap() lost `{needle}`; every backend's RF and "
+                        "RF-paced audio must reach the fanout")
+    if "gui_net_tap_rf(" in flat or "gui_net_tap_audio(" in flat:
+        return fail("gui_net.c: upstream's gui_net_tap_rf/audio came back; the write tap already "
+                    "feeds the fanout, so a second producer would double every byte")
     try:
         end_body = extract_function_body(src, "void gui_net_end_capture(gui_app_t *app)")
     except RuntimeError:
         return fail("gui_net.c: gui_net_end_capture() is missing")
-    for needle in ("net_next_capture_id()", "net_fanout_end_capture(&srv->rf, capture_id)",
-                   "net_fanout_end_capture(&srv->audio, capture_id)", "s_tap_inflight"):
+    for needle in ("net_next_capture_id()", "net_fanout_end_capture(srv->rf, capture_id)",
+                   "net_fanout_end_capture(srv->audio, capture_id)", "s_tap_inflight"):
         if needle not in end_body:
             return fail(f"gui_net.c: gui_net_end_capture() lost `{needle}`; it must mint one id, end "
                         "both fanouts, and hold the tap in-flight count so server_stop() cannot free "
                         "them under it")
+    lost_at = end_body.find("atomic_store(&srv->ended_capture_lost, lost)")
+    end_at = end_body.find("net_fanout_end_capture(srv->rf, capture_id)")
+    if lost_at < 0 or lost_at > end_at:
+        return fail("gui_net.c: gui_net_end_capture() must publish ended_capture_lost before it ends "
+                    "the fanouts (the client asks /stats the moment its stream reaches EOF)")
     cap_src = strip_c_comments(read_text(capture_c))
     try:
         stop_body = extract_function_body(cap_src, "void gui_app_stop_capture(gui_app_t *app)")
@@ -3895,30 +3911,24 @@ def check_net_capture_boundaries(repo_root: Path) -> int:
     if "gui_net_end_capture(app)" not in stop_body:
         return fail("gui_capture.c: gui_app_stop_capture() no longer calls gui_net_end_capture(); "
                     "no stream would ever end at a capture stop")
+    if "gui_net_tap_rf(" in cap_src or "gui_net_tap_audio(" in cap_src:
+        return fail("gui_capture.c: the hsdaoh callback calls upstream's gui_net_tap_rf/audio again; "
+                    "the buffer-manager write tap feeds the fanout")
 
-    client_needles = (
-        ("client_capture_ended_cleanly(cli, capture_id)",
-         "the pump no longer asks whether the server ended the capture"),
-        ("atomic_store(&cli->rf_capture_ended_clean, true);",
-         "the RF pump no longer records a clean capture end"),
-        ("client_finish_recording(app, !atomic_load(&s_client->rf_capture_ended_clean));",
-         "the main-thread handoff marks a clean server stop as source loss again"),
-        ("!atomic_exchange(&cli->rf_capture_ended_clean, false)",
-         "client_stop_ingest marks a clean server stop as interrupted again"),
-    )
-    for needle, why in client_needles:
-        if needle not in flat:
-            return fail(f"gui_net.c: {why} (missing `{needle}`). The fork's rule: a clean server "
-                        "stop records as complete on the client; a network drop is still a loss")
-    if re.search(r"if \(clean_end\) \{[^}]*gui_record_mark_source_loss", flat):
-        return fail("gui_net.c: a clean capture end calls gui_record_mark_source_loss()")
-    # The server reports each ended capture as lost or clean; the client
-    # accepts a clean end only for its own capture and only when not lost.
     if '\\"ended_capture_id\\":%" PRIu64 ",\\"ended_capture_lost\\":%s' not in flat:
         return fail("gui_net.c: /stats no longer publishes ended_capture_id / ended_capture_lost")
-    if "ended_id == stream_id && !ended_lost" not in flat:
-        return fail("gui_net.c: client_capture_ended_cleanly() no longer requires the server's verdict "
-                    "for this stream's own capture (a server-side failure would read as complete)")
+    complete_at = src.find("static bool client_stream_complete(")
+    if complete_at < 0:
+        return fail("gui_net.c: upstream's client_stream_complete() is missing")
+    complete_end = src.find("\n}\n", complete_at)
+    complete_body = src[complete_at:complete_end if complete_end > 0 else len(src)]
+    cflat = re.sub(r"\s+", " ", complete_body)
+    if 'json_bool(stats, "ended_capture_lost", false)) return false;' not in cflat or \
+            'json_uint64(stats, "ended_capture_id", 0) == capture_id' not in cflat:
+        return fail("gui_net.c: client_stream_complete() no longer refuses a capture the server "
+                    "reports lost; a server-side failure would record as complete on the client")
+    if "ended_bytes != end_bytes" not in cflat:
+        return fail("gui_net.c: client_stream_complete() lost upstream's byte-count check")
     for needle in ("bool failed_stop = atomic_exchange(&s_next_end_failed, false);",
                    "bool lost = failed_stop || loss_now != srv->loss_mark;"):
         if needle not in end_body:
@@ -5768,75 +5778,6 @@ def check_record_ringbuffer_fallback_runtime(repo_root: Path) -> int:
     return 0
 
 
-def check_net_fanout_runtime(repo_root: Path) -> int:
-    """The /rf and /baseband streams are fed by the net fanout
-    (misrc_gui/net/gui_net_fanout.c). The original pinned the queue head
-    forever (every wake-up replayed the stream from chunk #1), never released
-    the producer's reference (unbounded growth at RF rate for as long as a
-    client was connected), attached to queued data only after a successful wait
-    (a reader with data already waiting slept until the next push), and
-    reported shutdown as a 0-byte timeout (the handler loop never exited, so
-    server_stop() freed the queue under it). Compiles the real module against a
-    harness that drives it the way the handler does and measures delivered vs
-    pushed vs dropped, ordering, wake-up latency, memory held after a drain and
-    the shutdown hand-off. Since the capture-boundary port (2026-12-02) it also
-    checks net_fanout_end_capture(): each subscriber gets exactly its own
-    capture's bytes and then EOF (a blocked reader promptly), a late subscriber
-    gets the new id and only the new capture, a reader trimmed past its
-    capture's end counts only its own capture as dropped, and subscribe after
-    shutdown returns no id."""
-    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
-        print("SKIP: net fanout runtime guard (Linux/macOS only)")
-        return 0
-    cc = shutil.which("cc")
-    if cc is None:
-        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
-            return fail("C compiler 'cc' is required for the net fanout runtime guard")
-        print("SKIP: net fanout runtime guard (cc not available)")
-        return 0
-
-    harness_path = repo_root / "misrc_tools/test/net_fanout_harness.c"
-    fanout_path = repo_root / "misrc_tools/misrc_gui/net/gui_net_fanout.c"
-    net_include = repo_root / "misrc_tools/misrc_gui/net"
-
-    for required in (harness_path, fanout_path):
-        if not required.exists():
-            return fail(f"Net fanout guard source is missing: {required}")
-
-    with tempfile.TemporaryDirectory(prefix="misrc_net_fanout_guard_") as temp_root:
-        exe_path = Path(temp_root) / "net_fanout_guard"
-        compile_cmd = [
-            cc,
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-D_POSIX_C_SOURCE=200809L",
-            "-D_DEFAULT_SOURCE",
-            "-pthread",
-            f"-I{net_include}",
-            str(harness_path),
-            str(fanout_path),
-            "-o",
-            str(exe_path),
-        ]
-        if sys.platform == "darwin":
-            compile_cmd.insert(3, "-D_DARWIN_C_SOURCE")
-        built = subprocess.run(compile_cmd, capture_output=True, text=True)
-        if built.returncode != 0:
-            return fail(f"Net fanout harness failed to compile:\n{built.stderr.strip()}")
-        try:
-            ran = subprocess.run([str(exe_path)], capture_output=True, text=True, timeout=120)
-        except subprocess.TimeoutExpired as exc:
-            return fail(f"Net fanout harness hung for {exc.timeout}s (a reader never woke up)")
-        if ran.returncode != 0:
-            return fail(
-                "Net fanout harness failed:\n"
-                f"{ran.stdout.strip()}\n{ran.stderr.strip()}"
-            )
-    return 0
-
-
 def check_bufmgr_write_tap_runtime(repo_root: Path) -> int:
     """The network server's /rf and /baseband streams are fed by a producer-side
     tap on the buffer manager (bufmgr_set_write_tap): bufmgr_write_end() hands
@@ -7453,7 +7394,6 @@ def main() -> int:
     if not args.static_only:
         checks.insert(7, ("AppRun runtime behavior", lambda: check_apprun_runtime_behavior(repo_root, icon_path)))
         checks.insert(8, ("record ringbuffer fallback runtime", lambda: check_record_ringbuffer_fallback_runtime(repo_root)))
-        checks.insert(10, ("net fanout runtime", lambda: check_net_fanout_runtime(repo_root)))
         checks.insert(11, ("buffer manager write tap runtime", lambda: check_bufmgr_write_tap_runtime(repo_root)))
         checks.insert(12, ("settings round-trip runtime", lambda: check_settings_roundtrip_runtime(repo_root)))
         checks.insert(13, ("net query runtime", lambda: check_net_query_runtime(repo_root)))

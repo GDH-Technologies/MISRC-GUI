@@ -58,12 +58,18 @@ GUI autoload trigger flag.**
   `8`). Select the Blog V4 on a desktop build with the patched librtlsdr
   and set `rtlsdr_gain_mode` to `1` (Manual) to apply the index on connect.
 - Playback: positional files / `playback_file_a|b` config keys.
+- Playback position: `--seek [a:|b:]<hh:mm:ss[.fff]|mm:ss|seconds>` (the playback
+  row's timecode; once playback runs; `[AUTO] --seek:` log lines). With
+  `--auto-pause 0` it opens paused there. [2026-12-04]
 - Overwrite confirmation popup: `overwrite_files` config key (documented in
   `--auto-record` usage as the unattended-run requirement).
 - Panel views (sidebar Layout/Left/Right/View, incl. the composite
   vectorscope "Vector" view): `--panel-view <a|b>:<left>[,<right>]`
   (one view = single, two = split; repeatable per channel; unknown names
   print the accepted list and exit 1; logs `[AUTO] --panel-view`). [2026-11-14]
+  - Layout: Quad (2x2, sidebar TL / TR / BL / BR pickers): four views,
+    `--panel-view <a|b>:<tl>,<tr>,<bl>,<br>`; three views exit 1. Saved in
+    `panel_view_a|b` / `video_decoder_a|b` with four entries. [2026-12-07]
 - WFM (waveform monitor) panel System / Channel / Range / Units / Phosphor /
   Intensity buttons: `--wfm <key=value,...>` (channel=y|yc|c, range=
   active|full (frame = full; default full since 2026-11-26), units=ire|mv, phosphor=on|off, intensity=0.1..10, system=
@@ -135,7 +141,7 @@ GUI autoload trigger flag.**
   - The decoder logs `[HIFI34] decoding RF <A|B> as <format>`.
   - Added 2026-11-25.
 - Pop-out panels (corner pop-out button on each panel; click a popped slot's placeholder to return it):
-  - Flag: `--popout <a|b>:<left|right>[,...]` opens those slots in pop-out windows at launch. Logs `[AUTO] --popout` and `[POPOUT] ... popped out / returned`.
+  - Flag: `--popout <a|b>:<left|right|bottom-left|bottom-right>[,...]` opens those slots in pop-out windows at launch (bottom-* = the Quad bottom row; their saved `popout_windows` slot ids are 4-7, 0-3 keep their old meaning). Logs `[AUTO] --popout` and `[POPOUT] ... popped out / returned`.
   - Open slots and their window geometry persist in settings `popout_windows`.
   - Inside a pop-out: F11 or the corner button toggles fullscreen on its screen.
   - Without pop-out windows (Android / no GLFW) the same button and `--popout` make the panel full screen inside the app. Back, Esc or its corner button returns it.
@@ -161,6 +167,14 @@ GUI autoload trigger flag.**
   one channel the way its button does, on a timer (logs `[DEBUG] channel
   A paused|resumed`). Link mode starts Separate when A and B durations
   differ (> 0.1 s), logged `[PLAYBACK] Link mode: SEPARATE`. [2026-11-28]
+- Field / frame step keys (Left / Right in player mode, a key binding): env
+  `MISRC_DEBUG_FIELD_STEP=<fields>@<start s>:<period s>[x<count>]` queues
+  steps the way the keys do, on a timer (negative = back; logs `[DEBUG]
+  field step`). `MISRC_STEP_TRACE=1` logs each change of an RF Preview
+  panel's step state as `[STEP]` (hold, kept = shown from the kept frames,
+  the worker's and the shown frame's end, the playhead, dropped blocks).
+  `MISRC_PAUSED_TRACE=1` also logs each paused analysis window's read + FFT
+  and field lock times. [2026-12-04]
 - Waveform launch state and the paused player-mode Lock button (Line / HS):
   `--wave <key=value,...>` with zoom=<1..128> (samples per pixel),
   trig=off|rise|fall|sync|cvbs|hs (the Trig dropdown; hs = Head SW),

@@ -12,7 +12,7 @@ Since the v1.2.8 sync (Reece, 2026-12-01) the fork is **upstream-first**: where 
 has an equivalent, upstream's implementation is the one in the tree (record path, ring buffer,
 CXADC per-card loop, net client record model, gui_audio WAV record). The fork keeps only
 what upstream lacks or what Reece chose to keep: the net server (`/settings`, `/set`, client
-view, fanout + write tap, `--net-serve`) and so the settings descriptor table, streaming, the
+view, the write-tap feeder into upstream's fanout, `--net-serve`) and so the settings descriptor table, streaming, the
 V4L2 preview, USB reference video + captions, capture metadata, the priority clamp, CI/deploy,
 and three hunks inside upstream code (spill on a LOCAL disk, true FLAC `total_samples`, no
 self-install). Do not defend an older fork divergence on a sync without asking.
@@ -130,13 +130,13 @@ framebuffer); every `InitWindow` goes after `gui_ui_prepare_window_platform()` (
 
 ## Testing
 
-- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 117
-  checks in a Linux `--post-build` run (89 `--static-only`; 2026-12-02), several of
-  which compile and run C harnesses in `misrc_tools/test/*_harness.c`. Meson has 68 `test()`
-  targets (`meson test -C build-local`; `gui_rf_preview` ~65 s and `gui_cvbs_baseband` ~100 s
+- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 121
+  checks in a Linux `--post-build` run (93 `--static-only`; v1.2.9 sync, 2026-12-12), several of
+  which compile and run C harnesses in `misrc_tools/test/*_harness.c`. Meson has 80 `test()`
+  targets (`thread_rtkit` skips without an rtkit bus) (`meson test -C build-local`; `gui_rf_preview` ~65 s and `gui_cvbs_baseband` ~100 s
   on wm); upstream's `gui_stats_layout` stubs the panel-name table and must keep the fork's
   `"Preview"` entry (last). `gui_rf_playback_start` aborts on wm in upstream's own v1.2.8 tree
-  too (`start_test_fclose` assertion): not a fork regression, owed to harrypm. The three v1.2.7
+  (still in v1.2.9) (`start_test_fclose` assertion): not a fork regression, owed to harrypm. The three v1.2.7
   failures (`gui_stats_layout`, `gui_rf_routes`, the old `gui_rf_playback_start` timeout) pass
   since v1.2.8, and `update_cli` accepts a `dev-…` version since upstream's 1e523a9.
 - Two upstream meson tests carry fork adaptations, keep them on every sync:
@@ -286,10 +286,16 @@ Fork-side:
   capture-mode toggle stays locked while a recording finalizes. Keep all three on every sync.
 - Net mode (`misrc_gui/net/gui_net.c`): the fork's legacy SERVER is kept (Reece, 2026-12-01):
   `/settings`, `/set` (applied on the main thread through `gui_ui_apply_remote_setting`;
-  HTTP threads read published copies), the client settings view, `/rf` + `/baseband` from the
-  fork's `gui_net_fanout.c` fed by the buffer-manager write tap (every backend streams;
-  upstream's `gui_net_tap_rf/audio` reach only the hsdaoh callback), `--net-serve` (cs0's unit)
-  and `--net-client-probe`. The CLIENT record model is upstream's: a legacy client records on
+  HTTP threads read published copies), the client settings view, the buffer-manager write tap
+  feeding `/rf` + `/baseband` (`server_write_tap`: every backend streams, audio pushed
+  stamped with the RF position; upstream's `gui_net_tap_rf/audio` reach only the hsdaoh
+  callback and are not called), `--net-serve` (cs0's unit) and `--net-client-probe`. Since the
+  v1.2.9 sync (Reece, 2026-12-12) the fanout itself is UPSTREAM's `net/gui_net_fanout.c`
+  (the fork's own fanout and `net_fanout_harness.c` are retired): a client that asks
+  (`/rf?spool=1`) gets every byte late instead of being cut, its backlog spooling past
+  128 MiB to anonymous files in `MISRC_NET_SPOOL_DIR` (default `~/.cache/MISRC/net-spool` on
+  the SERVER, keeping 5 GiB free; `MISRC_NET_SPOOL_MAX_GB`, `MISRC_NET_SPOOL_KEEP_FREE_GB`,
+  `MISRC_NET_RF_LIMIT_MBIT`), and `/baseband?rf=<id>` audio is paced by its RF. The CLIENT record model is upstream's: a legacy client records on
   THIS machine from the `/rf` feed, gaps possible (`net_client_record_local` and
   record-on-the-server are retired). Its Record start/stop is still queued and run by
   `gui_app_service_local_record_request()` after `gui_net_client_view_end()`, because during
@@ -297,22 +303,24 @@ Fork-side:
   held until `EndDrawing` because Clay draws text from pointers into it); code that runs off
   the main thread reads `capture_ab_swap_invert`, not a settings field. Upstream's client
   stream machinery (capture boundaries, `rf_stream_ended`, revocation on a /stats capture
-  change) is in, and since 2026-12-02 the fork's fanout serves it: each `/rf` and
-  `/baseband` stream carries `X-MISRC-Capture-Id` and ends after its capture's last byte
-  (`net_fanout_end_capture`, called by `gui_net_end_capture` on every capture stop), and
-  `/stats` advertises `capture_boundaries` and the current `capture_id`. Fork rule (Reece,
+  change, and since v1.2.9 its byte-count clean end) is in: each `/rf` and `/baseband` stream
+  carries `X-MISRC-Capture-Id`, `-Stream-Id` and `-Stream-Offset` and ends after its
+  capture's last byte (`net_fanout_end_capture`, called by `gui_net_end_capture` on every
+  capture stop), and `/stats` carries `capture_boundaries`, the current `capture_id` and
+  upstream's `rf/audio_ended_capture_{id,bytes}`. Fork rule (Reece,
   2026-12-02): a capture the server ended CLEANLY is not source loss on the client ("Session
   complete"); a network drop, a dead server, or a capture the server itself reports lost is
   "Recording incomplete". The server reports it in `/stats` (`ended_capture_id`,
   `ended_capture_lost`): lost when its source-loss count
   (`gui_record_source_loss_count`) moved during the capture or the stop was a failure stop
   (`gui_net_note_failed_stop()` before `gui_app_stop_capture` at the dropout/disk-guard/
-  record-output stop and the device timeout, in `misrc_gui.c` and the headless loop). GDH
-  hunks in upstream code: the pump's `client_capture_ended_cleanly` check in `gui_net.c`,
-  `!gui_net_client_capture_ended_clean(app)` in `gui_record_check_source_tracking`, and the
-  two `gui_net_note_failed_stop()` calls in `misrc_gui.c` (guard "net capture boundaries").
-  The `/rf` stream is 4 bytes per sample pair
-  (160 MB/s at 40 MSps), dropped oldest with no framing: a monitoring feed. The server applies
+  record-output stop and the device timeout, in `misrc_gui.c` and the headless loop),
+  published BEFORE the fanouts end. GDH hunks in upstream code: the `ended_capture_lost` test
+  in upstream's `client_stream_complete` (every byte arrived AND the server did not lose the
+  capture), `!gui_net_client_capture_ended_clean(app)` (now upstream's `rf_stream_clean`) in
+  `gui_record_check_source_tracking`, and the two `gui_net_note_failed_stop()` calls in
+  `misrc_gui.c` (guard "net capture boundaries"). The `/rf` stream is 4 bytes per sample
+  pair (160 MB/s at 40 MSps; 1 GbE carries ~117 MB/s, which is what the spool is for). The server applies
   `/device` before `/start` in one poll (5a92062), and `/stats` takes `rec_pending` from the
   published snapshot (44c9f10).
 - Monitor & Remote (upstream v1.2.7): net_mode 4 is the M-Client, a separate MISRC-M/2
@@ -327,8 +335,8 @@ Fork-side:
   M-Client Local Save works again since v1.2.8 (upstream's record path serves `mls_proxy_*`;
   the 0fc6c63 refusal is gone), but the fork's reference video, captions and sidecar still
   land on the server's disk. The hsdaoh callback feeds the Opus monitor tap directly (the fork removed `gui_net_tap_audio`);
-  the legacy `/rf` + `/baseband` feed stays on the buffer-manager write tap and the fork's
-  `gui_net_fanout.c`, whose drops feed upstream's `rf/audio_fanout_*` `/stats` telemetry.
+  the legacy `/rf` + `/baseband` feed stays on the buffer-manager write tap into upstream's
+  fanout, whose `on_stats` callbacks feed the `rf/audio_fanout_*` `/stats` telemetry.
 - Self-update (upstream v1.2.7 `gui_updater.c`): GDH builds check and open the releases page
   but `gui_updater_install_asset` refuses any non-loopback asset (a0d70f0, guard "no
   self-install over a GDH build"); the loopback exception exists only for upstream's
@@ -447,8 +455,8 @@ Fork-side:
     the signal; neither may ever wait.
   - Every FLAC/RAW record output file gets the 8 MB stdio buffer right after its open
     (`gui_record_set_output_buffer`); any change to record-open keeps it
-    (`dev/output_stdio_buffer_and_rf_rate_provisions.md`). The fork applies it to the session's
-    `ses->file_a/b`.
+    (`dev/output_stdio_buffer_and_rf_rate_provisions.md`). Since v1.2.9 it is a real per-channel
+    buffer (glibc ignores `setvbuf`'s size with a NULL buffer, so Linux wrote 4 KB).
   - A headless dump verifies the GUI only if it reads the final GUI-consumed buffer; every
     pixel-format conversion to the texture is code under test and its contract (e.g.
     `cvbs_blit_rgb24_to_color` + `gui_cvbs_test.c`) changes in the same commit
@@ -461,6 +469,24 @@ Fork-side:
     layout build (`app_build_render_commands`) for both paths
     (`dev/windows_modal_resize_render.md`). The modal frame runs outside the net-client view
     swap, so on a Windows client it draws this machine's settings for the drag.
+- Upstream v1.2.9 HARD rules (`dev/output_stdio_buffer_and_rf_rate_provisions.md`, 2026-12-04;
+  read it before touching ANY capture, record, output, resampler or worker rate/buffer path):
+  - FLAC output queue (`flac_writer_config_t.async_output_bytes`): a writer thread of its own
+    writes the encoder's output in 8 MB chunks, sized by `gui_record_output_queue_bytes()`
+    (desktops memory budget / 16, low-power systems / 4, 64 MB-1 GB, capped by RAM); off for
+    M-Client Local Save and `misrc_capture`. It absorbs stalls, not a throughput shortfall.
+    The fork's `flac_writer_get_last_write_errno` is fed from both the direct and the queued
+    path, and its STREAMINFO / tag rewrites run after `flac_writer_finish` drained the queue.
+  - Core policy (`common/threading.h`): desktops keep the WHOLE process to half the fast
+    cluster's cores, at least 4 (wm: 10 of 20 threads, `[THREAD] Core set:` at start);
+    low-power systems use every core. `MISRC_CPU_CORES=<n>` overrides, `0` turns it off.
+    Capture threads get their nice through rtkit when `setpriority()` is refused, never the UI
+    thread; the fork's rlimit clamp (`thrd_set_nice_clamped`, RTPRIO clamp) runs first.
+  - Quad layout (2x2) and Quad Full: walk a channel's panels with `panel_slot_count` /
+    `panel_slot_view` / `panel_slot_state`, never left/right alone. The fork's per-pane source
+    covers the top pair only (`panel_slot_render_channel`, `process_config_panels(config, row,
+    ...)`); the bottom row reads its own channel and has no pane menu. Pop-out slot ids 4-7
+    are the bottom row in `popout_windows`.
 - Upstream v1.2.8 HARD rules (mirrored from `dev/`; read the note before touching the area):
   - User-facing sub-docs live in `docs/`; the repo root keeps only README, CONTRIBUTING,
     INSTALLATION, TECHNICAL, UPDATE and LICENSE*; `docs/README.md` indexes the folder and gains

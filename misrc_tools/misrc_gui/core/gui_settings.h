@@ -349,10 +349,10 @@ typedef struct {
     int  demod_region;                  // 0 Auto, 1 Europe/UK, 2 Americas, 3 Japan
     // Per-channel panel setup restored at launch, same syntax as --panel-view /
     // the Video decoder spec (gui_cvbs.h).
-    char panel_view_a[48];
-    char panel_view_b[48];
-    char video_decoder_a[96];
-    char video_decoder_b[96];
+    char panel_view_a[64];       // 1 / 2 / 4 comma-separated views (Single / Split / Quad)
+    char panel_view_b[64];
+    char video_decoder_a[192];   // one decoder spec per panel, comma-separated
+    char video_decoder_b[192];
 } gui_settings_t;
 
 /* ----------------------------------------------------------------------------

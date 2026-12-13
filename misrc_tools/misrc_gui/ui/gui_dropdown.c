@@ -33,8 +33,7 @@ static struct {
 
 static bool cvbs_preview_enabled_for_channel_locked(const channel_panel_config_t *config) {
     if (!config) return false;
-    return (config->left_view == PANEL_VIEW_CVBS) ||
-           (config->split && config->right_view == PANEL_VIEW_CVBS);
+    return panel_has_view(config, PANEL_VIEW_CVBS);
 }
 
 static void log_cvbs_preview_state_change(gui_app_t *app, int ch, bool enabled, const char *reason) {
@@ -54,7 +53,7 @@ static void log_cvbs_preview_state_change(gui_app_t *app, int ch, bool enabled, 
 // Panel Changes (shared by the sidebar dropdowns and the pane context menu)
 //-----------------------------------------------------------------------------
 
-typedef enum { PANE_OP_SPLIT, PANE_OP_VIEW, PANE_OP_SOURCE } pane_op_t;
+typedef enum { PANE_OP_LAYOUT, PANE_OP_VIEW, PANE_OP_SOURCE } pane_op_t;
 
 static void apply_pane_change(gui_app_t *app, int ch, pane_op_t op, bool right,
                               int value, const char *reason) {
@@ -63,8 +62,8 @@ static void apply_pane_change(gui_app_t *app, int ch, pane_op_t op, bool right,
     while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
     bool cvbs_before = cvbs_preview_enabled_for_channel_locked(config);
     switch (op) {
-        case PANE_OP_SPLIT:
-            panel_config_set_split(config, value != 0);
+        case PANE_OP_LAYOUT:   /* 0 Single, 1 Split, 2 Quad, 3 Quad Full */
+            panel_config_set_layout(config, value);
             break;
         case PANE_OP_VIEW:
             if (right) panel_config_set_right_view(config, (panel_view_type_t)value);
@@ -82,7 +81,11 @@ static void apply_pane_change(gui_app_t *app, int ch, pane_op_t op, bool right,
 }
 
 void gui_dropdown_set_pane_split(gui_app_t *app, int ch, bool split) {
-    apply_pane_change(app, ch, PANE_OP_SPLIT, false, split ? 1 : 0, "layout change");
+    gui_dropdown_set_pane_layout(app, ch, split ? 1 : 0);
+}
+
+void gui_dropdown_set_pane_layout(gui_app_t *app, int ch, int layout) {
+    apply_pane_change(app, ch, PANE_OP_LAYOUT, false, layout, "layout change");
 }
 
 void gui_dropdown_set_pane_view(gui_app_t *app, int ch, bool right, int view_type) {
@@ -204,12 +207,18 @@ static bool handle_layout_dropdown(gui_app_t *app, int ch) {
         clicked = true;
     } else if (gui_dropdown_is_open(DROPDOWN_LAYOUT, ch)) {
         if (Clay_PointerOver(CLAY_IDI("LayoutOptSingle", ch))) {
-            gui_dropdown_set_pane_split(app, ch, false);
+            gui_dropdown_set_pane_layout(app, ch, 0);
             gui_dropdown_close_all();
             clicked = true;
         }
         if (Clay_PointerOver(CLAY_IDI("LayoutOptSplit", ch))) {
-            gui_dropdown_set_pane_split(app, ch, true);
+            gui_dropdown_set_pane_layout(app, ch, 1);
+            gui_dropdown_close_all();
+            clicked = true;
+        }
+        const bool quad_full = Clay_PointerOver(CLAY_IDI("LayoutOptQuadFull", ch));
+        if (quad_full || Clay_PointerOver(CLAY_IDI("LayoutOptQuad", ch))) {
+            gui_dropdown_set_pane_layout(app, ch, quad_full ? 3 : 2);
             gui_dropdown_close_all();
             clicked = true;
         }
@@ -267,6 +276,34 @@ static bool handle_right_view_dropdown(gui_app_t *app, int ch) {
     return clicked;
 }
 
+// Quad bottom-row view pickers (slot 2 bottom-left, 3 bottom-right).
+static bool handle_bottom_view_dropdown(gui_app_t *app, int ch, int slot) {
+    channel_panel_config_t *config = (ch == 0) ? &app->panel_config_a : &app->panel_config_b;
+    if (!config->quad) return false;
+    const char *dd = slot == 2 ? DROPDOWN_BL_VIEW : DROPDOWN_BR_VIEW;
+    if (Clay_PointerOver(slot == 2 ? CLAY_IDI("BlViewBtn", ch) : CLAY_IDI("BrViewBtn", ch))) {
+        gui_dropdown_toggle(dd, ch);
+        return true;
+    }
+    if (!gui_dropdown_is_open(dd, ch)) return false;
+    for (int vt = 0; vt < PANEL_VIEW_COUNT; vt++) {
+        if (!panel_view_type_available((panel_view_type_t)vt)) continue;
+        if (Clay_PointerOver(slot == 2 ? CLAY_IDI("BlViewOpt", ch * 32 + vt)
+                                       : CLAY_IDI("BrViewOpt", ch * 32 + vt))) {
+            while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+            const bool cvbs_before = cvbs_preview_enabled_for_channel_locked(config);
+            panel_config_set_slot_view(config, slot, (panel_view_type_t)vt);
+            const bool cvbs_after = cvbs_preview_enabled_for_channel_locked(config);
+            atomic_flag_clear(&app->panel_config_lock);
+            if (cvbs_before != cvbs_after)
+                log_cvbs_preview_state_change(app, ch, cvbs_after, slot == 2 ? "bottom-left view" : "bottom-right view");
+            gui_dropdown_close_all();
+            return true;
+        }
+    }
+    return false;
+}
+
 //-----------------------------------------------------------------------------
 // Centralized Interaction Handler
 //-----------------------------------------------------------------------------
@@ -289,6 +326,9 @@ bool gui_dropdown_handle_click(gui_app_t *app) {
             dropdown_clicked = true;
         }
         if (handle_right_view_dropdown(app, ch)) {
+            dropdown_clicked = true;
+        }
+        if (handle_bottom_view_dropdown(app, ch, 2) || handle_bottom_view_dropdown(app, ch, 3)) {
             dropdown_clicked = true;
         }
     }

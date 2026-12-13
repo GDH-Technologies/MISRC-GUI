@@ -745,6 +745,19 @@ void gui_cvbs_set_feed_follow(panel_view_type_t view,
 
 // UI publishes active routes once per frame. Extraction does not use the display DSP lock.
 void gui_video_update_rf_routes(gui_app_t *app);
+// For gui_playback_set_decode_busy_query: true while an RF Preview decoder on
+// the channel has not yet been fed the stream `epoch` through
+// `through_sample`, or still has input to decode. False without one.
+bool gui_video_rf_decode_busy(int channel, uint64_t epoch, uint64_t through_sample);
+// True when the channel's RF Preview panel is showing the picture for the
+// paused playhead `cue_sample` from its kept frames (the step has landed).
+bool gui_video_rf_step_shown(int channel, uint64_t cue_sample);
+// For gui_playback_set_step_ahead_query (any thread): source samples to feed
+// past the paused playhead for the channel's RF Preview workers; 0 = none.
+uint64_t gui_video_rf_step_ahead(int channel, uint64_t cue_sample, uint32_t rate_hz);
+// For gui_playback_set_rf_preview_query (any thread): an RF Preview panel
+// showed the channel in the last drawn frame.
+bool gui_video_rf_preview_shown(int channel);
 // Continuous RF input from extraction; samples are copied into bounded workers.
 #include "../processing/gui_rf_preview_worker.h"
 void gui_video_reset_rtlsdr(gui_app_t *app);

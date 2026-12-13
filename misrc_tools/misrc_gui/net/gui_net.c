@@ -4,6 +4,7 @@
  */
 
 #include "gui_net.h"
+#include "gui_net_fanout.h"
 #include "gui_net_queue_limits.h"
 #include "gui_monitor_transport.h"
 #include "gui_monitor_audio.h"
@@ -15,6 +16,7 @@
 #include "../processing/gui_display_thread.h"
 #include "../output/gui_audio.h"
 #include "../../common/buffer_manager.h"
+#include "../../common/file_utils.h"
 #include "../../common/rb_event.h"
 #include "../../common/threading.h"
 #include "../core/gui_settings.h"
@@ -34,6 +36,7 @@
 #include <inttypes.h>
 #include <errno.h>
 #include <signal.h>
+#include <time.h>
 
 #ifndef MIRSC_TOOLS_VERSION
 #define MIRSC_TOOLS_VERSION "dev"
@@ -65,6 +68,7 @@
   #include <sys/types.h>
   #include <sys/select.h>
   #include <netinet/in.h>
+  #include <netinet/tcp.h>
   #include <arpa/inet.h>
   #include <netdb.h>
   #include <unistd.h>
@@ -96,6 +100,14 @@ static void net_thread_detach(thrd_t *t) {
 #else
     if (t) pthread_detach(*t);
 #endif
+}
+
+/* Send small writes at once. Paced audio leaves a record at a time; one held
+ * back for the peer's delayed ACK reaches the client after the RF it
+ * belongs to. */
+static void net_set_nodelay(net_sock_t fd) {
+    int on = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof(on));
 }
 
 /* Set a socket non-blocking / blocking. */
@@ -188,6 +200,13 @@ static int net_read_headers(net_sock_t fd, char *buf, size_t cap) {
 }
 
 /* -------------------------------------------------------------------------
+ * Broadcast fanout for /rf and /baseband subscribers: gui_net_fanout.c.
+ * It holds what each client has not been sent yet, in memory and, for a
+ * client that asks for a late stream, in spool files on the server's disk.
+ * ------------------------------------------------------------------------- */
+
+
+/* -------------------------------------------------------------------------
  * Net state
  * ------------------------------------------------------------------------- */
 
@@ -239,8 +258,8 @@ typedef struct {
     atomic_bool running;
     atomic_bool stop_flag;
     net_sock_t listen_fd;
-    net_fanout_t rf;
-    net_fanout_t audio;
+    net_fanout_t *rf;
+    net_fanout_t *audio;
     /* GDH capture boundaries: the last capture this server ended, and whether
      * it lost source data (published before its streams reach EOF, so a
      * client's /stats check sees it). loss_mark: main thread only. */
@@ -313,11 +332,22 @@ typedef struct {
     /* Ingest control (main thread starts/stops; pump threads run). */
     atomic_bool ingest_want;        /* worker sets when peer is connected */
     atomic_bool rf_stream_ended;    /* RF pump waits for main-thread recording handoff */
-    atomic_bool rf_capture_ended_clean; /* GDH: that end was the server's capture end, not a loss */
     atomic_uint_fast64_t source_boundary;  /* RF and baseband socket generation. */
     net_mutex_t stream_mtx;                /* Serialize packet publication and revocation. */
     uint64_t rf_capture_id;                 /* Protected by stream_mtx. */
     atomic_bool audio_stream_live;          /* Fresh PCM from the active RF generation. */
+    /* Slow stream (a server with the disk spool, see client_pump_thread). */
+    uint64_t rf_stream_id;                  /* Protected by stream_mtx; pairs /baseband with /rf. */
+    net_cond_t stream_cond;                 /* With stream_mtx: rf_ring_pos moved. */
+    uint64_t rf_ring_pos;                   /* Protected by stream_mtx: bytes of the capture the RF pump has put into its ring. */
+    uint64_t audio_rx_stamp;                /* Protected by stream_mtx: RF position of the newest audio record that has arrived. */
+    bool audio_rx_live;                     /* Protected by stream_mtx: audio records of the current RF stream are arriving. */
+    atomic_bool rf_stream_clean;            /* RF ended at a capture boundary, every byte arrived. */
+    atomic_bool audio_stream_ended;         /* The same for /baseband. */
+    atomic_uint_fast64_t rf_pos_capture_id; /* Capture the RF pump is in; 0: none, or an older server. */
+    atomic_uint_fast64_t rf_pos_bytes;      /* Bytes of that capture up to what has arrived. */
+    uint64_t clean_end_since_ms;            /* Main thread: waiting for the audio tail since. */
+    bool clean_end_revoked;                 /* Main thread: streams revoked after the clean end. */
     atomic_bool ingest_active;      /* main thread sets when ingest running */
     thrd_t rf_pump_thread;
     thrd_t audio_pump_thread;
@@ -413,8 +443,14 @@ static void server_write_tap(void *ctx, buffer_id_t id, const void *data, size_t
     atomic_fetch_add(&s_tap_inflight, 1);
     net_server_t *srv = atomic_load(&s_tap_server);
     if (srv) {
-        if (id == BUF_CAPTURE_RF) net_fanout_push(&srv->rf, data, bytes);
-        else if (id == BUF_CAPTURE_AUDIO) net_fanout_push(&srv->audio, data, bytes);
+        if (id == BUF_CAPTURE_RF) {
+            net_fanout_push(srv->rf, data, bytes);
+        } else if (id == BUF_CAPTURE_AUDIO) {
+            /* Stamped with the RF position at this commit (upstream v1.2.9's
+             * pacing): the audio of a late RF stream is held back with it.
+             * Every backend commits a frame's RF before its audio. */
+            net_fanout_push_stamped(srv->audio, data, bytes, net_fanout_write_pos(srv->rf));
+        }
     }
     atomic_fetch_sub(&s_tap_inflight, 1);
 }
@@ -745,6 +781,36 @@ void gui_net_set_status(gui_app_t *app, const char *msg) {
     snprintf(app->net_status, sizeof(app->net_status), "%s", msg);
 }
 
+/* "512 MiB" / "12.4 GiB" */
+static const char *net_format_bytes(char *out, size_t cap, uint64_t bytes) {
+    const double gib = (double)bytes / (1024.0 * 1024.0 * 1024.0);
+    if (gib >= 1.0) snprintf(out, cap, "%.1f GiB", gib);
+    else snprintf(out, cap, "%u MiB", (unsigned)(bytes / (1024u * 1024u)));
+    return out;
+}
+
+/* "42 s" / "1 min 18 s" / "1 h 05 min" */
+static const char *net_format_span(char *out, size_t cap, uint64_t seconds) {
+    if (seconds >= 3600) {
+        snprintf(out, cap, "%llu h %02u min", (unsigned long long)(seconds / 3600),
+                 (unsigned)(seconds % 3600 / 60));
+    } else if (seconds >= 60) {
+        snprintf(out, cap, "%u min %02u s", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
+    } else {
+        snprintf(out, cap, "%u s", (unsigned)seconds);
+    }
+    return out;
+}
+
+static bool net_drop_is_spool(int reason) {
+    return reason == NET_FANOUT_DROP_SPOOL_SLOW || reason == NET_FANOUT_DROP_SPOOL_FULL ||
+           reason == NET_FANOUT_DROP_SPOOL_ERROR;
+}
+
+/* A late client below this is an ordinary queue, not worth a status line. */
+#define NET_SLOW_STREAM_SHOWN_BYTES GUI_NET_RF_QUEUE_LIMIT_BYTES
+#define NET_DRAIN_SHOWN_BYTES ((uint64_t)16 * 1024 * 1024)
+
 void gui_net_status_string(const gui_app_t *app, char *buf, size_t len) {
     if (!buf || len == 0) return;
     if (atomic_load(&s_transition_running)) {
@@ -759,7 +825,30 @@ void gui_net_status_string(const gui_app_t *app, char *buf, size_t len) {
             size_t au_q = atomic_load(&s_server->app->net_audio_server_queue_bytes);
             unsigned rf_pct = gui_net_queue_percent(rf_q, GUI_NET_RF_QUEUE_LIMIT_BYTES);
             unsigned au_pct = gui_net_queue_percent(au_q, GUI_NET_AUDIO_QUEUE_LIMIT_BYTES);
-            if (rf_drops || au_drops) {
+            /* Slow stream: a late client's backlog, held in memory and in
+             * the spool files (wording signed off by harrypm, 2026-12-06). */
+            uint64_t late = atomic_load(&s_server->app->net_rf_server_backlog_bytes);
+            uint64_t spooled = atomic_load(&s_server->app->net_rf_server_spool_bytes);
+            int spool_fault = atomic_load(&s_server->app->net_rf_server_spool_fault);
+            int last_drop = atomic_load(&s_server->app->net_rf_server_last_drop);
+            char late_text[24], spooled_text[24];
+            if (rf_drops && net_drop_is_spool(last_drop)) {
+                snprintf(buf, len,
+                    "RF slow stream stopped (%s): dropped RF:%llu Audio:%llu",
+                    net_fanout_drop_text((net_fanout_drop_t)last_drop),
+                    (unsigned long long)rf_drops, (unsigned long long)au_drops);
+            } else if (!rf_drops && !au_drops && spool_fault != NET_FANOUT_DROP_NONE && late) {
+                snprintf(buf, len,
+                    "RF slow stream at risk (%s): client %s behind",
+                    net_fanout_drop_text((net_fanout_drop_t)spool_fault),
+                    net_format_bytes(late_text, sizeof(late_text), late));
+            } else if (!rf_drops && !au_drops && late >= NET_SLOW_STREAM_SHOWN_BYTES) {
+                snprintf(buf, len,
+                    "Listening :%u; RF slow stream: client %s behind; spool %s on disk; drops 0",
+                    (unsigned)s_server->port,
+                    net_format_bytes(late_text, sizeof(late_text), late),
+                    net_format_bytes(spooled_text, sizeof(spooled_text), spooled));
+            } else if (rf_drops || au_drops) {
                 snprintf(buf, len,
                     "RF/Audio throughput insufficient: dropped RF:%llu Audio:%llu; "
                     "network queue RF:%u%%/256MiB Audio:%u%%/64MiB (link or receiver)",
@@ -772,9 +861,13 @@ void gui_net_status_string(const gui_app_t *app, char *buf, size_t len) {
                     "check link/receiver throughput",
                     rf_pct, au_pct);
             } else {
+                /* A client with the spool is not cut at the queue limit, but
+                 * what it has not been sent yet is a queue all the same. */
+                unsigned late_pct = gui_net_queue_percent(
+                    late > SIZE_MAX ? SIZE_MAX : (size_t)late, GUI_NET_RF_QUEUE_LIMIT_BYTES);
                 snprintf(buf, len,
                     "Listening :%u; network queues RF:%u%%/256MiB Audio:%u%%/64MiB; drops 0",
-                    (unsigned)s_server->port, rf_pct, au_pct);
+                    (unsigned)s_server->port, rf_pct > late_pct ? rf_pct : late_pct, au_pct);
             }
         } else {
             snprintf(buf, len, "Server failed to listen on :%u", (unsigned)s_server->port);
@@ -813,7 +906,52 @@ void gui_net_status_string(const gui_app_t *app, char *buf, size_t len) {
             uint_fast64_t server_rf_drops = atomic_load(&app->net_rf_server_stream_drops);
             size_t server_rf_queue = atomic_load(&app->net_rf_server_queue_bytes);
             unsigned rf_pct = gui_net_queue_percent(server_rf_queue, GUI_NET_RF_QUEUE_LIMIT_BYTES);
-            if (server_rf_drops) {
+            /* Slow stream: this client's RF is behind the server's capture
+             * (wording signed off by harrypm, 2026-12-06). */
+            uint64_t behind = atomic_load(&app->net_rf_client_behind_bytes);
+            uint64_t rate = atomic_load(&app->net_rf_client_rate_bytes);
+            bool draining = atomic_load(&app->net_rf_client_draining);
+            int spool_fault = atomic_load(&app->net_rf_server_spool_fault);
+            int last_drop = atomic_load(&app->net_rf_server_last_drop);
+            int peer_rate = atomic_load(&s_client->peer_sample_rate);
+            char behind_text[24], span_text[32];
+            if (server_rf_drops && net_drop_is_spool(last_drop)) {
+                snprintf(buf, len,
+                    "SERVER RF SPOOL: %s; stream dropped, drops:%llu; local RF interruptions:%llu",
+                    net_fanout_drop_text((net_fanout_drop_t)last_drop),
+                    (unsigned long long)server_rf_drops,
+                    (unsigned long long)rf_interruptions);
+            } else if (!server_rf_drops && draining && behind >= NET_DRAIN_SHOWN_BYTES) {
+                net_format_bytes(behind_text, sizeof(behind_text), behind);
+                /* The server may be capturing again already: this client
+                 * joins that capture only when the previous one is in. */
+                const bool next_running = atomic_load(&s_client->peer_state) >= 1;
+                const char *what = next_running ? "Still receiving the previous capture"
+                                                : "Server stopped; receiving the rest";
+                const char *note = next_running ? "; the start of the new one will be missing here"
+                                                : "";
+                if (rate) {
+                    snprintf(buf, len, "%s: %s left, about %s%s", what, behind_text,
+                             net_format_span(span_text, sizeof(span_text),
+                                             (behind + rate - 1) / rate), note);
+                } else {
+                    snprintf(buf, len, "%s: %s left%s", what, behind_text, note);
+                }
+            } else if (!server_rf_drops && behind >= NET_SLOW_STREAM_SHOWN_BYTES) {
+                net_format_bytes(behind_text, sizeof(behind_text), behind);
+                /* RF words are 4 bytes a sample pair: bytes -> capture time. */
+                if (peer_rate > 0)
+                    net_format_span(span_text, sizeof(span_text), behind / 4u / (uint64_t)peer_rate);
+                else
+                    snprintf(span_text, sizeof(span_text), "?");
+                if (spool_fault != NET_FANOUT_DROP_NONE) {
+                    snprintf(buf, len, "RF SLOW STREAM AT RISK: server %s; %s behind",
+                             net_fanout_drop_text((net_fanout_drop_t)spool_fault), behind_text);
+                } else {
+                    snprintf(buf, len, "Connected to %s:%u; RF slow stream: %s (%s) behind",
+                             s_client->host, (unsigned)s_client->port, behind_text, span_text);
+                }
+            } else if (server_rf_drops) {
                 snprintf(buf, len,
                     "SERVER RF OVERFLOW: insufficient stream throughput (link/receiver); "
                     "drops:%llu, queue:%u%%/256MiB; local RF interruptions:%llu",
@@ -872,6 +1010,229 @@ void gui_net_status_string(const gui_app_t *app, char *buf, size_t len) {
         return;
     }
     snprintf(buf, len, "Local (no network)");
+}
+
+/* -------------------------------------------------------------------------
+ * Server: slow stream. A client on a link slower than the capture gets the
+ * whole RF stream late: what it has not been sent yet goes to spool files
+ * on the server (gui_net_fanout.c), and its audio is held back with it.
+ *
+ * Overrides, all optional:
+ *   MISRC_NET_SPOOL_DIR           folder for the spool files; empty = no spool
+ *   MISRC_NET_SPOOL_MAX_GB        size cap of the spool (default: none)
+ *   MISRC_NET_SPOOL_KEEP_FREE_GB  free space left on that disk (default 5)
+ *   MISRC_NET_RF_LIMIT_MBIT       ceiling for one RF stream, in Mbit/s
+ * ------------------------------------------------------------------------- */
+
+#define NET_GIB ((uint64_t)1024 * 1024 * 1024)
+#define NET_SPOOL_KEEP_FREE_DEFAULT_GB 5u
+#define NET_AUDIO_SPOOL_SEGMENT_BYTES ((size_t)16 * 1024 * 1024)
+/* A stream that takes no byte for this long is cut: the peer is gone. A late
+ * stream may pause for longer, its data is safe in the spool meanwhile. */
+#define NET_STREAM_STALL_MS       5000
+#define NET_STREAM_LATE_STALL_MS  30000
+#define NET_RF_SEND_BYTES    ((size_t)1024 * 1024)
+#define NET_AUDIO_SEND_BYTES ((size_t)64 * 1024)
+
+/* Paced audio ("/baseband?rf=<stream id>") goes out as records, so that the
+ * client can put every block into its ring right behind the RF it belongs
+ * to, whatever the link does to the two streams:
+ *   8 bytes  RF byte position within the capture the block was made at
+ *   4 bytes  payload length, 1 .. NET_AUDIO_SEND_BYTES
+ *   payload  raw audio
+ * Both numbers are little endian. Records leave up to the lead (in RF bytes)
+ * ahead of the RF stream; the client holds each one until that RF is in. */
+#define NET_AUDIO_RECORD_HEADER   ((size_t)12)
+#define NET_AUDIO_RECORD_GATHER   ((size_t)16 * 1024 + NET_AUDIO_RECORD_HEADER)
+#define NET_AUDIO_PACE_LEAD_BYTES ((uint64_t)16 * 1024 * 1024)
+/* The client does not read paced audio while its RF is on the way, so that
+ * stream may stand still for longer than the RF stream itself. */
+#define NET_STREAM_HELD_EXTRA_MS  15000
+
+static void net_put_le(uint8_t *p, uint64_t value, size_t bytes) {
+    for (size_t i = 0; i < bytes; i++) p[i] = (uint8_t)(value >> (8 * i));
+}
+
+static uint64_t net_get_le(const uint8_t *p, size_t bytes) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < bytes; i++) value |= (uint64_t)p[i] << (8 * i);
+    return value;
+}
+
+/* A whole number from the environment; def when unset or not a number. */
+static uint64_t net_env_u64(const char *name, uint64_t def) {
+    char *value = file_getenv_utf8(name);
+    if (!value) return def;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long parsed = strtoull(value, &end, 10);
+    bool ok = value[0] && end && *end == '\0' && errno == 0;
+    free(value);
+    return ok ? (uint64_t)parsed : def;
+}
+
+#ifndef __ANDROID__
+/* mkdir -p. True when the folder exists afterwards. */
+static bool net_make_dirs(const char *path) {
+    char partial[FILE_PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(partial)) return false;
+    memcpy(partial, path, len + 1);
+    for (size_t i = 1; i <= len; i++) {
+#ifdef _WIN32
+        bool separator = partial[i] == '/' || partial[i] == '\\';
+#else
+        bool separator = partial[i] == '/';
+#endif
+        if (partial[i] != '\0' && !separator) continue;
+        char keep = partial[i];
+        partial[i] = '\0';
+        if (!file_path_info_utf8(partial, NULL, NULL)) (void)file_mkdir_utf8(partial, 0700);
+        partial[i] = keep;
+    }
+    bool is_dir = false;
+    return file_path_info_utf8(path, NULL, &is_dir) && is_dir;
+}
+#endif
+
+/* The spool folder, created if needed. False: no spool, and every client
+ * gets the fixed memory queue as before. */
+static bool net_spool_dir(char *dir, size_t cap) {
+#ifdef __ANDROID__
+    (void)dir; (void)cap;
+    return false;
+#else
+    int n = -1;
+    char *chosen = file_getenv_utf8("MISRC_NET_SPOOL_DIR");
+    if (chosen) {
+        if (chosen[0]) n = snprintf(dir, cap, "%s", chosen);
+        free(chosen);
+        if (n < 0) return false;  /* set and empty: the spool is off */
+    } else {
+#ifdef _WIN32
+        static const char *const bases[] = { "LOCALAPPDATA", "USERPROFILE", "TEMP" };
+        static const char *const tails[] = { "\\MISRC\\net-spool",
+                                             "\\AppData\\Local\\MISRC\\net-spool",
+                                             "\\MISRC\\net-spool" };
+        for (unsigned i = 0; i < 3 && n < 0; i++) {
+            char *base = file_getenv_utf8(bases[i]);
+            if (base && base[0]) n = snprintf(dir, cap, "%s%s", base, tails[i]);
+            free(base);
+        }
+#else
+        const char *base = getenv("XDG_CACHE_HOME");
+        if (base && base[0] == '/') {
+            n = snprintf(dir, cap, "%s/MISRC/net-spool", base);
+        } else {
+            base = getenv("HOME");
+            if (base && base[0]) n = snprintf(dir, cap, "%s/.cache/MISRC/net-spool", base);
+        }
+#endif
+    }
+    if (n < 0 || (size_t)n >= cap) return false;
+    if (!net_make_dirs(dir)) {
+        fprintf(stderr, "[NET] server: spool folder %s cannot be created; slow stream off\n", dir);
+        return false;
+    }
+    return true;
+#endif
+}
+
+/* Fanout telemetry -> app atomics, so the UI reads them without touching
+ * the short-lived server objects. Called with the fanout locked. */
+static void server_rf_stats(void *user, const net_fanout_stats_t *st) {
+    gui_app_t *app = (gui_app_t *)user;
+    atomic_store(&app->net_rf_server_queue_bytes,
+                 st->queue_bytes > SIZE_MAX ? SIZE_MAX : (size_t)st->queue_bytes);
+    atomic_store(&app->net_rf_server_stream_drops, st->stream_drops);
+    atomic_store(&app->net_rf_server_backlog_bytes, st->backlog_bytes);
+    atomic_store(&app->net_rf_server_spool_bytes, st->spool_bytes);
+    atomic_store(&app->net_rf_server_spool_fault, (int)st->spool_fault);
+    atomic_store(&app->net_rf_server_last_drop, (int)st->last_drop);
+}
+
+static void server_audio_stats(void *user, const net_fanout_stats_t *st) {
+    gui_app_t *app = (gui_app_t *)user;
+    atomic_store(&app->net_audio_server_queue_bytes,
+                 st->queue_bytes > SIZE_MAX ? SIZE_MAX : (size_t)st->queue_bytes);
+    atomic_store(&app->net_audio_server_stream_drops, st->stream_drops);
+}
+
+/* Send all of it on a non-blocking socket. Fails when the peer closed or the
+ * server stops (-1), or when the peer takes no byte for stall_ms
+ * (NET_SEND_STALLED). */
+#define NET_SEND_STALLED (-2)
+static int net_send_stream(net_sock_t fd, const uint8_t *p, size_t len, int stall_ms,
+                           atomic_bool *stop) {
+    uint64_t last_progress = get_time_ms();
+    while (len > 0) {
+#ifdef _WIN32
+        int n = send(fd, (const char *)p, len > (size_t)INT32_MAX ? INT32_MAX : (int)len, 0);
+        bool retry = n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK;
+        if (n == SOCKET_ERROR && !retry) return -1;
+#else
+        ssize_t n = send(fd, p, len, 0);
+        bool retry = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
+        if (n < 0 && !retry) return -1;
+#endif
+        if (!retry && n > 0) {
+            p += n;
+            len -= (size_t)n;
+            last_progress = get_time_ms();
+            continue;
+        }
+        if (atomic_load(stop)) return -1;
+        if (get_time_ms() - last_progress > (uint64_t)stall_ms) return NET_SEND_STALLED;
+        fd_set wset;
+        FD_ZERO(&wset);
+        FD_SET(fd, &wset);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+        (void)select((int)fd + 1, NULL, &wset, NULL, &tv);
+    }
+    return 0;
+}
+
+/* Optional ceiling for one RF stream (MISRC_NET_RF_LIMIT_MBIT). */
+typedef struct {
+    uint64_t bytes_per_s;  /* 0: no ceiling */
+    uint64_t start_ms;
+    uint64_t sent;
+} net_rate_cap_t;
+
+static void net_rate_cap_wait(net_rate_cap_t *cap, size_t just_sent, atomic_bool *stop) {
+    if (!cap->bytes_per_s) return;
+    cap->sent += just_sent;
+    for (;;) {
+        uint64_t due_ms = cap->sent * 1000u / cap->bytes_per_s;
+        uint64_t elapsed = get_time_ms() - cap->start_ms;
+        if (elapsed >= due_ms) {
+            /* An idle stretch must not turn into a burst afterwards. */
+            if (elapsed > due_ms + 200) cap->start_ms += elapsed - due_ms - 200;
+            return;
+        }
+        if (atomic_load(stop)) return;
+        uint64_t wait = due_ms - elapsed;
+        thrd_sleep_ms(wait > 50 ? 50 : (int)wait);
+    }
+}
+
+/* True when the peer closed or reset the connection (nothing to read is
+ * not an error: these streams only ever carry data one way). */
+static bool net_peer_closed(net_sock_t fd) {
+    fd_set rset;
+    FD_ZERO(&rset);
+    FD_SET(fd, &rset);
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+    int ready = select((int)fd + 1, &rset, NULL, NULL, &tv);
+    if (ready <= 0 || !FD_ISSET(fd, &rset)) return false;
+    char probe[1];
+#ifdef _WIN32
+    int n = recv(fd, probe, 1, 0);
+    return n == 0 || (n == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK);
+#else
+    ssize_t n = recv(fd, probe, 1, MSG_PEEK);
+    return n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK);
+#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -982,18 +1343,18 @@ static void server_build_stats(net_server_t *srv, gui_app_t *app, char *buf, siz
     disk_free = srv->published_disk_free;
     net_mutex_unlock(&srv->pub_mtx);
 
-    /* Upstream v1.2.7's fanout telemetry: bytes held in each queue right now
-     * and the lifetime count of subscriber drop events (the fork's fanout
-     * drops the oldest data for a slow reader instead of disconnecting it). */
     /* GDH capture boundaries: id first, then its verdict (written in the
      * opposite order by gui_net_end_capture). */
     uint64_t ended_id = (uint64_t)atomic_load(&srv->ended_capture_id);
     bool ended_lost = atomic_load(&srv->ended_capture_lost);
-    size_t rf_queue = 0, audio_queue = 0;
-    net_fanout_stats(&srv->rf, NULL, &rf_queue, NULL);
-    net_fanout_stats(&srv->audio, NULL, &audio_queue, NULL);
-    atomic_store(&app->net_rf_server_queue_bytes, rf_queue);
-    atomic_store(&app->net_audio_server_queue_bytes, audio_queue);
+    /* Byte counts per capture: a client compares them with what it received
+     * to tell a complete stream from a cut one, and to show how far behind
+     * a late stream is. */
+    net_fanout_stats_t rf, audio;
+    net_fanout_get_stats(srv->rf, &rf);
+    net_fanout_get_stats(srv->audio, &audio);
+    size_t rf_queue = atomic_load(&app->net_rf_server_queue_bytes);
+    size_t audio_queue = atomic_load(&app->net_audio_server_queue_bytes);
 
     snprintf(buf, len,
         "{\"state\":%d,\"sample_rate\":%u,\"total_samples\":%llu,"
@@ -1008,7 +1369,13 @@ static void server_build_stats(net_server_t *srv, gui_app_t *app, char *buf, siz
         "\"rf_fanout_queue_bytes\":%zu,\"audio_fanout_queue_bytes\":%zu,"
         "\"rf_fanout_stream_drops\":%llu,\"audio_fanout_stream_drops\":%llu,"
         "\"capture_boundaries\":true,\"capture_id\":%" PRIu64 ","
-        "\"ended_capture_id\":%" PRIu64 ",\"ended_capture_lost\":%s}",
+        "\"ended_capture_id\":%" PRIu64 ",\"ended_capture_lost\":%s,"
+        "\"rf_spool\":%s,"
+        "\"rf_capture_id\":%llu,\"rf_capture_bytes\":%llu,"
+        "\"rf_ended_capture_id\":%llu,\"rf_ended_capture_bytes\":%llu,"
+        "\"audio_ended_capture_id\":%llu,\"audio_ended_capture_bytes\":%llu,"
+        "\"rf_fanout_backlog_bytes\":%llu,\"rf_fanout_spool_bytes\":%llu,"
+        "\"rf_fanout_spool_fault\":%d,\"rf_fanout_last_drop\":%d}",
         state, (unsigned)sr, (unsigned long long)total,
         (unsigned)frames, (unsigned)errors, sel,
         dcount, dname, dtype, audio_frame, has_b ? "true" : "false",
@@ -1021,7 +1388,14 @@ static void server_build_stats(net_server_t *srv, gui_app_t *app, char *buf, siz
         rf_queue, audio_queue,
         (unsigned long long)atomic_load(&app->net_rf_server_stream_drops),
         (unsigned long long)atomic_load(&app->net_audio_server_stream_drops),
-        net_fanout_capture_id(&srv->rf), ended_id, ended_lost ? "true" : "false");
+        (uint64_t)rf.capture_id, ended_id, ended_lost ? "true" : "false",
+        net_fanout_spool_enabled(srv->rf) ? "true" : "false",
+        (unsigned long long)rf.capture_id, (unsigned long long)rf.capture_bytes,
+        (unsigned long long)rf.ended_capture_id, (unsigned long long)rf.ended_capture_bytes,
+        (unsigned long long)audio.ended_capture_id,
+        (unsigned long long)audio.ended_capture_bytes,
+        (unsigned long long)rf.backlog_bytes, (unsigned long long)rf.spool_bytes,
+        (int)rf.spool_fault, (int)rf.last_drop);
 }
 
 static const char *http_reason(int status) {
@@ -1227,6 +1601,18 @@ static int server_parse_arg(const char *uri_after_path, const char *key, int def
     return atoi(p);
 }
 
+/* An unsigned 64-bit query arg ("?rf=123"); 0 when absent. */
+static uint64_t server_parse_u64(const char *query, const char *key) {
+    size_t klen = strlen(key);
+    for (const char *p = query; p && *p; ) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=')
+            return (uint64_t)strtoull(p + klen + 1, NULL, 10);
+        p = strchr(p, '&');
+        if (p) p++;
+    }
+    return 0;
+}
+
 /* Split URI into path + query (in-place in a local copy). */
 static void server_handle_request(net_server_t *srv, net_sock_t fd, const char *method, char *uri) {
     gui_app_t *app = srv->app;
@@ -1249,7 +1635,7 @@ static void server_handle_request(net_server_t *srv, net_sock_t fd, const char *
         return;
     }
     if (strcmp(uri, "/stats") == 0) {
-        char json[4096];
+        char json[8192];   /* the fork's relay fields + status and prompt text (up to ~1.7 KiB escaped) */
         server_build_stats(srv, app, json, sizeof(json));
         char hdr[160];
         snprintf(hdr, sizeof(hdr),
@@ -1368,78 +1754,114 @@ static void server_handle_request(net_server_t *srv, net_sock_t fd, const char *
         return;
     }
     if (strcmp(uri, "/rf") == 0 || strcmp(uri, "/baseband") == 0) {
-        bool is_rf = (uri[1] == 'r');
-        net_fanout_t *f = is_rf ? &srv->rf : &srv->audio;
+        const bool is_rf = uri[1] == 'r';
+        net_fanout_t *f = is_rf ? srv->rf : srv->audio;
         atomic_int *ctr = is_rf ? &srv->rf_clients : &srv->audio_clients;
-        /* Subscribe before the header so the id names exactly the capture
-         * this stream carries; the stream ends (EOF) when that capture does. */
-        net_fanout_sub_t sub;
-        uint64_t capture_id = net_fanout_subscribe(f, &sub);
-        if (!capture_id) return;           /* server stopping */
-        char header[160];
+        net_fanout_sub_options_t options = {0};
+        uint64_t rf_base = 0;
+        if (is_rf) {
+            /* "/rf?spool=1": this client takes the stream late if its link
+             * is slower than the capture. Others keep the memory queue. */
+            options.allow_spool = server_parse_arg(query, "spool", 0) == 1;
+        } else {
+            /* "/baseband?rf=<stream id>": audio for that RF stream, sent
+             * only as far as the RF has gone out (plus the lead), so both
+             * are equally late; as records, see NET_AUDIO_RECORD_HEADER. */
+            uint64_t rf_stream = server_parse_u64(query, "rf");
+            if (rf_stream) {
+                options.pace = net_fanout_pace_acquire(srv->rf, rf_stream);
+                if (!options.pace) {
+                    net_send_str(fd, "HTTP/1.0 409 Conflict\r\nContent-Type: text/plain\r\n\r\n"
+                                     "RF stream not found\r\n");
+                    return;
+                }
+                options.allow_spool = true;
+                options.pace_lead = NET_AUDIO_PACE_LEAD_BYTES;
+                rf_base = net_fanout_pace_base(options.pace);
+            }
+        }
+        const bool paced = options.pace != NULL;
+        net_fanout_sub_info_t info = {0};
+        net_fanout_sub_t *sub = net_fanout_subscribe(f, &options, &info);
+        net_fanout_pace_release(options.pace);
+        if (!sub) return;
+        const bool late = options.allow_spool && net_fanout_spool_enabled(f);
+        char header[320];
         snprintf(header, sizeof(header),
                  "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
-                 "X-MISRC-Capture-Id: %" PRIu64 "\r\n\r\n", capture_id);
-        if (net_send_str(fd, header) != 0) {
-            net_fanout_unsubscribe(&sub);
+                 "X-MISRC-Capture-Id: %" PRIu64 "\r\n"
+                 "X-MISRC-Stream-Offset: %" PRIu64 "\r\n"
+                 "X-MISRC-Stream-Id: %" PRIu64 "\r\n"
+                 "%s%s\r\n",
+                 info.capture_id, info.stream_offset, info.stream_id,
+                 late ? "X-MISRC-Spool: 1\r\n" : "",
+                 paced ? "X-MISRC-Paced: 1\r\n" : "");
+        const size_t cap = is_rf ? NET_RF_SEND_BYTES : NET_AUDIO_SEND_BYTES;
+        uint8_t *buf = (uint8_t *)malloc(cap);
+        if (!buf || net_send_str(fd, header) != 0) {
+            net_fanout_unsubscribe(sub);
+            free(buf);
             return;
         }
         atomic_fetch_add(ctr, 1);
-        uint8_t buf[64 * 1024];
-        uint64_t dropped_seen = 0;
-        for (;;) {
-            int n = net_fanout_read(&sub, buf, sizeof(buf), 1000);
-            /* One drop event each time this reader fell behind and the queue
-             * trimmed past it (upstream's /stats stream_drops counters). */
-            uint64_t dropped_now = 0;
-            net_fanout_sub_stats(&sub, NULL, &dropped_now, NULL);
-            if (dropped_now > dropped_seen) {
-                dropped_seen = dropped_now;
-                atomic_fetch_add(is_rf ? &app->net_rf_server_stream_drops
-                                       : &app->net_audio_server_stream_drops, 1);
-            }
-            /* EOF: this stream's capture ended (the client reconnects for
-             * the next one) or the fanout shut down (server stopping). */
-            if (n < 0) break;
-            if (n == 0) {
-                /* Nothing captured for 1 s (server idle). Stop with the server. */
-                if (atomic_load(&srv->stop_flag)) break;
-                /* Otherwise probe the socket so a disconnected client
-                 * is detected even when the server has no data to push
-                 * (standby/idle feed). select() for read-ready: if the peer
-                 * closed, recv would return 0 (read-ready, no data); if the
-                 * socket is still open and idle, select times out (not
-                 * read-ready). Without this the /rf thread lingered forever
-                 * holding the subscription until a hard app close. */
-                fd_set rset;
-                FD_ZERO(&rset);
-                FD_SET(fd, &rset);
-                struct timeval tv;
-                tv.tv_sec = 0;
-                tv.tv_usec = 0;
-                int sr = select((int)fd + 1, &rset, NULL, NULL, &tv);
-                if (sr > 0 && FD_ISSET(fd, &rset)) {
-                    char probe[1];
-#ifdef _WIN32
-                    int pn = recv(fd, probe, 1, 0 /* normal */);
-                    if (pn == 0 || pn == SOCKET_ERROR) break;
-#else
-                    ssize_t pn = recv(fd, probe, 1, MSG_PEEK);
-                    if (pn == 0 || (pn < 0 && errno != EINTR)) break;
-#endif
-                }
-                continue;
-            }
-            if (net_send_all(fd, buf, (size_t)n) != 0) break;   /* client went away */
+        net_rate_cap_t rate = {0};
+        if (is_rf) {
+            rate.bytes_per_s = net_env_u64("MISRC_NET_RF_LIMIT_MBIT", 0) * 125000u;
+            rate.start_ms = get_time_ms();
         }
-        uint64_t delivered = 0, dropped = 0;
-        net_fanout_sub_stats(&sub, &delivered, &dropped, NULL);
-        bool capture_ended = net_fanout_sub_ended(&sub);
-        net_fanout_unsubscribe(&sub);
+        const int stall_ms = (late ? NET_STREAM_LATE_STALL_MS : NET_STREAM_STALL_MS) +
+                             (paced ? NET_STREAM_HELD_EXTRA_MS : 0);
+        (void)net_set_nonblocking(fd);
+        if (!is_rf) net_set_nodelay(fd);
+        size_t have = 0;  /* paced: records gathered for one send */
+        int sent = 0;
+        for (;;) {
+            ssize_t n;
+            if (paced) {
+                /* The first record is waited for; whatever else is ready
+                 * goes out with it. */
+                uint64_t stamp = 0;
+                n = net_fanout_read_block(sub, buf + have + NET_AUDIO_RECORD_HEADER,
+                                          cap - have - NET_AUDIO_RECORD_HEADER,
+                                          have ? 0 : 1000, &stamp);
+                if (n > 0) {
+                    net_put_le(buf + have, stamp > rf_base ? stamp - rf_base : 0, 8);
+                    net_put_le(buf + have + 8, (uint64_t)n, 4);
+                    have += NET_AUDIO_RECORD_HEADER + (size_t)n;
+                    if (cap - have >= NET_AUDIO_RECORD_GATHER) continue;
+                }
+                if (have) {
+                    sent = net_send_stream(fd, buf, have, stall_ms, &srv->stop_flag);
+                    if (sent != 0) break;
+                    have = 0;
+                    if (n >= 0) continue;
+                }
+            } else {
+                n = net_fanout_read(sub, buf, cap, 1000);
+                if (n > 0) {
+                    sent = net_send_stream(fd, buf, (size_t)n, stall_ms, &srv->stop_flag);
+                    if (sent != 0) break;
+                    net_rate_cap_wait(&rate, (size_t)n, &srv->stop_flag);
+                    continue;
+                }
+            }
+            if (n < 0) break;
+            /* No data for 1s; probe the socket so a disconnected client
+             * is detected even when the server has no data to push
+             * (standby/idle feed). Without this the /rf thread lingered
+             * forever holding the subscription until a hard app close. */
+            if (net_peer_closed(fd)) break;
+        }
+        if (sent == NET_SEND_STALLED) {
+            /* What this client has not been sent yet is given up with the stream. */
+            fprintf(stderr, "[NET] server: %s client took no data for %d s; stream closed\n",
+                    uri, stall_ms / 1000);
+        }
+        net_fanout_unsubscribe(sub);
+        free(buf);
         atomic_fetch_sub(ctr, 1);
-        fprintf(stderr, "[NET] %s client done (capture %" PRIu64 "%s): sent %llu bytes, dropped %llu\n",
-                uri, capture_id, capture_ended ? " ended" : "",
-                (unsigned long long)delivered, (unsigned long long)dropped);
+        fprintf(stderr, "[NET] %s client done (capture %" PRIu64 ", stream %" PRIu64 ")\n",
+                uri, info.capture_id, info.stream_id);
         return;
     }
     net_send_str(fd, "HTTP/1.0 404 Not Found\r\n\r\n");
@@ -1579,6 +2001,19 @@ static int server_beacon_thread(void *arg) {
     return 0;
 }
 
+/* Before any thread uses it. */
+static void server_free(net_server_t *srv) {
+    net_fanout_destroy(srv->rf);
+    net_fanout_destroy(srv->audio);
+    /* GDH: the /set queue and the published snapshot (server_start inits
+     * them before anything can fail). */
+    net_mutex_destroy(&srv->clients_mtx);
+    net_cond_destroy(&srv->set_cv);
+    net_mutex_destroy(&srv->set_mtx);
+    net_mutex_destroy(&srv->pub_mtx);
+    free(srv);
+}
+
 static int server_start(gui_app_t *app, uint16_t port) {
     if (s_server) return 0;
     net_server_t *srv = (net_server_t *)calloc(1, sizeof(*srv));
@@ -1596,11 +2031,6 @@ static int server_start(gui_app_t *app, uint16_t port) {
     atomic_store(&app->net_rf_server_queue_bytes, 0);
     atomic_store(&app->net_audio_server_stream_drops, 0);
     atomic_store(&app->net_audio_server_queue_bytes, 0);
-    /* One id for both streams: the client accepts audio only from the
-     * capture its RF stream belongs to. */
-    uint64_t capture_id = net_next_capture_id();
-    net_fanout_init(&srv->rf, 0, capture_id);
-    net_fanout_init(&srv->audio, 0, capture_id);
     atomic_store(&srv->ended_capture_id, 0);
     atomic_store(&srv->ended_capture_lost, false);
     srv->loss_mark = gui_record_source_loss_count();
@@ -1615,11 +2045,43 @@ static int server_start(gui_app_t *app, uint16_t port) {
     srv->set_seq = 0;
     srv->published_once = false;
     srv->published_disk_time = -10.0;
+    atomic_store(&app->net_rf_server_backlog_bytes, 0);
+    atomic_store(&app->net_rf_server_spool_bytes, 0);
+    atomic_store(&app->net_rf_server_spool_fault, 0);
+    atomic_store(&app->net_rf_server_last_drop, 0);
+    char spool_dir[FILE_PATH_MAX];
+    const bool spool = net_spool_dir(spool_dir, sizeof(spool_dir));
+    uint64_t keep_free_gb = net_env_u64("MISRC_NET_SPOOL_KEEP_FREE_GB", NET_SPOOL_KEEP_FREE_DEFAULT_GB);
+    uint64_t max_gb = net_env_u64("MISRC_NET_SPOOL_MAX_GB", 0);
+    if (keep_free_gb > UINT64_MAX / NET_GIB) keep_free_gb = UINT64_MAX / NET_GIB;
+    if (max_gb > UINT64_MAX / NET_GIB) max_gb = UINT64_MAX / NET_GIB;
+    net_fanout_config_t rf_config = {
+        .name = "RF",
+        .capture_id = net_next_capture_id(),
+        .queue_limit_bytes = GUI_NET_RF_QUEUE_LIMIT_BYTES,
+        .spool_dir = spool ? spool_dir : NULL,
+        .spool_max_bytes = max_gb * NET_GIB,
+        .spool_keep_free_bytes = keep_free_gb * NET_GIB,
+        .on_stats = server_rf_stats,
+        .user = app,
+    };
+    net_fanout_config_t audio_config = rf_config;
+    audio_config.name = "Audio";
+    audio_config.queue_limit_bytes = GUI_NET_AUDIO_QUEUE_LIMIT_BYTES;
+    audio_config.spool_segment_bytes = NET_AUDIO_SPOOL_SEGMENT_BYTES;
+    audio_config.on_stats = server_audio_stats;
+    srv->rf = net_fanout_create(&rf_config);
+    srv->audio = net_fanout_create(&audio_config);
+    if (!srv->rf || !srv->audio) {
+        fprintf(stderr, "[NET] server: stream queues could not be created\n");
+        server_free(srv);
+        return -1;
+    }
 
     srv->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (!net_sock_valid(srv->listen_fd)) {
         fprintf(stderr, "[NET] server: socket() failed\n");
-        free(srv);
+        server_free(srv);
         return -1;
     }
     int reuse = 1;
@@ -1632,13 +2094,13 @@ static int server_start(gui_app_t *app, uint16_t port) {
     if (bind(srv->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         fprintf(stderr, "[NET] server: bind(:%u) failed\n", (unsigned)port);
         net_close(srv->listen_fd);
-        free(srv);
+        server_free(srv);
         return -1;
     }
     if (listen(srv->listen_fd, 16) < 0) {
         fprintf(stderr, "[NET] server: listen() failed\n");
         net_close(srv->listen_fd);
-        free(srv);
+        server_free(srv);
         return -1;
     }
     /* Publish before the first request can arrive. The main loop refreshes the
@@ -1648,7 +2110,7 @@ static int server_start(gui_app_t *app, uint16_t port) {
     server_publish(srv, app);
     if (thrd_create(&srv->listen_thread, server_listen_thread, srv) != thrd_success) {
         net_close(srv->listen_fd);
-        free(srv);
+        server_free(srv);
         return -1;
     }
     atomic_store(&srv->running, true);
@@ -1663,6 +2125,12 @@ static int server_start(gui_app_t *app, uint16_t port) {
     server_install_tap(app);
     atomic_store(&s_tap_server, srv);
     fprintf(stderr, "[NET] server listening on :%u\n", (unsigned)port);
+    if (net_fanout_spool_enabled(srv->rf)) {
+        fprintf(stderr, "[NET] server: slow stream spool in %s (keeps %llu GiB free%s)\n",
+                spool_dir, (unsigned long long)keep_free_gb, max_gb ? ", size cap set" : "");
+    } else {
+        fprintf(stderr, "[NET] server: slow stream off (no spool folder)\n");
+    }
     return 0;
 }
 
@@ -1697,8 +2165,8 @@ static void server_stop(net_server_t *srv, bool rebind) {
     /* Wake every /rf + /baseband reader (their reads now return -1) and abort
      * any client blocked in recv()/send() by shutting its socket down. The
      * threads own their sockets and close them on the way out. */
-    net_fanout_shutdown(&srv->rf);
-    net_fanout_shutdown(&srv->audio);
+    net_fanout_shutdown(srv->rf);
+    net_fanout_shutdown(srv->audio);
     net_mutex_lock(&srv->clients_mtx);
     for (net_client_conn_t *conn = srv->clients; conn; conn = conn->next) {
         if (!net_sock_valid(conn->fd)) continue;   /* handed to Local Save */
@@ -1723,17 +2191,11 @@ static void server_stop(net_server_t *srv, bool rebind) {
     while (atomic_load(&s_tap_inflight) > 0) {
         thrd_sleep_ms(1);
     }
-    net_fanout_destroy(&srv->rf);
-    net_fanout_destroy(&srv->audio);
-    net_mutex_destroy(&srv->clients_mtx);
-    net_cond_destroy(&srv->set_cv);
-    net_mutex_destroy(&srv->set_mtx);
-    net_mutex_destroy(&srv->pub_mtx);
     if (srv->app) {
         atomic_store(&srv->app->net_connected, false);
         srv->app->net_state = NULL;
     }
-    free(srv);
+    server_free(srv);   /* fanouts, the fork's mutexes, srv */
     s_server = NULL;
 #ifdef __ANDROID__
     /* No old listener can post after its workers exit. Preserve an accepted
@@ -1756,6 +2218,8 @@ static void server_stop(net_server_t *srv, bool rebind) {
  * SO_SNDTIMEO set so later recv/send calls also cannot hang forever. */
 #define NET_CONNECT_TIMEOUT_MS 300
 #define NET_IO_TIMEOUT_MS      500
+/* After a complete RF stream: how long its last audio may take to arrive. */
+#define NET_CLIENT_AUDIO_TAIL_MS 3000
 
 static net_sock_t client_connect(const char *host, uint16_t port) {
     net_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1942,38 +2406,366 @@ static void client_revoke_streams_locked(net_client_t *cli) {
     atomic_store(&cli->audio_stream_live, false);
     atomic_store(&cli->app->net_rf_client_stream_live, false);
     cli->rf_capture_id = 0;
+    cli->rf_stream_id = 0;
+    cli->audio_rx_live = false;
     atomic_fetch_add(&cli->source_boundary, 1);
+    /* Audio held for RF of the old streams (client_pump_release_record),
+     * RF waiting for their audio (client_rf_audio_gate). */
+    net_cond_broadcast(&cli->stream_cond);
 }
 
-/* GDH (pump thread): did the peer close stream_id's stream because the
- * capture it carried ended cleanly? True only when the peer advertises
- * capture boundaries, the stream had an id, and a fresh /stats says the
- * server has moved on to another capture AND reports stream_id itself as the
- * capture it last ended, without loss (ended_capture_lost false: no source
- * loss and no failure stop on the server). A failed fetch, an old server, an
- * unchanged id or a lost capture is a loss. Upstream's client treats every
- * /rf close as source loss, so a clean server stop would end the client's
- * recording "incomplete" (Reece, 2026-12-02). */
-static bool client_capture_ended_cleanly(net_client_t *cli, uint64_t stream_id) {
-    if (stream_id == 0 || !atomic_load(&cli->peer_capture_boundaries)) return false;
-    char stats[8192];
-    size_t blen = 0;
-    int status = 0;
-    if (client_get(cli->host, cli->port, "/stats", stats, sizeof(stats), &blen, &status) != 0 ||
-        status != 200) {
-        return false;
+/* An unsigned header value ("\r\nName: 123"); false when it is absent. */
+static bool client_header_u64(const char *headers, const char *name, uint64_t *value) {
+    char pat[64];
+    int n = snprintf(pat, sizeof(pat), "\r\n%s: ", name);
+    if (n < 0 || (size_t)n >= sizeof(pat)) return false;
+    const char *p = strstr(headers, pat);
+    if (!p) return false;
+    *value = (uint64_t)strtoull(p + n, NULL, 10);
+    return true;
+}
+
+/* A server with the disk spool holds whatever this client cannot take yet,
+ * so a full ring pauses the socket instead of dropping the block. False:
+ * the stream was stopped or revoked while waiting. */
+static bool client_wait_ring_space(net_client_t *cli, buffer_id_t id, size_t bytes,
+                                   uint_fast64_t boundary) {
+    buffer_manager_t *buffers = &cli->app->buffers;
+    const size_t size = buffers->buffers[id].buffer_size;
+    if (bytes > size) return true;  /* can never fit: the write reports it */
+    while (size - bufmgr_fill_level(buffers, id) < bytes) {
+        if (atomic_load(&cli->pump_stop) ||
+            boundary != atomic_load(&cli->source_boundary)) return false;
+        if (!bufmgr_wait_space(buffers, id, 5)) thrd_sleep_ms(1);
     }
-    uint64_t now_id = json_uint64(stats, "capture_id", 0);
-    uint64_t ended_id = json_uint64(stats, "ended_capture_id", 0);
-    bool ended_lost = json_bool(stats, "ended_capture_lost", true);
-    return now_id != 0 && now_id != stream_id && ended_id == stream_id && !ended_lost;
+    return true;
+}
+
+/* The stream closed. It was complete when the capture it belongs to has
+ * ended on the server and its byte count equals what arrived here; anything
+ * else (a cut stream, a server that is gone, an older server) is a loss. */
+static bool client_stream_complete(net_client_t *cli, bool is_audio, uint64_t capture_id,
+                                   uint64_t end_bytes) {
+    char stats[8192];   /* the fork's /stats carries the record relay and status text */
+    int status = 0;
+    if (!capture_id ||
+        client_get(cli->host, cli->port, "/stats", stats, sizeof(stats), NULL, &status) != 0 ||
+        status != 200) return false;
+    uint64_t ended_id = json_uint64(stats, is_audio ? "audio_ended_capture_id"
+                                                    : "rf_ended_capture_id", 0);
+    uint64_t ended_bytes = json_uint64(stats, is_audio ? "audio_ended_capture_bytes"
+                                                       : "rf_ended_capture_bytes", UINT64_MAX);
+    if (ended_id != capture_id || ended_bytes != end_bytes) return false;
+    /* GDH (Reece, 2026-12-02): every byte arriving is not enough. A capture
+     * the server itself lost (source loss, or a dropout / disk-guard /
+     * device-timeout stop) is "Recording incomplete" here too. A fork server
+     * reports it as ended_capture_lost for ended_capture_id; a server
+     * without the field (upstream) is judged by the byte count alone. */
+    if (json_uint64(stats, "ended_capture_id", 0) == capture_id &&
+        json_bool(stats, "ended_capture_lost", false)) return false;
+    return true;
+}
+
+/* One connected /rf or /baseband stream of a pump. */
+typedef struct {
+    net_pump_ctx_t *pc;
+    uint_fast64_t boundary;
+    uint64_t capture_id;      /* 0: an older server */
+    uint64_t stream_id;
+    uint64_t stream_offset;   /* bytes of the capture before this stream */
+    bool held;                /* the server keeps what this client cannot take yet */
+    size_t frame;
+    uint8_t *inbuf;           /* bytes not in the ring yet */
+    size_t in_cap, in_have;
+    uint64_t published;       /* bytes of this stream that went into the ring */
+    bool audio_gate_off;      /* RF: audio stayed away, not waited for until it is back in front */
+    uint64_t audio_gate_since;  /* RF: held back by audio since (ms); 0: not held back */
+} net_pump_stream_t;
+
+/* RF waits for its audio, as audio waits for its RF
+ * (client_pump_release_record). On a link that keeps up, an audio record can
+ * come in after the RF it belongs to, and the recorder takes its start and
+ * stop points from both rings as they are at that moment. So RF goes into
+ * its ring only as far as audio has arrived for: up to the RF position of
+ * the newest record. Never for long: once audio has held RF back for
+ * NET_RF_AUDIO_WAIT_MS on end (it stopped, or it comes slower than the RF),
+ * RF passes and does not wait again until audio is back in front of it.
+ * Returns the bytes (whole frames) that may go in now; *over when the stream
+ * is not the current one any more or the pump was stopped. */
+#define NET_RF_AUDIO_WAIT_MS 250
+static size_t client_rf_audio_gate(net_pump_stream_t *st, size_t aligned, bool *over) {
+    net_client_t *cli = st->pc->cli;
+    const uint64_t at = st->stream_offset + st->published;
+    size_t allowed = aligned;
+    net_mutex_lock(&cli->stream_mtx);
+    for (;;) {
+        if (atomic_load(&cli->pump_stop) ||
+            st->boundary != atomic_load(&cli->source_boundary)) {
+            *over = true;
+            allowed = 0;
+            break;
+        }
+        /* No records (an older server, a device without audio, the audio
+         * stream not open yet), or audio is in front. */
+        if (!cli->audio_rx_live || cli->audio_rx_stamp >= at + aligned) {
+            st->audio_gate_off = false;
+            st->audio_gate_since = 0;
+            break;
+        }
+        if (st->audio_gate_off) break;
+        const uint64_t now = get_time_ms();
+        if (!st->audio_gate_since) st->audio_gate_since = now ? now : 1;
+        if (now - st->audio_gate_since >= NET_RF_AUDIO_WAIT_MS) {
+            st->audio_gate_off = true;
+            break;
+        }
+        if (cli->audio_rx_stamp > at) {
+            size_t part = (size_t)(cli->audio_rx_stamp - at);
+            part -= part % st->frame;
+            if (part) {
+                allowed = part;
+                break;
+            }
+        }
+        net_cond_wait_ms(&cli->stream_cond, &cli->stream_mtx, 10);
+    }
+    net_mutex_unlock(&cli->stream_mtx);
+    return allowed;
+}
+
+/* Write these whole frames of inbuf into the ring. False: the stream is not
+ * the current one any more, or the pump was stopped. */
+static bool client_pump_put(net_pump_stream_t *st, size_t aligned) {
+    net_pump_ctx_t *pc = st->pc;
+    net_client_t *cli = pc->cli;
+    gui_app_t *app = cli->app;
+    if (st->held && !client_wait_ring_space(cli, pc->buf_id, aligned, st->boundary)) return false;
+    uint8_t *out = bufmgr_write_begin(&app->buffers, pc->buf_id, aligned, NULL);
+    if (out) memcpy(out, st->inbuf, aligned);
+    net_mutex_lock(&cli->stream_mtx);
+    bool current = !atomic_load(&cli->pump_stop) &&
+        st->boundary == atomic_load(&cli->source_boundary) &&
+        (!pc->is_audio || st->capture_id == cli->rf_capture_id);
+    if (current && out) {
+        bufmgr_write_end(&app->buffers, pc->buf_id, aligned);
+        bufmgr_signal_data(&app->buffers, pc->buf_id);
+        if (pc->is_audio) atomic_store(&cli->audio_stream_live, true);
+        else {
+            cli->rf_capture_id = st->capture_id;
+            cli->rf_stream_id = st->stream_id;
+            atomic_store(&app->net_rf_client_stream_live, true);
+        }
+        atomic_store(&app->last_callback_time_ms, get_time_ms());
+        atomic_store(&app->stream_synced, true);
+    }
+    if (current && !pc->is_audio) {
+        /* The audio pump lets its records in against this position. It
+         * moves on for a block the ring refused, too: that RF is gone. */
+        st->published += aligned;
+        cli->rf_ring_pos = st->stream_offset + st->published;
+        net_cond_broadcast(&cli->stream_cond);
+    }
+    net_mutex_unlock(&cli->stream_mtx);
+    if (!current) return false;
+    st->in_have -= aligned;
+    if (st->in_have) memmove(st->inbuf, st->inbuf + aligned, st->in_have);
+    return true;
+}
+
+/* Write the whole frames of inbuf into the ring, RF as far as its audio has
+ * arrived at a time. False: the stream is not the current one any more, or
+ * the pump was stopped. */
+static bool client_pump_publish(net_pump_stream_t *st) {
+    for (;;) {
+        size_t aligned = (st->in_have / st->frame) * st->frame;
+        if (!aligned) return true;
+        if (!st->pc->is_audio) {
+            bool over = false;
+            aligned = client_rf_audio_gate(st, aligned, &over);
+            if (over) return false;
+        }
+        if (!client_pump_put(st, aligned)) return false;
+    }
+}
+
+/* Append stream bytes and publish the frames they complete. */
+static bool client_pump_feed(net_pump_stream_t *st, const uint8_t *data, size_t len) {
+    while (len > 0) {
+        size_t n = st->in_cap - st->in_have;
+        if (n > len) n = len;
+        memcpy(st->inbuf + st->in_have, data, n);
+        st->in_have += n;
+        data += n;
+        len -= n;
+        if (!client_pump_publish(st)) return false;
+    }
+    return true;
+}
+
+/* One record of a paced audio stream (NET_AUDIO_RECORD_HEADER). Its audio
+ * was made while the RF went from prev to stamp (byte positions within the
+ * capture), so it goes into the ring over that stretch of arriving RF and
+ * is all in once the RF ring holds stamp. A recording then finds audio and
+ * RF side by side at its start and stop points, as in a local capture,
+ * however late or bunched the two streams came over the link. Without a
+ * stretch (the first record, a block sent in two parts) it waits for stamp.
+ * False: the stream was stopped or revoked. */
+static bool client_pump_release_record(net_pump_stream_t *st, const uint8_t *data, size_t len,
+                                       uint64_t prev, uint64_t stamp) {
+    net_client_t *cli = st->pc->cli;
+    size_t done = 0;
+    while (done < len) {
+        size_t allowed = 0;
+        net_mutex_lock(&cli->stream_mtx);
+        for (;;) {
+            if (atomic_load(&cli->pump_stop) ||
+                st->boundary != atomic_load(&cli->source_boundary)) {
+                net_mutex_unlock(&cli->stream_mtx);
+                return false;
+            }
+            const uint64_t rf = cli->rf_ring_pos;
+            /* RF stream over: every byte of it is in, nothing to wait for. */
+            if (rf >= stamp || atomic_load(&cli->rf_stream_ended)) allowed = len;
+            else if (rf > prev && stamp > prev)
+                allowed = (size_t)((uint64_t)len * (rf - prev) / (stamp - prev));
+            if (allowed > done) break;
+            net_cond_wait_ms(&cli->stream_cond, &cli->stream_mtx, 20);
+        }
+        net_mutex_unlock(&cli->stream_mtx);
+        if (!client_pump_feed(st, data + done, allowed - done)) return false;
+        done = allowed;
+    }
+    return true;
+}
+
+/* Reader of a paced audio stream: bytes in, complete records out. */
+typedef struct {
+    uint8_t head[NET_AUDIO_RECORD_HEADER];
+    size_t head_have;
+    uint8_t *data;       /* NET_AUDIO_SEND_BYTES */
+    size_t len, have;    /* payload of the record being read */
+    uint64_t stamp, prev;
+    bool any;            /* a record came before this one */
+    uint64_t payload;    /* audio bytes of the records let in so far */
+    bool bad;            /* not a record stream */
+} net_audio_records_t;
+
+/* False: stopped, revoked, or r->bad. */
+static bool client_pump_records(net_pump_stream_t *st, net_audio_records_t *r,
+                                const uint8_t *p, size_t n) {
+    while (n > 0) {
+        if (r->head_have < NET_AUDIO_RECORD_HEADER) {
+            size_t take = NET_AUDIO_RECORD_HEADER - r->head_have;
+            if (take > n) take = n;
+            memcpy(r->head + r->head_have, p, take);
+            r->head_have += take;
+            p += take;
+            n -= take;
+            if (r->head_have < NET_AUDIO_RECORD_HEADER) break;
+            const uint64_t stamp = net_get_le(r->head, 8);
+            r->prev = r->any ? r->stamp : stamp;
+            r->stamp = stamp;
+            r->len = (size_t)net_get_le(r->head + 8, 4);
+            r->have = 0;
+            r->any = true;
+            if (r->len == 0 || r->len > NET_AUDIO_SEND_BYTES) {
+                r->bad = true;
+                return false;
+            }
+            continue;
+        }
+        size_t take = r->len - r->have;
+        if (take > n) take = n;
+        memcpy(r->data + r->have, p, take);
+        r->have += take;
+        p += take;
+        n -= take;
+        if (r->have == r->len) {
+            if (!client_pump_release_record(st, r->data, r->len, r->prev, r->stamp)) return false;
+            r->payload += r->len;
+            r->head_have = 0;
+        }
+    }
+    return true;
+}
+
+/* Tell the RF pump how far audio has arrived (client_rf_audio_gate): the RF
+ * position of the newest record that these bytes complete. Before any of
+ * them is let in, so RF is not held up record by record. */
+static void client_pump_audio_arrived(net_pump_stream_t *st, const net_audio_records_t *r,
+                                      const uint8_t *p, size_t n) {
+    uint8_t head[NET_AUDIO_RECORD_HEADER];
+    size_t head_have = r->head_have, len = r->len, have = r->have;
+    uint64_t stamp = r->stamp, newest = 0;
+    bool any = false;
+    memcpy(head, r->head, sizeof(head));
+    while (n > 0) {
+        if (head_have < NET_AUDIO_RECORD_HEADER) {
+            size_t take = NET_AUDIO_RECORD_HEADER - head_have;
+            if (take > n) take = n;
+            memcpy(head + head_have, p, take);
+            head_have += take;
+            p += take;
+            n -= take;
+            if (head_have < NET_AUDIO_RECORD_HEADER) break;
+            stamp = net_get_le(head, 8);
+            len = (size_t)net_get_le(head + 8, 4);
+            have = 0;
+            if (len == 0 || len > NET_AUDIO_SEND_BYTES) break;  /* client_pump_records reports it */
+            continue;
+        }
+        size_t take = len - have;
+        if (take > n) take = n;
+        have += take;
+        p += take;
+        n -= take;
+        if (have == len) {
+            newest = stamp;
+            any = true;
+            head_have = 0;
+        }
+    }
+    if (!any) return;
+    net_client_t *cli = st->pc->cli;
+    net_mutex_lock(&cli->stream_mtx);
+    if (!atomic_load(&cli->pump_stop) && st->boundary == atomic_load(&cli->source_boundary) &&
+        st->capture_id == cli->rf_capture_id) {
+        cli->audio_rx_stamp = newest;
+        cli->audio_rx_live = true;
+        net_cond_broadcast(&cli->stream_cond);
+    }
+    net_mutex_unlock(&cli->stream_mtx);
+}
+
+/* > 0: bytes read; 0: nothing yet (timeout, interrupted), ask again;
+ * -1: the peer closed the stream; -2: error. */
+static int client_pump_recv(net_sock_t fd, uint8_t *buf, size_t cap) {
+#ifdef _WIN32
+    int n = recv(fd, (char *)buf, (int)cap, 0);
+    if (n > 0) return n;
+    if (n == 0) return -1;
+    return (int)WSAGetLastError() == 10060 /* WSAETIMEDOUT */ ? 0 : -2;
+#else
+    ssize_t n = recv(fd, buf, cap, 0);
+    if (n > 0) return (int)n;
+    if (n == 0) return -1;
+    return (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -2;
+#endif
 }
 
 /* Ingest pump thread: connect /rf (or /baseband), read body bytes, re-frame to
  * frame_bytes alignment, write into the buffer manager. Reconnects on any
  * transient stream drop (recv=0/error) with backoff so the feed stays alive
  * across server capture start/stop and brief network blips; only exits when
- * pump_stop is set (ingest torn down on real disconnect / mode change). */
+ * pump_stop is set (ingest torn down on real disconnect / mode change).
+ *
+ * Slow stream: /rf is asked for with "?spool=1". A server that has the disk
+ * spool then answers with X-MISRC-Spool and sends the stream late when the
+ * link is slower than the capture. /baseband is asked for with the RF
+ * stream's id; the answer X-MISRC-Paced means its audio is equally late and
+ * comes as records that say which RF each block belongs to
+ * (client_pump_release_record). Such a stream ends complete at a capture
+ * boundary (client_stream_complete) instead of counting as a loss. */
 static int client_pump_thread(void *arg) {
     net_pump_ctx_t *pc = (net_pump_ctx_t *)arg;
     net_client_t *cli = pc->cli;
@@ -1982,12 +2774,16 @@ static int client_pump_thread(void *arg) {
     const int frame = pc->frame_bytes > 0 ? pc->frame_bytes : 4;
     uint8_t inbuf[128 * 1024];
     int reconnect_ms = 500;
+    /* Paced audio only: socket bytes and the record being put together. */
+    uint8_t *rx = pc->is_audio ? (uint8_t *)malloc(2 * NET_AUDIO_SEND_BYTES) : NULL;
 
     while (!atomic_load(&cli->pump_stop)) {
         net_mutex_lock(&cli->stream_mtx);
-        bool ready = pc->is_audio ? atomic_load(&app->net_rf_client_stream_live)
+        bool ready = pc->is_audio ? atomic_load(&app->net_rf_client_stream_live) &&
+                                        !atomic_load(&cli->audio_stream_ended)
                                   : !atomic_load(&cli->rf_stream_ended);
         uint_fast64_t boundary = atomic_load(&cli->source_boundary);
+        uint64_t rf_stream_id = cli->rf_stream_id;
         net_mutex_unlock(&cli->stream_mtx);
         if (!ready) {
             thrd_sleep_ms(5);
@@ -2003,7 +2799,15 @@ static int client_pump_thread(void *arg) {
         }
         reconnect_ms = 500;
         char req[256];
-        snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, cli->host);
+        if (!pc->is_audio) {
+            /* An older server ignores the query. */
+            snprintf(req, sizeof(req), "GET /rf?spool=1 HTTP/1.0\r\nHost: %s\r\n\r\n", cli->host);
+        } else if (rf_stream_id && rx) {
+            snprintf(req, sizeof(req), "GET /baseband?rf=%" PRIu64 " HTTP/1.0\r\nHost: %s\r\n\r\n",
+                     rf_stream_id, cli->host);
+        } else {
+            snprintf(req, sizeof(req), "GET /baseband HTTP/1.0\r\nHost: %s\r\n\r\n", cli->host);
+        }
         if (net_send_str(fd, req) != 0) {
             net_close(fd);
             thrd_sleep_ms(reconnect_ms);
@@ -2016,24 +2820,10 @@ static int client_pump_thread(void *arg) {
         size_t body_off = 0;
         while (total < sizeof(hbuf) - 1 && !atomic_load(&cli->pump_stop) &&
                boundary == atomic_load(&cli->source_boundary)) {
-#ifdef _WIN32
-            int n = recv(fd, hbuf + total, (int)(sizeof(hbuf) - 1 - total), 0);
-            if (n == 0) break;
-            if (n == SOCKET_ERROR) {
-                int err = (int)WSAGetLastError();
-                if (err == 10060 /* WSAETIMEDOUT */) { continue; }  /* recv timeout: re-check stop */
-                break;
-            }
+            int n = client_pump_recv(fd, (uint8_t *)hbuf + total, sizeof(hbuf) - 1 - total);
+            if (n == 0) continue;  /* recv timeout: re-check stop */
+            if (n < 0) break;
             total += (size_t)n;
-#else
-            ssize_t n = recv(fd, hbuf + total, sizeof(hbuf) - 1 - total, 0);
-            if (n == 0) break;
-            if (n < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                break;
-            }
-            total += (size_t)n;
-#endif
             hbuf[total] = '\0';
             char *eoh = strstr(hbuf, "\r\n\r\n");
             if (eoh) { got_headers = 1; body_off = (size_t)(eoh + 4 - hbuf); break; }
@@ -2044,99 +2834,121 @@ static int client_pump_thread(void *arg) {
             thrd_sleep_ms(reconnect_ms);
             continue;  /* no accepted RF/audio stream: reconnect */
         }
-        /* Carry over any body bytes already in hbuf. */
-        size_t in_have = total - body_off;
-        if (in_have > sizeof(inbuf)) in_have = sizeof(inbuf);
-        memcpy(inbuf, hbuf + body_off, in_have);
+        /* Body bytes that came with the headers. */
+        const size_t body_have = total - body_off;
         hbuf[body_off - 2] = '\0';
-        const char *id_header = strstr(hbuf, "\r\nX-MISRC-Capture-Id: ");
-        uint64_t capture_id = id_header
-            ? (uint64_t)strtoull(id_header + sizeof("\r\nX-MISRC-Capture-Id: ") - 1, NULL, 10)
-            : 0;  // Legacy peers rely on socket generation alone.
+        uint64_t capture_id = 0;  // Legacy peers rely on socket generation alone.
+        (void)client_header_u64(hbuf, "X-MISRC-Capture-Id", &capture_id);
+        /* Newer servers say where in the capture this stream starts, and
+         * whether they hold its data when this client falls behind. */
+        uint64_t stream_offset = 0, stream_id = 0, flag = 0;
+        const bool positioned = client_header_u64(hbuf, "X-MISRC-Stream-Offset", &stream_offset);
+        (void)client_header_u64(hbuf, "X-MISRC-Stream-Id", &stream_id);
+        const bool held = client_header_u64(hbuf, pc->is_audio ? "X-MISRC-Paced" : "X-MISRC-Spool",
+                                            &flag) && flag == 1;
+        /* Paced audio comes as records. */
+        const bool records = pc->is_audio && held && rx;
+        net_audio_records_t rec = { .data = rx ? rx + NET_AUDIO_SEND_BYTES : NULL };
+        net_pump_stream_t st = {
+            .pc = pc, .boundary = boundary, .capture_id = capture_id, .stream_id = stream_id,
+            .stream_offset = stream_offset, .held = held, .frame = (size_t)frame,
+            .inbuf = inbuf, .in_cap = sizeof(inbuf),
+        };
+        uint64_t received = 0;  /* stream bytes so far; of records, their audio */
+        bool eof = false, alive = true;
 
         // A reconnect loses RF continuity even if the mirrored capture state
         // never became idle. Bind the new stream's first write to a new epoch.
-        if (!pc->is_audio) atomic_fetch_add(&app->rf_stream_epoch, 1);
-        fprintf(stderr, "[NET] client pump %s streaming (frame=%d)\n", path, frame);
-        bool peer_closed = false;  /* GDH: orderly close (recv 0), not an error */
-        while (!atomic_load(&cli->pump_stop) && boundary == atomic_load(&cli->source_boundary)) {
-            // Process bytes that came with the HTTP header too, even if the next recv is EOF.
-            size_t aligned = (in_have / frame) * frame;
-            if (aligned) {
-                uint8_t *out = bufmgr_write_begin(&app->buffers, pc->buf_id, aligned, NULL);
-                if (out) memcpy(out, inbuf, aligned);
-                net_mutex_lock(&cli->stream_mtx);
-                bool current = !atomic_load(&cli->pump_stop) &&
-                    boundary == atomic_load(&cli->source_boundary) &&
-                    (!pc->is_audio || capture_id == cli->rf_capture_id);
-                if (current && out) {
-                    bufmgr_write_end(&app->buffers, pc->buf_id, aligned);
-                    bufmgr_signal_data(&app->buffers, pc->buf_id);
-                    if (pc->is_audio) atomic_store(&cli->audio_stream_live, true);
-                    else {
-                        cli->rf_capture_id = capture_id;
-                        atomic_store(&app->net_rf_client_stream_live, true);
-                    }
-                    atomic_store(&app->last_callback_time_ms, get_time_ms());
-                    atomic_store(&app->stream_synced, true);
-                }
-                net_mutex_unlock(&cli->stream_mtx);
-                if (!current) break;
-                in_have -= aligned;
-                if (in_have) memmove(inbuf, inbuf + aligned, in_have);
-            }
-#ifdef _WIN32
-            int n = recv(fd, (char *)(inbuf + in_have), (int)(sizeof(inbuf) - in_have), 0);
-            if (n == 0) { peer_closed = true; break; }  /* stream closed: reconnect */
-            if (n == SOCKET_ERROR) {
-                int err = (int)WSAGetLastError();
-                if (err == 10060 /* WSAETIMEDOUT */) { continue; }  /* timeout: keep waiting */
-                break;  /* real error: reconnect */
-            }
-            in_have += (size_t)n;
-#else
-            ssize_t n = recv(fd, inbuf + in_have, sizeof(inbuf) - in_have, 0);
-            if (n == 0) { peer_closed = true; break; }  /* stream closed: reconnect */
-            if (n < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                break;  /* real error: reconnect */
-            }
-            in_have += (size_t)n;
-#endif
+        if (!pc->is_audio) {
+            atomic_fetch_add(&app->rf_stream_epoch, 1);
+            /* Position first, then the id that makes it valid. */
+            atomic_store(&cli->rf_pos_bytes, stream_offset + body_have);
+            atomic_store(&cli->rf_pos_capture_id, positioned ? capture_id : 0);
         }
-        /* GDH: a stream the server closed because its capture ended is not an
-         * interruption, and on RF not a source loss (asks /stats, so it runs
-         * before stream_mtx is taken). An audio stream revoked by that RF end
-         * is not one either. */
-        bool clean_end = !atomic_load(&cli->pump_stop) &&
-            ((peer_closed && client_capture_ended_cleanly(cli, capture_id)) ||
-             (pc->is_audio && atomic_load(&cli->rf_capture_ended_clean)));
+        fprintf(stderr, "[NET] client pump %s streaming (frame=%d%s)\n", path, frame,
+                held ? (pc->is_audio ? ", paced by RF" : ", server spool") : "");
+        // Process bytes that came with the HTTP header too, even if the next recv is EOF.
+        if (records) {
+            client_pump_audio_arrived(&st, &rec, (const uint8_t *)hbuf + body_off, body_have);
+            alive = client_pump_records(&st, &rec, (const uint8_t *)hbuf + body_off, body_have);
+            received = rec.payload;
+        } else {
+            memcpy(inbuf, hbuf + body_off, body_have);
+            st.in_have = body_have;
+            received = body_have;
+        }
+        while (alive && !atomic_load(&cli->pump_stop) &&
+               boundary == atomic_load(&cli->source_boundary)) {
+            int n;
+            if (records) {
+                n = client_pump_recv(fd, rx, NET_AUDIO_SEND_BYTES);
+                if (n > 0) {
+                    client_pump_audio_arrived(&st, &rec, rx, (size_t)n);
+                    alive = client_pump_records(&st, &rec, rx, (size_t)n);
+                    received = rec.payload;
+                }
+            } else {
+                if (!client_pump_publish(&st)) break;
+                n = client_pump_recv(fd, inbuf + st.in_have, sizeof(inbuf) - st.in_have);
+                if (n > 0) {
+                    st.in_have += (size_t)n;
+                    received += (uint64_t)n;
+                    if (!pc->is_audio) atomic_store(&cli->rf_pos_bytes, stream_offset + received);
+                }
+            }
+            if (n == -1) eof = true;  /* stream closed: reconnect */
+            if (n < 0) break;         /* closed or a real error; 0: timeout, keep waiting */
+        }
+        net_close(fd);
+        /* Closed by the server with nothing left over: ask it whether that
+         * was the whole capture. One short request, outside the lock. */
+        const bool whole = st.in_have == 0 && (!records || (rec.head_have == 0 && !rec.bad));
+        bool complete = eof && positioned && whole && !atomic_load(&cli->pump_stop) &&
+            boundary == atomic_load(&cli->source_boundary) &&
+            client_stream_complete(cli, pc->is_audio, capture_id, stream_offset + received);
         net_mutex_lock(&cli->stream_mtx);
         bool stopped = atomic_load(&cli->pump_stop);
+        if (complete && boundary != atomic_load(&cli->source_boundary)) complete = false;
         if (pc->is_audio) {
-            if (!stopped && !clean_end) atomic_fetch_add(&app->net_audio_client_interruptions, 1);
+            /* Complete: wait for the next RF stream instead of reconnecting
+             * into the capture that follows. */
+            if (complete && !stopped) atomic_store(&cli->audio_stream_ended, true);
+            else if (!stopped) atomic_fetch_add(&app->net_audio_client_interruptions, 1);
             atomic_store(&cli->audio_stream_live, false);
+            /* RF has no audio to wait for now (client_rf_audio_gate). */
+            cli->audio_rx_live = false;
+            net_cond_broadcast(&cli->stream_cond);
+        } else if (complete && !stopped) {
+            /* Every byte of the capture is in the ring. The main thread ends
+             * the recording at exactly this point and revokes the streams
+             * afterwards; until then the stream still counts as live, so the
+             * recording is not marked as having lost its source. */
+            atomic_store(&cli->rf_stream_clean, true);
+            atomic_store(&cli->rf_stream_ended, true);
         } else {
-            /* Before the revoke: the audio pump reads this once it sees the
-             * boundary move. */
-            if (!stopped && clean_end) atomic_store(&cli->rf_capture_ended_clean, true);
             if (boundary == atomic_load(&cli->source_boundary)) client_revoke_streams_locked(cli);
             if (!stopped) {
-                if (clean_end) {
-                    fprintf(stderr, "[NET] client: server ended capture %" PRIu64 "\n", capture_id);
-                } else {
-                    gui_record_mark_source_loss();
-                    atomic_fetch_add(&app->net_rf_client_interruptions, 1);
-                }
+                gui_record_mark_source_loss();
+                atomic_fetch_add(&app->net_rf_client_interruptions, 1);
                 atomic_store(&cli->rf_stream_ended, true);
             }
         }
+        if (!pc->is_audio) {
+            atomic_store(&cli->rf_pos_capture_id, 0);
+            /* Audio held for RF that will not come any more. */
+            net_cond_broadcast(&cli->stream_cond);
+        }
         net_mutex_unlock(&cli->stream_mtx);
-        net_close(fd);
         if (stopped) break;
-        fprintf(stderr, "[NET] client pump %s stream dropped, reconnecting...\n", path);
+        if (complete) {
+            fprintf(stderr, "[NET] client pump %s: capture ended, stream complete (%" PRIu64 " bytes)\n",
+                    path, received);
+        } else {
+            fprintf(stderr, "[NET] client pump %s stream dropped, reconnecting...\n", path);
+        }
         thrd_sleep_ms(reconnect_ms);
     }
+    free(rx);
     free(pc);
     fprintf(stderr, "[NET] client pump %s exiting\n", path);
     return 0;
@@ -2177,9 +2989,13 @@ static void client_start_ingest(gui_app_t *app, net_client_t *cli) {
     app->display_samples_available_a = 0;
     app->display_samples_available_b = 0;
 
-    /* Treat the network feed as a MISRC-style dual-channel raw stream. */
     atomic_store(&cli->rf_stream_ended, false);
-    atomic_store(&cli->rf_capture_ended_clean, false);
+    atomic_store(&cli->rf_stream_clean, false);
+    atomic_store(&cli->audio_stream_ended, false);
+    atomic_store(&cli->rf_pos_capture_id, 0);
+    atomic_store(&cli->rf_pos_bytes, 0);
+    cli->clean_end_since_ms = 0;
+    cli->clean_end_revoked = false;
     /* Treat the network feed as a MISRC-style dual-channel raw stream.
      * Ingest outlives the server's captures, so extraction must start with
      * the A+B unpack; the server's has_channel_b is applied after it starts
@@ -2246,9 +3062,13 @@ static void client_stop_ingest(gui_app_t *app, net_client_t *cli) {
     thrd_join(cli->rf_pump_thread, NULL);
     thrd_join(cli->audio_pump_thread, NULL);
 
-    bool interrupted = atomic_exchange(&cli->rf_stream_ended, false) &&
-                       !atomic_exchange(&cli->rf_capture_ended_clean, false);  /* GDH */
-    if (app->is_recording) client_finish_recording(app, interrupted);
+    /* A stream that ended complete at a capture boundary is not a loss. */
+    bool ended = atomic_exchange(&cli->rf_stream_ended, false);
+    bool clean = atomic_exchange(&cli->rf_stream_clean, false);
+    atomic_store(&cli->audio_stream_ended, false);
+    cli->clean_end_since_ms = 0;
+    cli->clean_end_revoked = false;
+    if (app->is_recording) client_finish_recording(app, ended && !clean);
     app->is_capturing = false;
     if (app->display_thread) gui_display_thread_stop(app->display_thread);
     gui_audio_stop(app);
@@ -2490,6 +3310,13 @@ static void net_client_clear_stream_diagnostics(gui_app_t *app) {
     atomic_store(&app->net_rf_server_queue_bytes, 0);
     atomic_store(&app->net_audio_server_queue_bytes, 0);
     atomic_store(&app->net_rf_client_stream_live, false);
+    atomic_store(&app->net_rf_server_backlog_bytes, 0);
+    atomic_store(&app->net_rf_server_spool_bytes, 0);
+    atomic_store(&app->net_rf_server_spool_fault, 0);
+    atomic_store(&app->net_rf_server_last_drop, 0);
+    atomic_store(&app->net_rf_client_behind_bytes, 0);
+    atomic_store(&app->net_rf_client_rate_bytes, 0);
+    atomic_store(&app->net_rf_client_draining, false);
 }
 
 static int client_worker_thread(void *arg) {
@@ -2503,6 +3330,8 @@ static int client_worker_thread(void *arg) {
     net_client_drop_baseline_t audio_drops = {0};
     int miss_streak = 0;  /* consecutive /stats failures; tear down ingest only after several */
     bool first_contact = false;  /* fetch /devices + /settings immediately on first good /stats */
+    /* Slow stream: receive rate of the RF stream between two polls. */
+    uint64_t rate_capture = 0, rate_bytes = 0, rate_ms = 0, rate_smoothed = 0;
     while (!atomic_load(&cli->stop_flag)) {
         char stats[8192];
         size_t blen = 0;
@@ -2564,6 +3393,37 @@ static int client_worker_thread(void *arg) {
         atomic_store(&app->net_audio_server_stream_drops,
                      net_client_session_drops(&audio_drops,
                          json_uint64(stats, "audio_fanout_stream_drops", 0)));
+        /* Slow stream (servers with the disk spool; absent fields read 0).
+         * How far this client's RF is behind the server's capture, from the
+         * byte counts of the capture it is receiving. */
+        atomic_store(&app->net_rf_server_spool_fault, json_int(stats, "rf_fanout_spool_fault", 0));
+        atomic_store(&app->net_rf_server_last_drop, json_int(stats, "rf_fanout_last_drop", 0));
+        uint64_t my_capture = atomic_load(&cli->rf_pos_capture_id);
+        uint64_t my_bytes = atomic_load(&cli->rf_pos_bytes);
+        uint64_t behind = 0;
+        bool draining = false;
+        if (my_capture && my_capture == json_uint64(stats, "rf_capture_id", 0)) {
+            uint64_t there = json_uint64(stats, "rf_capture_bytes", 0);
+            behind = there > my_bytes ? there - my_bytes : 0;
+        } else if (my_capture && my_capture == json_uint64(stats, "rf_ended_capture_id", 0)) {
+            uint64_t there = json_uint64(stats, "rf_ended_capture_bytes", 0);
+            behind = there > my_bytes ? there - my_bytes : 0;
+            draining = true;
+        }
+        uint64_t poll_ms = get_time_ms();
+        if (my_capture && my_capture == rate_capture && poll_ms > rate_ms &&
+            my_bytes >= rate_bytes) {
+            uint64_t rate = (my_bytes - rate_bytes) * 1000u / (poll_ms - rate_ms);
+            rate_smoothed = rate_smoothed ? (rate_smoothed * 3 + rate) / 4 : rate;
+        } else {
+            rate_smoothed = 0;
+        }
+        rate_capture = my_capture;
+        rate_bytes = my_bytes;
+        rate_ms = poll_ms;
+        atomic_store(&app->net_rf_client_behind_bytes, behind);
+        atomic_store(&app->net_rf_client_rate_bytes, rate_smoothed);
+        atomic_store(&app->net_rf_client_draining, draining);
         // Older peers can leave /rf open across a capture change. Use
         // /stats to rotate the socket. New peers drain their old tail to EOF.
         // (upstream v1.2.8; the fork's client_apply_stats above already
@@ -2852,6 +3712,7 @@ static int client_start(gui_app_t *app, const char *host, uint16_t port,
     atomic_store(&cli->peer_rec_pending, false);
     atomic_store(&cli->peer_rec_finalizing, false);
     net_mutex_init(&cli->stream_mtx);
+    net_cond_init(&cli->stream_cond);
 
     /* An explicit mode change starts a fresh Client UI session. Monitor
      * Client has separate diagnostics and does not use the legacy fanout. */
@@ -2863,6 +3724,7 @@ static int client_start(gui_app_t *app, const char *host, uint16_t port,
         net_mutex_destroy(&cli->dev_mtx);
         net_mutex_destroy(&cli->disc_mtx);
         net_mutex_destroy(&cli->set_mtx);
+        net_cond_destroy(&cli->stream_cond);
         net_mutex_destroy(&cli->stream_mtx);
         free(cli);
         return -1;
@@ -2895,6 +3757,7 @@ static void client_stop(net_client_t *cli) {
     net_mutex_destroy(&cli->dev_mtx);
     net_mutex_destroy(&cli->disc_mtx);
     net_mutex_destroy(&cli->set_mtx);
+    net_cond_destroy(&cli->stream_cond);
     net_mutex_destroy(&cli->stream_mtx);
     free(cli);
     s_client = NULL;
@@ -3106,13 +3969,17 @@ void gui_net_end_capture(gui_app_t *app) {
     if (srv && srv->app == app) {
         uint64_t loss_now = gui_record_source_loss_count();
         bool lost = failed_stop || loss_now != srv->loss_mark;
-        uint64_t ended_id = net_fanout_capture_id(&srv->rf);
+        /* The id upstream's fanout gave the capture now ending: what its
+         * streams' X-MISRC-Capture-Id and /stats rf_ended_capture_id say. */
+        net_fanout_stats_t rf_now;
+        net_fanout_get_stats(srv->rf, &rf_now);
+        uint64_t ended_id = rf_now.capture_id;
         /* Publish before any stream reaches EOF: the client asks right then. */
         atomic_store(&srv->ended_capture_lost, lost);
         atomic_store(&srv->ended_capture_id, (uint_fast64_t)ended_id);
         uint64_t capture_id = net_next_capture_id();
-        net_fanout_end_capture(&srv->rf, capture_id);
-        net_fanout_end_capture(&srv->audio, capture_id);
+        net_fanout_end_capture(srv->rf, capture_id);
+        net_fanout_end_capture(srv->audio, capture_id);
         srv->loss_mark = loss_now;
         fprintf(stderr, "[NET] capture %" PRIu64 " ended (%s); next capture id %" PRIu64 "\n",
                 ended_id, lost ? (failed_stop ? "lost: failure stop" : "lost: source loss") : "clean",
@@ -3529,13 +4396,36 @@ void gui_net_poll_mirror(gui_app_t *app) {
             client_finish_recording(app, true);
             client_stop_ingest(app, s_client);
         } else if (active && atomic_load(&s_client->rf_stream_ended)) {
-            // GDH: the server ending its capture is a complete recording here.
-            client_finish_recording(app, !atomic_load(&s_client->rf_capture_ended_clean));
-            // Keep both pumps fenced until the RF consumer drops the old
-            // connection's queued tail. WAV uses a fresh start cursor.
-            if (gui_extract_discard_client_rf(app)) {
-                atomic_store(&s_client->rf_capture_ended_clean, false);
-                atomic_store(&s_client->rf_stream_ended, false);
+            /* Clean: the server's capture ended and every RF byte of it is
+             * in the ring (client_pump_thread), however late it came. The
+             * recording then ends complete at that byte, not as a loss. */
+            const bool clean = atomic_load(&s_client->rf_stream_clean);
+            const uint64_t now_ms = get_time_ms();
+            if (clean && !s_client->clean_end_since_ms)
+                s_client->clean_end_since_ms = now_ms ? now_ms : 1;
+            /* Its audio is sent just behind the RF: let the last of it in
+             * before the recording takes its stop point. */
+            const bool audio_pending = clean && app->is_recording &&
+                !atomic_load(&s_client->audio_stream_ended) &&
+                now_ms - s_client->clean_end_since_ms < NET_CLIENT_AUDIO_TAIL_MS;
+            if (!audio_pending) {
+                client_finish_recording(app, !clean);
+                if (clean && !s_client->clean_end_revoked) {
+                    /* Only now: the recording has its stop point. */
+                    net_mutex_lock(&s_client->stream_mtx);
+                    client_revoke_streams_locked(s_client);
+                    net_mutex_unlock(&s_client->stream_mtx);
+                    s_client->clean_end_revoked = true;
+                }
+                // Keep both pumps fenced until the RF consumer drops the old
+                // connection's queued tail. WAV uses a fresh start cursor.
+                if (gui_extract_discard_client_rf(app)) {
+                    atomic_store(&s_client->rf_stream_clean, false);
+                    atomic_store(&s_client->audio_stream_ended, false);
+                    s_client->clean_end_since_ms = 0;
+                    s_client->clean_end_revoked = false;
+                    atomic_store(&s_client->rf_stream_ended, false);
+                }
             }
         } else if (active && app->is_recording &&
                    !atomic_load(&s_client->peer_capture_boundaries) &&
@@ -3966,7 +4856,7 @@ uint64_t gui_net_client_peer_disk_free(const gui_app_t *app) {
 
 bool gui_net_client_capture_ended_clean(const gui_app_t *app) {
     if (!app || gui_net_transition_busy() || !s_client || s_client->app != app) return false;
-    return atomic_load(&s_client->rf_capture_ended_clean);
+    return atomic_load(&s_client->rf_stream_clean);
 }
 
 bool gui_net_client_wav_ready(const gui_app_t *app) {

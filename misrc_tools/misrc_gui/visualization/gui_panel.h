@@ -98,6 +98,15 @@ float panel_gear_offset_x(panel_view_type_t type);
 // letterboxing math exists once rather than three times.
 Rectangle gui_panel_aspect_fit(Rectangle bounds, float aspect);
 
+// Quad (2x2) layout: slots 0 left, 1 right, 2 bottom-left, 3 bottom-right.
+void panel_config_set_quad(channel_panel_config_t *config, bool quad);
+// 0 Single, 1 Split, 2 Quad, 3 Quad Full (grid over both channel rows).
+// True when the other channel's Quad Full hides this channel's row.
+bool panel_channel_hidden(const gui_app_t *app, int ch);
+void panel_config_set_layout(channel_panel_config_t *config, int layout);
+// Set any slot's view (0..3; same state parking as the left / right setters).
+void panel_config_set_slot_view(channel_panel_config_t *config, int slot, panel_view_type_t type);
+
 //-----------------------------------------------------------------------------
 // Unified Panel Input Handling
 //-----------------------------------------------------------------------------
