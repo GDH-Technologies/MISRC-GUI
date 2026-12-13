@@ -26,6 +26,8 @@ typedef struct gui_app gui_app_t;
 #define DROPDOWN_LAYOUT         "Layout"
 #define DROPDOWN_LEFT_VIEW      "LeftView"
 #define DROPDOWN_RIGHT_VIEW     "RightView"
+#define DROPDOWN_BL_VIEW        "BlView"     /* Quad bottom-left */
+#define DROPDOWN_BR_VIEW        "BrView"     /* Quad bottom-right */
 #define DROPDOWN_CVBS_SYSTEM    "CvbsSystem"
 #define DROPDOWN_HISTOGRAM_BINS "HistogramBins"
 // Per-channel gear popover; index is the channel (0 = A, 1 = B). Registered
@@ -88,6 +90,8 @@ bool gui_dropdown_handle_click(gui_app_t *app);
 // preview on/off transition. ch is the row (0 = A, 1 = B); right picks the
 // right-hand panel. Used by the sidebar dropdowns and the pane context menu.
 void gui_dropdown_set_pane_split(gui_app_t *app, int ch, bool split);
+// Layout: 0 Single, 1 Split, 2 Quad, 3 Quad Full (panel_config_set_layout).
+void gui_dropdown_set_pane_layout(gui_app_t *app, int ch, int layout);
 void gui_dropdown_set_pane_view(gui_app_t *app, int ch, bool right, int view_type);
 void gui_dropdown_set_pane_source(gui_app_t *app, int ch, bool right, int source);
 

@@ -166,6 +166,19 @@ void gui_playback_step_sample_channel(gui_app_t *app, int channel, uint64_t samp
 // channel: the Video panel keeps its previous picture instead of showing
 // the lead-in.
 bool gui_playback_display_hold_channel(gui_app_t *app, int channel);
+// Optional: lets the hold above last until the channel's decoder has decoded
+// the lead-in. The query (any thread) is true while a decoder on the channel
+// has not yet received the stream `epoch` through `through_sample`, or still
+// has input to decode. Unset, the hold ends after the settle.
+void gui_playback_set_decode_busy_query(bool (*query)(int channel, uint64_t epoch, uint64_t through_sample));
+// Optional look-ahead: once a paused step has landed, the playback thread
+// asks how many samples past the playhead to feed on (0 = none). Those blocks
+// are marked step_ahead and reach the RF Preview workers only.
+void gui_playback_set_step_ahead_query(uint64_t (*query)(int channel, uint64_t cue_sample, uint32_t rate_hz));
+// Whether a channel shows an RF Preview (gui_video_rf_preview_shown): a pause
+// from Play then re-reads the playhead like a step, so the paused picture is
+// the playhead's frame and not the decoder's last live one (~0.25 s behind).
+void gui_playback_set_rf_preview_query(bool (*query)(int channel));
 // Paused raw window (Waveform player-mode position marks): samples
 // [start, start+count) read from the file in the playback display container,
 // plus the field starts the field locator (GUI_FIELD_LOCATE_*; 0 = none)
@@ -337,6 +350,9 @@ size_t gui_playback_analysis_field_marks(gui_app_t *app, int channel,
 // render thread only resamples + LUT-maps these (no FFTs on the render path).
 // The array is pinned until the next successful poll on this channel or stop;
 // do not retain it across disconnect/reconnect.
+// True while the newest request's window is not finished yet (the poll
+// below would still return an older one, or nothing).
+bool gui_playback_analysis_window_pending(gui_app_t *app, int channel);
 bool gui_playback_poll_analysis_window(gui_app_t *app, int channel,
                                         uint64_t *io_seq,
                                         const float **out_magnitudes,

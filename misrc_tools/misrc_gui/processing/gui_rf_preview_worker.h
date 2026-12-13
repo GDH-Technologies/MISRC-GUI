@@ -39,6 +39,14 @@ typedef struct {
     bool discontinuity;
     uint32_t iq_center_hz; /* Zero for real RF. */
     bool preview_only; /* Paused seek preroll must never be played as audio. */
+    /* With preview_only: the lead-in of a paused field / frame step. The source
+     * is paused, so the live latency bounds do not apply: every block is
+     * decoded, in order, and a full queue makes the producer wait briefly. */
+    bool step_preview;
+    /* With step_preview: input past the paused playhead, decoded ahead so a
+     * step forward finds its picture kept. Its pictures go to the step
+     * history only: not the live frame, the scopes or a monitor sink. */
+    bool step_ahead;
 } gui_rf_block_info_t;
 
 typedef struct {
@@ -163,6 +171,28 @@ bool gui_rf_preview_worker_take_frame(gui_rf_preview_worker_t *worker,
                                       uint8_t *rgba, size_t capacity,
                                       uint64_t *generation, int *width,
                                       int *height, gui_rf_preview_stats_t *stats);
+/* Paused stepping in file playback. While enabled, the worker keeps its last
+ * decoded pictures (about 2 s, not LaserDisc, not the first ones after the
+ * decoder starts afresh) by their RF position, across seeks. Changing the
+ * setting, or clear, empties the history: clear it when the source file
+ * changes. */
+void gui_rf_preview_worker_set_step_history(gui_rf_preview_worker_t *worker, bool enabled);
+void gui_rf_preview_worker_clear_step_history(gui_rf_preview_worker_t *worker);
+/* The kept picture for RF position `sample` (20 MSPS axis, as
+ * stats.frame_end_sample): the newest one that ends at or before it and less
+ * than `reach` before it. With grid_period (one frame), a picture whose end
+ * is a whole number of frames from grid_end is preferred, so stepping stays
+ * on one field pairing while it can. `has` only asks; `take` copies the picture (and sets
+ * *copied) when it is not *generation. Both are true when one is kept. */
+/* How many kept pictures end after `from` and no more than `span` after it. */
+unsigned gui_rf_preview_worker_step_frames_ahead(gui_rf_preview_worker_t *worker, uint64_t from, uint64_t span);
+bool gui_rf_preview_worker_has_step_frame(gui_rf_preview_worker_t *worker, uint64_t sample, uint64_t reach,
+                                          uint64_t grid_end, uint64_t grid_period);
+bool gui_rf_preview_worker_take_step_frame(gui_rf_preview_worker_t *worker, uint64_t sample, uint64_t reach,
+                                           uint64_t grid_end, uint64_t grid_period,
+                                           uint8_t *rgba, size_t capacity, uint64_t *generation,
+                                           int *width, int *height, gui_rf_preview_stats_t *stats,
+                                           bool *copied);
 /* Keep a bounded picture history while this LD worker is synchronized to its
  * selected audio. The ordinary take_frame API still returns the newest frame. */
 void gui_rf_preview_worker_set_ld_sync(gui_rf_preview_worker_t *worker, bool enabled);

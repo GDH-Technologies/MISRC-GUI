@@ -206,6 +206,36 @@ void gui_vhs_fm_swap_buffers(vhs_fm_decoder_t *decoder) {
     }
     if (copied) decoder->texture_dirty = true;
 }
+// Whether gui_vhs_fm_take_step would find a kept picture (no copy).
+bool gui_vhs_fm_has_step(vhs_fm_decoder_t *decoder, uint64_t sample, uint64_t frame) {
+    if (!decoder || !decoder->worker || decoder->ld_tail_latched) return false;
+    const uint64_t shown_end = decoder->generation ? decoder->stats.frame_end_sample : 0;
+    return gui_rf_preview_worker_has_step_frame(decoder->worker, sample, frame + frame / 16,
+                                                shown_end, shown_end ? frame : 0);
+}
+
+// Paused stepping: show the kept picture for RF position `sample` (20 MSPS
+// axis; `frame` = one frame on it) when the worker has one. False = not
+// kept: the caller falls back to the live picture.
+bool gui_vhs_fm_take_step(vhs_fm_decoder_t *decoder, uint64_t sample, uint64_t frame) {
+    if (!decoder || !decoder->worker || decoder->ld_tail_latched) return false;
+    bool copied = false;
+    // The frame the playhead is in (a little slack for tape speed), on the
+    // shown picture's frame grid.
+    const uint64_t shown_end = decoder->generation ? decoder->stats.frame_end_sample : 0;
+    const bool kept = gui_rf_preview_worker_take_step_frame(decoder->worker, sample, frame + frame / 16,
+                          shown_end, shown_end ? frame : 0, decoder->rgba,
+                          RF_RGBA_BYTES, &decoder->generation, &decoder->width, &decoder->height,
+                          &decoder->stats, &copied);
+    if (copied) decoder->texture_dirty = true;
+    // Field view shows the field the playhead is in (the Spectro's 1-field
+    // window): the kept picture's newest field ends at its end, so a
+    // playhead in the older half shows the other parity.
+    const uint64_t end = decoder->stats.frame_end_sample;
+    if (kept && end > sample && end - sample > frame / 2)
+        decoder->stats.decode.last_field_parity ^= 1;
+    return kept;
+}
 // Draw one stats line, truncating with "..." when it is wider than the
 // panel so long counters stay readable on narrow or split panels.
 static void vhs_draw_stat_fitted(const char *text, float dx, float dy, int font_size,

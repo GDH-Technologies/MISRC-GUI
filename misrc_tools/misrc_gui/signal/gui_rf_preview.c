@@ -68,15 +68,24 @@ typedef struct {
     double hybrid_black_ire, hybrid_span_ire;
 } rf_profile_t;
 
-/* SP carrier/IRE/burst/geometry parameters from the referenced format snapshot. */
+/* SP carrier/IRE/burst/geometry parameters from the referenced format snapshot.
+ * PAL/NTSC VHS luma RF high-pass: 2.9 / 2.7 MHz (0.9 / 0.7 MHz under the sync
+ * tip), not 1.3 MHz. The lower corner let colour-under, the Hi-Fi carriers
+ * (1.3/1.7, 1.4/1.8 MHz) and low-band noise into the luma I/Q window, where
+ * the 5 MSPS reduction folds them into the picture: random black dashes after
+ * bright edges. On a static title (Sony / Panasonic NTSC) the raised corner
+ * cut them from 3.1 / 11.3 to 0.1 per 10k pixels, with the same edge rise
+ * time, less flat-area noise and fewer sync steps (dev/prompt_rf_pal_ntsc_
+ * lock_readme.md section 5). vhs-decode's RF ramp (zero at colour-under)
+ * suppresses the same band. */
 static const rf_profile_t rf_profiles[] = {
     {768, 576, 22, 5, GUI_RF_PAL_LINE_US, 4100000.0, 3800000.0, 7000.0, 626953.0,
      5.6, 7.85, GUI_RF_PAL_ACTIVE_START_US, GUI_RF_PAL_ACTIVE_END_US, 100e-9, 400e-9,
-     4300000.0,1300000.0,6500000.0,400000.0,1,2,0,0,0,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL},
+     4300000.0,2900000.0,6500000.0,400000.0,1,2,0,0,0,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL},
     {640, 480, 20, 6, GUI_RF_NTSC_LINE_US, 3685714.2857142854, 3400000.0,
      7142.857142857143, 629370.6293706294,
      5.3, 7.8, GUI_RF_NTSC_ACTIVE_START_US, GUI_RF_NTSC_ACTIVE_END_US, 120e-9, 320e-9,
-     3900000.0,1300000.0,6500000.0,400000.0,1,2,13.9794,273755.82,.462088186,false,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
+     3900000.0,2700000.0,6500000.0,400000.0,1,2,13.9794,273755.82,.462088186,false,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
     /* .NET format-params.snapshot.json NTSC BETAMAX / BETAMAX_HIFI:
      * IRE0/Hz-per-IRE, 688.374kHz color-under, [2,0] quarter-turn rotation,
      * RF cutoffs and 8dB/100kHz shelf. Preview remains bandwidth-reduced;
@@ -196,6 +205,8 @@ typedef struct {
 struct gui_rf_decoder {
     /* Scope feed (gui_rf_scope_sink_t); NULL = none. */
     _Atomic(const gui_rf_scope_sink_t *) scope_sink;
+    bool scope_muted;   /* decode thread: this input is not for the scopes */
+    bool field1_first;  /* decode thread: publish field 1 + field 2 pairs only */
     float scope_ire[GUI_RF_FRAME_MAX_WIDTH], scope_u[GUI_RF_FRAME_MAX_WIDTH],
           scope_v[GUI_RF_FRAME_MAX_WIDTH];
     gui_rf_format_t format;
@@ -225,6 +236,12 @@ struct gui_rf_decoder {
     double mesecam_reference_ratio;
     uint8_t secam_pixel_valid[RF_MAX_LINES][GUI_RF_FRAME_MAX_WIDTH];
     bool secam_have_ident, secam_dr_even;
+    /* PAL / NTSC / Beta colour flywheel (SECAM-style, harrypm 2026-12-06):
+     * the recorded track rotation remembered per field parity, and colour
+     * held once acquired. */
+    bool track_known[2], color_hold;
+    double track_mem[2];
+    int track_streak[2];
     int secam_ident_streak, secam_ident_age, secam_last_parity;
     double secam_last_field;
     float deemph_b0, deemph_b1, deemph_a1, sync_alpha;
@@ -574,6 +591,20 @@ static void rf_render_rows(gui_rf_decoder_t *d, int first, int count, int parity
     }
 }
 
+/* Agreement of a field's burst phases after removing a candidate per-line
+ * track rotation: |mean unit vector| over valid lines (1 = all agree, ~0 =
+ * random). PAL's +/-45 degree swing caps it near 0.71. */
+static double rf_track_coherence(const rf_complex_t *burst, const double *magnitudes,
+                                 const bool *valid, int rows, double step) {
+    double re=0.0, im=0.0; int n=0;
+    for (int y=0; y<rows; ++y) if (valid[y]) {
+        const double a=-step*y, c=cos(a), s=sin(a);
+        const double ure=burst[y].re/magnitudes[y], uim=burst[y].im/magnitudes[y];
+        re+=ure*c-uim*s; im+=ure*s+uim*c; n++;
+    }
+    return n ? hypot(re,im)/n : 0.0;
+}
+
 static void rf_color_loss(gui_rf_decoder_t *d, const char *reason) {
     if (d->status.color_locked) {
         d->status.color_losses++;
@@ -610,6 +641,8 @@ static void rf_reacquire_sync(gui_rf_decoder_t *d) {
     d->have_luma_wow=false;d->luma_wow=1.0;
     d->display_levels_valid=false;
     d->secam_have_ident=false;d->secam_ident_streak=d->secam_ident_age=0;
+    d->track_known[0]=d->track_known[1]=false;d->track_streak[0]=d->track_streak[1]=0;
+    d->color_hold=false;
     d->display_level_search_after=0;
     snprintf(d->status.reason,sizeof(d->status.reason),"RF sync lost");
 }
@@ -1457,7 +1490,7 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
                             void *context) {
     d->svhs_reverse_prepared=false;
     /* Scope feed (gui_rf_scope_sink_t): latched for the whole field. */
-    const gui_rf_scope_sink_t *scope=atomic_load(&d->scope_sink);
+    const gui_rf_scope_sink_t *scope=d->scope_muted ? NULL : atomic_load(&d->scope_sink);
     double lines[RF_MAX_LINES+1], periods[RF_MAX_LINES];
     rf_complex_t burst[RF_MAX_LINES], corrected[RF_MAX_LINES];
     double magnitudes[RF_MAX_LINES], gain[RF_MAX_LINES], luma_wow[RF_MAX_LINES];
@@ -1625,6 +1658,25 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
         if (!laserdisc && line < (3*d->p.eq_count+1)/2+1) valid[y]=false;
         if (valid[y]) burst_count++;
     }
+    /* Burst-blanked lines next to the vertical interval (PAL's 4-field
+     * Bruch sequence blanks around lines 623-6 / 310-318, so the line after
+     * the fixed exclusion and a field's last line lose their burst in some
+     * fields) still pass the lenient test above on colour-under noise and
+     * drew a rainbow row at the top and bottom of the Full frame (harrypm
+     * 2026-12-07). A line whose burst is under a quarter of the field's
+     * median is not a burst: luma only, out of the colour-lock count. */
+    if (!laserdisc && burst_count>8) {
+        double sorted[RF_MAX_LINES]; int m=0;
+        for (int y=0; y<rows; ++y) if (valid[y]) sorted[m++]=magnitudes[y];
+        qsort(sorted,(size_t)m,sizeof(double),rf_compare_double);
+        const double floor_level=sorted[m/2]*.25;
+        for (int y=0; y<rows; ++y) if (valid[y] && magnitudes[y]<floor_level) {
+            valid[y]=false; burst_count--;
+#ifdef RF_LOCK_DEBUG
+            if (getenv("RF_WEAK_BURST_LOG")) fprintf(stderr,"WEAKBURST %d %d\n",line_first+y,parity);
+#endif
+        }
+    }
     /* VHS PAL heads use 0/-90 degrees per line; NTSC heads use -90/+90.
      * Identify the actual track from burst cadence, not from an assumed first
      * playback head. The final measured line burst absorbs remaining phase. */
@@ -1640,6 +1692,24 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
     double track_step = laserdisc ? 0.0 : d->p.beta_rotation ? (dot_sum<0.0 ? RF_PI : 0.0)
         : d->format==GUI_RF_PAL ? (abs_dot>abs_cross ? -RF_PI*.5 : 0.0)
         : (cross_sum>=0.0 ? RF_PI*.5 : -RF_PI*.5);
+    /* Track flywheel (as SECAM's line identification): a recording's heads
+     * keep their rotation field after field, so each field parity remembers
+     * its last confirmed step. A noisy field whose cadence vote disagrees
+     * with a confirmed memory keeps whichever step makes its bursts agree
+     * better, so one bad field no longer greys out. */
+    if (!laserdisc) {
+        const int tp=parity&1;
+        if (d->track_known[tp] && d->track_streak[tp]>=2 && d->track_mem[tp]!=track_step) {
+            const double mine=rf_track_coherence(burst,magnitudes,valid,rows,track_step);
+            const double kept=rf_track_coherence(burst,magnitudes,valid,rows,d->track_mem[tp]);
+            if (kept>mine) track_step=d->track_mem[tp];
+        }
+        if (d->track_known[tp] && d->track_mem[tp]==track_step) {
+            if (d->track_streak[tp]<4) d->track_streak[tp]++;
+        } else {
+            d->track_mem[tp]=track_step; d->track_streak[tp]=1; d->track_known[tp]=true;
+        }
+    }
     rf_complex_t common={0,0};
     for (int y=0; y<rows; ++y) {
         corrected[y]=rf_rotate(burst[y], -track_step*y);
@@ -1648,7 +1718,36 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
     }
     double common_phase=atan2(common.im,common.re)-RF_PI;
     double coherence=burst_count ? hypot(common.re,common.im)/burst_count : 0.0;
-    color = burst_count>rows*3/4 && coherence>(d->format==GUI_RF_PAL ? .40 : .65);
+    /* Acquire strict, hold lenient (as SECAM: identification first, then
+     * coverage). Acquiring colour needs the original coherence; once held,
+     * a field keeps colour down to half of it - still several times the
+     * random-phase floor (~1/sqrt(lines) = 0.06), so noise / monochrome
+     * stays grey. Each field used to re-decide from scratch, and one field
+     * of noisy bursts greyed the whole frame. Frames with colour on real
+     * tapes: Munday garden home video (PAL SP) 65.6% -> 100%, Gatorade
+     * advert (PAL) 39.6% -> 92.4%, Sony / Panasonic NTSC samples 95-97% ->
+     * 99.6%; the advert's black-and-white section stays grey. */
+    const double acquire=d->format==GUI_RF_PAL ? .40 : .65;
+    const double needed=(d->color_hold && !laserdisc) ? acquire*.5 : acquire;
+    color = burst_count>rows*3/4 && coherence>needed;
+    if (!laserdisc) d->color_hold=color;
+    /* A held field (coloured below the acquire coherence) only colours the
+     * lines whose burst agrees with the field's consensus: within 90
+     * degrees of it after the track rotation (PAL's swing sits at +/-45,
+     * NTSC at 0). A damaged S-VHS LP test tape carries 10-18 line runs
+     * with the burst ~180 degrees out while the picture chroma is not;
+     * decoding against them showed yellow bars as pink. Those lines go
+     * grey (as SECAM's per-row validity), and leave the PAL switch vote and
+     * the S-VHS phase smoothing. Fields at full coherence are unchanged. */
+    if (color && coherence<=acquire && !laserdisc) {
+        const double consensus=atan2(common.im,common.re);
+        for (int y=0; y<rows; ++y) if (valid[y]) {
+            double rel=atan2(corrected[y].im,corrected[y].re)-consensus;
+            while (rel>RF_PI) rel-=2.0*RF_PI;
+            while (rel<-RF_PI) rel+=2.0*RF_PI;
+            if (fabs(rel)>RF_PI*.5) valid[y]=false;
+        }
+    }
     if (!color) rf_color_loss(d,burst_count<=rows*3/4
         ? "insufficient valid color bursts" :
           laserdisc ? "incoherent composite burst phase" : "incoherent tape track/burst phase");
@@ -1864,6 +1963,10 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
     d->status.line_period_us=average/5.0;
     d->ready_color[parity]=color;
     d->ready_fields|=1u<<parity;
+    if (d->ready_fields==3u && d->field1_first && parity==gui_rf_field1_parity(d->profile)) {
+        /* Field 2 then field 1: this field 1 starts the next frame. */
+        d->ready_fields=1u<<parity;
+    }
     if (d->ready_fields==3u) {
         d->status.frames_decoded++;
         d->status.color_locked=d->ready_color[0] && d->ready_color[1];
@@ -1875,6 +1978,12 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
         d->ready_fields=0;
     }
     return true;
+}
+
+/* Lines from this parity's field start to the next field start, as
+ * rf_render_field counts them (PAL 312 / 313, NTSC 263 / 262). */
+static int rf_parity_lines(const gui_rf_decoder_t *d, int parity) {
+    return d->format==GUI_RF_PAL ? (parity==0 ? 312 : 313) : (parity==0 ? 263 : 262);
 }
 
 static void rf_vertical_start(gui_rf_decoder_t *d, double first_eq,
@@ -1929,20 +2038,53 @@ static void rf_vertical_start(gui_rf_decoder_t *d, double first_eq,
     double start=first_eq-boundary*d->period;
     if (d->have_field) {
         /* Last-line H jitter near a tape head switch must not move a field's
-         * cadence reference. SECAM uses the robust preceding line-grid clock;
-         * allow its initial +/-1% acquisition before that clock is learned. */
+         * cadence reference. Tape formats use the robust preceding line-grid
+         * clock (the measured tape speed, luma_wow); allow the initial +/-1%
+         * acquisition before that clock is learned. First SECAM only; PAL /
+         * NTSC too since harrypm 2026-12-06 ("SECAM seems more robust in
+         * keeping sync / burst colour lock"): the fixed nominal period
+         * rejected every field of a tape running > 0.64% off speed. */
         double cadence_period=nominal;
         double cadence_tolerance=2.0;
-        if(rf_secam_fm(d)) {
+        if(!rf_laserdisc(d)) {
             cadence_period*=d->luma_wow;
             if(!d->have_luma_wow) cadence_tolerance=4.0;
         }
         double field_lines=(start-d->field_start)/cadence_period;
         double expected=d->format==GUI_RF_PAL ? 312.5 : 262.5;
+        /* Missed verticals between two validated ones: a tape dropout across
+         * the EQ / broad train loses the boundary, and the next good vertical
+         * then lands 2-4 fields later. When that span matches whole fields
+         * (same cadence tolerance) and the parity fits the count, place the
+         * missed boundaries on the line grid - field starts sit on the H grid
+         * 312 / 313 (NTSC 263 / 262) lines apart by parity, as
+         * rf_render_field counts them; an even split puts them half a line
+         * off and their lines miss every H - and render every field. Both
+         * ends are validated verticals; nothing is predicted ahead, and a
+         * damaged vertical is never itself used as a boundary. The luma ring
+         * (~5 PAL fields) and H history (2048 lines) still hold the span.
+         * See dev/prompt_rf_pal_ntsc_lock_readme.md section 6. */
+        int gap=0; double gap_lines=0.0;
+        for (int k=2; k<=4 && !gap; ++k) {
+            double sum=0.0;
+            for (int j=0; j<k; ++j) sum+=rf_parity_lines(d,(d->field_parity+j)&1);
+            if (fabs(field_lines-sum)<cadence_tolerance && parity==((d->field_parity+k)&1)) {
+                gap=k; gap_lines=sum;
+            }
+        }
         if (fabs(field_lines-expected)<cadence_tolerance && parity!=d->field_parity) {
             d->status.last_field_parity=d->field_parity;   // published with this field's frame
             rf_render_field(d,d->field_start,d->field_parity,
                             (uint64_t)llround(start*4.0),callback,context);
+        } else if (gap) {
+            double unit=(start-d->field_start)/gap_lines, at=d->field_start;
+            for (int j=0; j<gap; ++j) {
+                int p=(d->field_parity+j)&1;
+                double next=j+1<gap ? at+rf_parity_lines(d,p)*unit : start;
+                d->status.last_field_parity=p;
+                rf_render_field(d,at,p,(uint64_t)llround(next*4.0),callback,context);
+                at=next;
+            }
         } else {
             d->ready_fields=0;
             if (fabs(field_lines-expected)>=cadence_tolerance)
@@ -2091,11 +2233,27 @@ static void rf_commit_pulse_mode(gui_rf_decoder_t *d, double start, double end,
         if (rf_secam_fm(d)) {
             h_at=end-4.7*5.0*d->luma_wow;
         } else if (!rf_laserdisc(d)) {
+            /* The blend trusts the falling edge only while both edges agree
+             * (width within 0.3 us of the learned width); otherwise the
+             * rising edge alone, as SECAM always does (harrypm 2026-12-06:
+             * "SECAM seems more robust in keeping sync"; "Munday should be
+             * much more stable"). The old fallback for a width outside
+             * 4.0-5.5 us was the bare falling edge: a noise dip just before
+             * a sync pulse lengthens it and moves its falling edge early, so
+             * that line was placed up to 2 us off. Line-to-line jitter on
+             * real tapes, worst field's p95: Munday garden (PAL SP) 2039 ->
+             * 106 ns, Gatorade advert (PAL) 2412 -> 153 ns, Daimler (NTSC SP)
+             * 2442 -> 158 ns; typical jitter unchanged (SECAM's rising edge
+             * alone was 1.2-1.7x worse there). The learned width only
+             * follows pulses whose edges agree. */
             const double width=end-start;
-            if (width>4.0*5.0 && width<5.5*5.0) {
+            const double ref=d->h_width_avg>0.0 ? d->h_width_avg : 4.7*5.0*d->luma_wow;
+            if (fabs(width-ref)<.3*5.0) {
                 d->h_width_avg=d->h_width_avg>0.0 ? d->h_width_avg*.98+width*.02 : width;
                 h_at=d->format==GUI_RF_PAL ? .3*start+.7*(end-d->h_width_avg)
                                            : .5*(start+end)-.5*d->h_width_avg;
+            } else {
+                h_at=end-ref;
             }
         }
         d->h_positions[d->h_head]=h_at;
@@ -2524,6 +2682,13 @@ gui_rf_decoder_t *gui_rf_decoder_create(gui_rf_format_t format) {
     return gui_rf_decoder_create_profile(format==GUI_RF_NTSC ? GUI_RF_PROFILE_NTSC_VHS : GUI_RF_PROFILE_PAL_VHS);
 }
 
+void gui_rf_decoder_set_field1_first(gui_rf_decoder_t *d, bool on) {
+    if (d) d->field1_first = on;
+}
+
+void gui_rf_decoder_set_scope_muted(gui_rf_decoder_t *d, bool muted) {
+    if (d) d->scope_muted = muted;
+}
 void gui_rf_decoder_set_scope_sink(gui_rf_decoder_t *d, const gui_rf_scope_sink_t *sink) {
     if (d) atomic_store(&d->scope_sink, sink);
 }

@@ -1,140 +1,154 @@
 /*
- * MISRC GUI - Broadcast fanout feeding the /rf and /baseband streams.
+ * MISRC GUI - broadcast fanout for the legacy /rf and /baseband streams.
  *
- * One producer (the capture tap, on the capture thread) pushes chunks; any
- * number of subscribers (one per streaming HTTP client, each on its own
- * thread) read them back in order. The fanout is a sequence-numbered chunk
- * queue with a per-subscriber cursor:
+ * One producer (the capture callback) pushes blocks; every subscriber (one
+ * HTTP stream) reads the same bytes at its own pace. Positions are absolute
+ * byte counts, so the data a subscriber still needs can sit in memory or,
+ * for a subscriber that asked for it, in spool files on disk: a link slower
+ * than the capture then delivers the whole stream late instead of losing it.
  *
- *   - every chunk gets a sequence number and an absolute stream offset at
- *     push; a subscriber's cursor is (seq, offset within chunk), so a wake-up
- *     resumes exactly where the previous read stopped -- nothing is replayed;
- *   - a chunk is freed as soon as every subscriber has passed it; with no
- *     subscribers a push allocates nothing at all;
- *   - the queue is bounded by max_bytes. When a subscriber falls further
- *     behind than that, the oldest chunks are dropped and its cursor jumps to
- *     the oldest chunk still held, counting the skipped bytes as dropped. A
- *     slow client therefore loses data instead of stalling the capture thread
- *     or growing memory without bound;
- *   - a read returns queued data before it ever waits, so data that arrived
- *     while the subscriber was busy sending is never slept through, and it
- *     returns as soon as any data is available rather than waiting to fill
- *     the caller's buffer;
- *   - a new subscriber starts at the live edge: it sees only what is pushed
- *     after it subscribed;
- *   - capture boundaries (upstream v1.2.8's client contract): the fanout
- *     carries a capture id, which subscribe() returns for the stream's
- *     X-MISRC-Capture-Id header. net_fanout_end_capture() closes the capture:
- *     every current subscriber keeps exactly the bytes pushed before the call,
- *     then its reads return -1 so the handler ends that HTTP stream; bytes
- *     pushed after it go only to subscribers that join afterwards, under the
- *     new id. While only ended subscribers remain, a push allocates nothing;
- *   - net_fanout_shutdown() wakes every reader and makes reads return -1 from
- *     then on. net_fanout_destroy() must only run once every subscriber has
- *     unsubscribed (server_stop() joins the client threads first).
- *
- * All state is protected by one mutex per fanout. Subscribers copy out under
- * the lock; the producer copies in under the lock. Neither blocks on the
- * other for longer than a memcpy.
- *
- * Testable standalone: misrc_tools/test/net_fanout_harness.c drives this file
- * with the /rf handler's own read loop (ci_guard_tests.py "net fanout runtime").
+ * No GUI types here: the module is unit tested on its own
+ * (test/gui_net_fanout_test.c).
  */
 #ifndef GUI_NET_FANOUT_H
 #define GUI_NET_FANOUT_H
 
-#include "gui_net_sync.h"
-
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
-/* Queue budget when net_fanout_init() is given 0: about 200 ms of dual-channel
- * 40 MSps RF (160 MB/s), enough to ride out a client's send() stall without
- * letting a stuck client pin memory. */
-#define NET_FANOUT_DEFAULT_MAX_BYTES ((size_t)32 * 1024 * 1024)
+typedef struct net_fanout net_fanout_t;
+typedef struct net_fanout_sub net_fanout_sub_t;
+typedef struct net_fanout_pace net_fanout_pace_t;
 
-typedef struct net_chunk net_chunk_t;
-struct net_fanout_sub;
+/* Why a subscriber's stream was cut. NONE: it ended at a capture boundary,
+ * or the fanout shut down. */
+typedef enum {
+    NET_FANOUT_DROP_NONE = 0,
+    NET_FANOUT_DROP_QUEUE_LIMIT,  /* behind by more than the memory queue, no spool for it */
+    NET_FANOUT_DROP_SPOOL_SLOW,   /* memory filled faster than the spool disk took it */
+    NET_FANOUT_DROP_SPOOL_FULL,   /* size cap or free-space floor of the spool reached */
+    NET_FANOUT_DROP_SPOOL_ERROR,  /* a spool file could not be created, written or read */
+    NET_FANOUT_DROP_MEMORY        /* a block could not be allocated */
+} net_fanout_drop_t;
 
-typedef struct net_fanout {
-    net_mutex_t mtx;
-    net_cond_t cond;
-    net_chunk_t *head;             /* oldest chunk still held (NULL when empty) */
-    net_chunk_t *tail;             /* newest chunk */
-    uint64_t head_seq;             /* sequence number of head (== next_seq when empty) */
-    uint64_t next_seq;             /* sequence number the next push receives */
-    uint64_t head_off;             /* absolute stream offset of head's first byte */
-    uint64_t pushed_bytes;         /* absolute stream offset of next_seq's first byte */
-    size_t live_bytes;             /* bytes currently held */
-    size_t live_chunks;            /* chunks currently held */
-    size_t max_bytes;              /* drop-oldest above this */
-    struct net_fanout_sub *subs;   /* subscriber list (for trimming) */
-    uint64_t capture_id;           /* id a subscriber joining now receives */
+typedef struct {
     int subscribers;
-    int open_subscribers;          /* subscribers whose capture has not ended */
-    bool shutdown;
-    bool initialized;
-} net_fanout_t;
+    uint64_t queue_bytes;          /* largest backlog of a subscriber without the spool */
+    uint64_t backlog_bytes;        /* largest backlog of a subscriber with the spool */
+    uint64_t memory_bytes;         /* blocks held in memory */
+    uint64_t spool_bytes;          /* bytes held in spool files */
+    uint64_t spool_peak_bytes;
+    uint64_t stream_drops;         /* subscribers cut since the fanout was created */
+    net_fanout_drop_t last_drop;   /* reason of the latest cut */
+    net_fanout_drop_t spool_fault; /* why the disk is not taking the backlog; NONE while it does or is not needed */
+    /* Byte counts of the running capture and of the one that ended last. A
+     * client compares them with what it received to know that a stream which
+     * closed was complete. */
+    uint64_t capture_id;
+    uint64_t capture_bytes;
+    uint64_t ended_capture_id;
+    uint64_t ended_capture_bytes;
+} net_fanout_stats_t;
 
-typedef struct net_fanout_sub {
-    net_fanout_t *f;
-    struct net_fanout_sub *next;   /* fanout's subscriber list */
-    net_chunk_t *cur;              /* cached chunk pointer, valid while cur_seq >= f->head_seq */
-    uint64_t cur_seq;              /* sequence number of the chunk cur points at */
-    uint64_t seq;                  /* next chunk to read */
-    size_t off;                    /* byte offset within it */
-    uint64_t pos;                  /* absolute stream offset of the next byte to deliver */
-    uint64_t delivered;            /* bytes returned to the caller */
-    uint64_t dropped;              /* bytes skipped because the queue trimmed them */
-    bool capture_ended;            /* its capture closed: deliver up to end_seq, then EOF */
-    uint64_t end_seq;              /* first chunk of the next capture */
-    uint64_t end_off;              /* stream offset of end_seq's first byte */
-} net_fanout_sub_t;
+/* Called with the fanout locked, from any thread that changed the numbers:
+ * store them and return; never call back into the fanout. */
+typedef void (*net_fanout_stats_fn)(void *user, const net_fanout_stats_t *stats);
+/* One finished line without a newline: drops and spool faults. */
+typedef void (*net_fanout_log_fn)(void *user, const char *line);
 
-/* max_bytes == 0 selects NET_FANOUT_DEFAULT_MAX_BYTES. capture_id is the id
- * subscribers receive until the first net_fanout_end_capture(); never 0. */
-void net_fanout_init(net_fanout_t *f, size_t max_bytes, uint64_t capture_id);
+typedef struct {
+    const char *name;               /* "RF" or "Audio", used in log lines */
+    uint64_t capture_id;            /* id of the first capture, not 0 */
+    /* Backlog a subscriber without the spool may reach before it is cut. A
+     * single block larger than this cannot be delivered at all. */
+    size_t queue_limit_bytes;
 
-/* Wake every blocked reader; from now on reads return -1 and pushes are dropped.
- * Safe to call more than once. Does not free anything. */
+    /* Disk spool. NULL or "" turns it off: every subscriber then gets the
+     * queue limit, as before the spool existed. The folder must exist. */
+    const char *spool_dir;
+    size_t spool_start_bytes;       /* memory backlog that starts the move to disk; 0: queue limit / 2 */
+    size_t memory_limit_bytes;      /* memory ceiling while spooling; 0: 4 x queue limit (2 x on 32-bit) */
+    size_t spool_segment_bytes;     /* size of one spool file; 0: 256 MiB */
+    uint64_t spool_max_bytes;       /* 0: no cap of its own */
+    uint64_t spool_keep_free_bytes; /* stop before the disk's free space falls below this */
+    /* A spool fault stays reported until nothing waits for the disk and it
+     * has not refused anything for this long; 0: 5 s. */
+    uint32_t spool_fault_hold_ms;
+
+    net_fanout_stats_fn on_stats;   /* optional */
+    net_fanout_log_fn on_log;       /* optional; stderr when NULL */
+    void *user;
+} net_fanout_config_t;
+
+typedef struct {
+    /* The subscriber takes a late stream: its backlog may go to the spool
+     * and is limited by disk space only. */
+    bool allow_spool;
+    /* Deliver a block only after the subscriber behind this handle (of
+     * another fanout) has read up to the block's stamp. The subscription
+     * keeps its own reference. */
+    net_fanout_pace_t *pace;
+    /* With pace: deliver a block this far (in stamp units) ahead of that
+     * read position already. For a receiver that is told every block's stamp
+     * (net_fanout_read_block) and holds the block back itself, exactly. */
+    uint64_t pace_lead;
+} net_fanout_sub_options_t;
+
+typedef struct {
+    uint64_t capture_id;     /* capture this subscription belongs to */
+    uint64_t stream_offset;  /* bytes of that capture that came before it */
+    uint64_t stream_id;      /* for net_fanout_pace_acquire, never 0 */
+} net_fanout_sub_info_t;
+
+/* NULL when the configuration is unusable or memory is short. A spool folder
+ * that cannot be used does not fail the call: the spool is then off, with a
+ * log line. */
+net_fanout_t *net_fanout_create(const net_fanout_config_t *config);
+/* Wake every reader and make it fail; pushes become no-ops. */
 void net_fanout_shutdown(net_fanout_t *f);
-
-/* Free the queue and the sync primitives. Every subscriber must already have
- * unsubscribed. Implies net_fanout_shutdown(). */
+/* Every subscriber must have unsubscribed. Removes the spool files. */
 void net_fanout_destroy(net_fanout_t *f);
+bool net_fanout_spool_enabled(const net_fanout_t *f);
 
-/* Producer: append a copy of data. Dropped without allocating when there are
- * no subscribers or after shutdown. Never blocks beyond the lock + memcpy. */
+/* Producer side; never waits for a reader or for the disk. */
 void net_fanout_push(net_fanout_t *f, const void *data, size_t len);
-
-/* Subscriber lifecycle. subscribe() starts at the live edge and returns the
- * capture id the subscriber belongs to, or 0 when the fanout is uninitialized
- * or shut down (reads then return -1). unsubscribe() is still required. */
-uint64_t net_fanout_subscribe(net_fanout_t *f, net_fanout_sub_t *s);
-void net_fanout_unsubscribe(net_fanout_sub_t *s);
-
-/* Close the current capture: each current subscriber keeps what was pushed
- * before this call and then reads EOF; later subscribers get next_capture_id
- * (never 0). Any thread. */
+/* The same, for a fanout whose subscribers are paced by another stream:
+ * stamp is that stream's net_fanout_write_pos() when this block was made. */
+void net_fanout_push_stamped(net_fanout_t *f, const void *data, size_t len, uint64_t stamp);
+/* Total bytes pushed, whether or not anybody subscribed. Lock-free. */
+uint64_t net_fanout_write_pos(net_fanout_t *f);
+/* Subscribers keep reading up to this point and then end; later pushes
+ * belong to next_capture_id. */
 void net_fanout_end_capture(net_fanout_t *f, uint64_t next_capture_id);
 
-/* The id a subscriber joining now would receive (0 if uninitialized). */
-uint64_t net_fanout_capture_id(net_fanout_t *f);
+/* A new subscriber gets data pushed from now on. NULL after shutdown. */
+net_fanout_sub_t *net_fanout_subscribe(net_fanout_t *f, const net_fanout_sub_options_t *options,
+                                       net_fanout_sub_info_t *info);
+void net_fanout_unsubscribe(net_fanout_sub_t *s);
+/* Bytes copied; 0 when nothing came within timeout_ms; -1 when the stream is
+ * over (capture ended and drained, subscriber cut, or shutdown). */
+ssize_t net_fanout_read(net_fanout_sub_t *s, void *dst, size_t cap, int timeout_ms);
+/* The same for a paced subscriber, one pushed block at a time: the bytes
+ * returned never span two blocks, and *stamp is the stamp their block was
+ * pushed with. A block larger than cap comes in several calls. */
+ssize_t net_fanout_read_block(net_fanout_sub_t *s, void *dst, size_t cap, int timeout_ms,
+                              uint64_t *stamp);
+/* After net_fanout_read() or net_fanout_read_block() returned -1. */
+net_fanout_drop_t net_fanout_sub_drop_reason(net_fanout_sub_t *s);
 
-/* True once s's capture has been closed (whether or not it has drained). */
-bool net_fanout_sub_ended(const net_fanout_sub_t *s);
+/* Handle on the read position of the subscriber with this stream id, for
+ * pacing a subscriber of another fanout. NULL when there is no such
+ * subscriber any more. */
+net_fanout_pace_t *net_fanout_pace_acquire(net_fanout_t *f, uint64_t stream_id);
+void net_fanout_pace_release(net_fanout_pace_t *pace);
+/* net_fanout_write_pos() of that subscriber's fanout when its capture began:
+ * a stamp taken from net_fanout_write_pos() minus this is a byte position
+ * within the capture, as the subscriber's stream_offset is. */
+uint64_t net_fanout_pace_base(const net_fanout_pace_t *pace);
 
-/* Read up to cap bytes into dst. Returns the byte count as soon as any data is
- * available (queued data is returned without waiting); 0 if nothing arrived
- * within timeout_ms; -1 once the fanout is shut down or this subscriber's
- * capture has ended and every byte of it has been read or dropped. */
-int net_fanout_read(net_fanout_sub_t *s, void *dst, size_t cap, int timeout_ms);
-
-/* Snapshots for logging and for the harness. Any out pointer may be NULL. */
-void net_fanout_stats(net_fanout_t *f, size_t *live_chunks, size_t *live_bytes,
-                      uint64_t *pushed_bytes);
-void net_fanout_sub_stats(const net_fanout_sub_t *s, uint64_t *delivered,
-                          uint64_t *dropped, uint64_t *pos);
+void net_fanout_get_stats(net_fanout_t *f, net_fanout_stats_t *out);
+const char *net_fanout_drop_text(net_fanout_drop_t reason);
 
 #endif /* GUI_NET_FANOUT_H */

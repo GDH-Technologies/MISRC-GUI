@@ -8,6 +8,7 @@
  */
 
 #include "gui_extract.h"
+#include "gui_rf_level_stats.h"
 #include "../net/gui_monitor_transport.h"
 #include "../net/gui_net.h"
 #include "../net/gui_monitor_video_server.h"
@@ -98,10 +99,6 @@ static uint64_t record_source_tail(const gui_app_t *app) {
 static conv_16to8_t s_conv_16to8 = NULL;
 static conv_16to32_t s_conv_16to8to32 = NULL;
 
-// Event signaling for producer/consumer synchronization
-static rb_event_t s_data_event;       // Signaled when new data is available in ringbuffer
-static rb_event_t s_space_event;      // Signaled when space becomes available in ringbuffer
-static bool s_events_initialized = false;
 
 // Note: Record buffer events now managed by buffer manager
 
@@ -259,16 +256,10 @@ static void independent_channel_stats(gui_app_t *app, int channel,
     float meter_scale = 2048.0f / (float)full_scale;
     // A PASS-clamped playback source: the rail is the clamp, not a clip.
     const bool count_clips = !atomic_load(&app->rf_clip_rail_clamped[channel == 1 ? 1 : 0]);
-    for (size_t i = 0; i < num_samples; i++) {
-        int16_t v = samples[i];
-        if (!count_clips) {
-        } else if (v >= clip_hi) clip_pos++;
-        else if (v <= clip_lo) clip_neg++;
-        if (i < peak_samples) {
-            if (v > 0 && (uint16_t)v > peak_pos) peak_pos = (uint16_t)v;
-            if (v < 0 && (uint16_t)(-v) > peak_neg) peak_neg = (uint16_t)(-v);
-        }
+    if (count_clips) {
+        rf_count_rail_samples(samples, num_samples, clip_hi, clip_lo, &clip_pos, &clip_neg);
     }
+    rf_peak_levels(samples, peak_samples, &peak_pos, &peak_neg);
     uint16_t meter_pos = (uint16_t)((float)peak_pos * meter_scale + 0.5f);
     uint16_t meter_neg = (uint16_t)((float)peak_neg * meter_scale + 0.5f);
     if (channel == 0) {
@@ -294,7 +285,7 @@ static void independent_channel_stats(gui_app_t *app, int channel,
 // skips the record path entirely (recording is impossible during
 // playback - the Record control is the pause toggle there).
 static int extraction_thread_independent(void *ctx) {
-    gui_app_t *app = (gui_app_t *)ctx;
+    (void)ctx;
     uint32_t frame_count = 0;
 
     fprintf(stderr, "[EXTRACT] Independent mixed-rate playback extraction started\n");
@@ -330,8 +321,11 @@ static int extraction_thread_independent(void *ctx) {
                                 info,
                                 true);
 
+            // A block past the paused playhead (look-ahead) is for the RF
+            // Preview workers only: no stats, no display.
+            const bool ahead = stamp.info.preview_only && stamp.info.step_ahead;
             // Per-channel stats (clips/peaks/counters)
-            if (count > 0) {
+            if (count > 0 && !ahead) {
                 independent_channel_stats(s_extract_app, ch, samples, count);
                 if (ch == 0) {
                     atomic_fetch_add(&s_extract_app->samples_a, count);
@@ -344,7 +338,7 @@ static int extraction_thread_independent(void *ctx) {
             // Display FIFO (lossy): forward the block for the display thread.
             // Zero-count (metadata failure) blocks are dropped like the
             // paired path's preview-unsafe ranges.
-            if (count > 0) {
+            if (count > 0 && !ahead) {
                 size_t write_bytes = count * sizeof(int16_t);
                 uint8_t *disp = (uint8_t *)bufmgr_write_begin(
                     &s_extract_app->buffers, disp_id, write_bytes, NULL);
@@ -503,6 +497,12 @@ static int extraction_thread(void *ctx) {
             stamp.counts[0] = stamp.counts[1] = 0;
             stamp.info[0].discontinuity = stamp.info[1].discontinuity = true;
         }
+        // A playback block past the paused playhead (look-ahead): every channel
+        // it carries is marked. It is for the RF Preview workers only - no
+        // display, stats or monitor copies.
+        const bool ahead = (stamp.counts[0] || stamp.counts[1]) &&
+            (!stamp.counts[0] || (stamp.info[0].preview_only && stamp.info[0].step_ahead)) &&
+            (!stamp.counts[1] || (stamp.info[1].preview_only && stamp.info[1].step_ahead));
         // Extract samples (always - this is the core work)
         // Prefer known per-block presence over the producer's newest flag, but
         // preview-only metadata failures must not silence the recorded B data.
@@ -709,7 +709,7 @@ static int extraction_thread(void *ctx) {
         /* M-Server copies the latest ORIGINAL capture block only, at <=10 Hz.
          * Compression/resampling/FFT happen off the extraction worker in the
          * monitor HTTP thread, never blocking RF capture on slow clients. */
-        if (gui_monitor_server_active()) {
+        if (gui_monitor_server_active() && !ahead) {
             static uint64_t last_preview_ms;
             uint64_t now=get_time_ms();
             if(now-last_preview_ms>=100u){
@@ -727,7 +727,7 @@ static int extraction_thread(void *ctx) {
          * legacy BUF_DISPLAY queue; filling it wastes copies and creates a
          * perpetually full queue with drop counters increasing indefinitely.
          * Keep all other modes, including legacy headless Server, unchanged. */
-        if ((frame_count % ui_stride) == 0 &&
+        if ((frame_count % ui_stride) == 0 && !ahead &&
             !(s_extract_app->headless_server && gui_monitor_server_active())) {
             const size_t display_channel_size = BUFFER_READ_SIZE * sizeof(int16_t);
             const size_t display_frame_size = display_channel_size * 2;
@@ -769,13 +769,13 @@ static int extraction_thread(void *ctx) {
                                   memory_order_release);
         /* Continuous, bounded headless video input. Capture/record never wait
          * for a decoder, H.264 encoder, or slow monitor connection. */
-        if(gui_monitor_server_active())
+        if(gui_monitor_server_active() && !ahead)
             gui_monitor_video_server_capture(mapped_a,mapped_b,
                 stamp.counts[0],stamp.counts[1],stamp.info,
                 atomic_load(&s_extract_app->rf_preview_input_supported));
         source_offset += sample_count;
         // Update expensive UI stats at the same dynamic stride used for display.
-        if ((frame_count % ui_stride) == 0) {
+        if ((frame_count % ui_stride) == 0 && !ahead) {
             gui_extract_update_stats(s_extract_app, mapped_a, mapped_b, sample_count);
         }
 
@@ -846,17 +846,7 @@ void gui_extract_init(void) {
 
 
 
-    // Initialize synchronization events
-    if (!s_events_initialized) {
-        if (rb_event_init(&s_data_event) == 0 && rb_event_init(&s_space_event) == 0) {
-            s_events_initialized = true;
-            fprintf(stderr, "[EXTRACT] Event signaling initialized\n");
-        } else {
-            fprintf(stderr, "[EXTRACT] Warning: Failed to initialize events, falling back to polling\n");
-        }
-    }
-
-    // Note: Record buffer events now managed by buffer manager
+    // Note: Capture and record buffer events are managed by buffer manager
 
     s_initialized = true;
 }
@@ -868,13 +858,6 @@ void gui_extract_cleanup(void) {
     s_rf_marks = NULL;
 
     // Note: Record buffers now managed by buffer manager (cleanup via bufmgr_cleanup)
-
-    // Destroy synchronization events
-    if (s_events_initialized) {
-        rb_event_destroy(&s_data_event);
-        rb_event_destroy(&s_space_event);
-        s_events_initialized = false;
-    }
 
     // Free extraction buffers
     if (s_initialized) {
@@ -1097,26 +1080,6 @@ bool gui_extract_is_recording(bool *use_flac) {
     return (atomic_load(&s_record_publish_state) & RECORD_PUBLISH_OPEN) != 0;
 }
 
-extract_fn_t gui_extract_get_function(void) {
-    if (!s_initialized) gui_extract_init();
-    return (extract_fn_t)s_extract_fn;
-}
-
-int16_t *gui_extract_get_buf_a(void) {
-    if (!s_initialized) gui_extract_init();
-    return s_buf_a;
-}
-
-int16_t *gui_extract_get_buf_b(void) {
-    if (!s_initialized) gui_extract_init();
-    return s_buf_b;
-}
-
-uint8_t *gui_extract_get_buf_aux(void) {
-    if (!s_initialized) gui_extract_init();
-    return s_buf_aux;
-}
-
 void gui_extract_update_stats(gui_app_t *app, const int16_t *buf_a,
                               const int16_t *buf_b, size_t num_samples) {
     // Gated clip forensics (MISRC_DEBUG): the first few frames that count
@@ -1132,60 +1095,42 @@ void gui_extract_update_stats(gui_app_t *app, const int16_t *buf_a,
     // Peak detection uses first 1000 samples
     size_t peak_samples = (num_samples < 1000) ? num_samples : 1000;
 
-    // Forensics capture: record offending (index, value) DURING the count
-    // loop, then re-read them at print time - a value that changes between
-    // the two reads proves a concurrent writer with hard indices.
-    size_t dbg_idx[8];
-    int16_t dbg_val[8];
-    int dbg_n = 0;
     // A PASS-clamped playback source: the rail is the clamp, not a clip
     // (see gui_app.h rf_clip_rail_clamped).
     const bool count_a = !atomic_load(&app->rf_clip_rail_clamped[0]);
     const bool count_b = !atomic_load(&app->rf_clip_rail_clamped[1]);
 
-     for (size_t i = 0; i < num_samples; i++) {
-        int16_t sa = buf_a[i];
-
-        // Clipping detection (12-bit ADC: +2047 is positive clip, -2048 is negative clip)
-        if (!count_a) {
-        } else if (sa >= 2047) clip_a_pos++;
-        else if (sa <= -2048) clip_a_neg++;
-        if (count_a && (sa >= 2047 || sa <= -2048) && dbg_n < 8) {
-            dbg_idx[dbg_n] = i;
-            dbg_val[dbg_n] = sa;
-            dbg_n++;
-        }
-
-        // Peak detection (first N samples only) - A
-        if (i < peak_samples) {
-            if (sa > 0 && (uint16_t)sa > peak_a_pos) peak_a_pos = (uint16_t)sa;
-            if (sa < 0 && (uint16_t)(-sa) > peak_a_neg) peak_a_neg = (uint16_t)(-sa);
-        }
-
-        // B only if present
-        if (have_b) {
-            int16_t sb = buf_b[i];
-
-            if (!count_b) {
-            } else if (sb >= 2047) clip_b_pos++;
-            else if (sb <= -2048) clip_b_neg++;
-
-            if (i < peak_samples) {
-                if (sb > 0 && (uint16_t)sb > peak_b_pos) peak_b_pos = (uint16_t)sb;
-                if (sb < 0 && (uint16_t)(-sb) > peak_b_neg) peak_b_neg = (uint16_t)(-sb);
-            }
-        }
+    // Clipping detection (12-bit ADC: +2047 is positive clip, -2048 is negative clip)
+    if (count_a) {
+        rf_count_rail_samples(buf_a, num_samples, 2047, -2048, &clip_a_pos, &clip_a_neg);
     }
-
+    rf_peak_levels(buf_a, peak_samples, &peak_a_pos, &peak_a_neg);
+    if (have_b) {
+        if (count_b) {
+            rf_count_rail_samples(buf_b, num_samples, 2047, -2048, &clip_b_pos, &clip_b_neg);
+        }
+        rf_peak_levels(buf_b, peak_samples, &peak_b_pos, &peak_b_neg);
+    }
 
     // Gated clip forensics dump (see the note at the top of this function)
     if (misrc_debug_enabled() && s_clip_forensics_left > 0 &&
         (clip_a_pos > 0 || clip_a_neg > 0) && buf_a) {
         s_clip_forensics_left--;
+        // Record the first offending (index, value) pairs, then re-read them
+        // at print time: a value that changed in between, or fewer offenders
+        // than were counted, proves a concurrent writer with hard indices.
+        size_t dbg_idx[8];
+        int16_t dbg_val[8];
+        int dbg_n = 0;
         int16_t bmn = buf_a[0], bmx = buf_a[0];
-        for (size_t i = 1; i < num_samples; i++) {
+        for (size_t i = 0; i < num_samples; i++) {
             if (buf_a[i] < bmn) bmn = buf_a[i];
             if (buf_a[i] > bmx) bmx = buf_a[i];
+            if ((buf_a[i] >= 2047 || buf_a[i] <= -2048) && dbg_n < 8) {
+                dbg_idx[dbg_n] = i;
+                dbg_val[dbg_n] = buf_a[i];
+                dbg_n++;
+            }
         }
         fprintf(stderr,
                 "[CLIPDBG] n=%zu clips=%zu/%zu buf_minmax=[%d, %d] buf_a=%p\n",
@@ -1218,13 +1163,4 @@ void gui_extract_update_stats(gui_app_t *app, const int16_t *buf_a,
 
 }
 
-rb_event_t *gui_extract_get_data_event(void) {
-    if (!s_events_initialized) return NULL;
-    return &s_data_event;
-}
-
-rb_event_t *gui_extract_get_space_event(void) {
-    if (!s_events_initialized) return NULL;
-    return &s_space_event;
-}
 

@@ -231,12 +231,19 @@ static inline void process_timed(panel_view_type_t view, void *state,
 // its own source channel (GDH per-pane source); a pane whose source has no
 // data this frame (no channel B, or that player channel paused) is skipped.
 static void process_config_panels(channel_panel_config_t *config,
+                                  int row,
                                   const int16_t *samples_a,
                                   const int16_t *samples_b,
                                   size_t count, uint32_t sample_rate) {
     if (!config || count == 0) return;
     const int16_t *left = (config->left_source == 1) ? samples_b : samples_a;
     if (left) process_timed(config->left_view, config->left_state, left, count, sample_rate);
+    /* Quad bottom row: no per-slot source, it reads its own row's channel. */
+    const int16_t *own = row ? samples_b : samples_a;
+    if (own)
+        for (int s = 2; s < panel_slot_count(config); ++s)
+            process_timed(panel_slot_view(config, s), panel_slot_state(config, s),
+                          own, count, sample_rate);
     if (config->split) {
         const int16_t *right = (config->right_source == 1) ? samples_b : samples_a;
         if (right) process_timed(config->right_view, config->right_state, right, count, sample_rate);
@@ -269,8 +276,8 @@ void panel_process_all(gui_app_t *app,
     s_prof_frames++;
 
     // Both rows; each panel picks A or B by its own source.
-    process_config_panels(&app->panel_config_a, samples_a, samples_b, count, sample_rate);
-    process_config_panels(&app->panel_config_b, samples_a, samples_b, count, sample_rate);
+    process_config_panels(&app->panel_config_a, 0, samples_a, samples_b, count, sample_rate);
+    process_config_panels(&app->panel_config_b, 1, samples_a, samples_b, count, sample_rate);
 
     panel_cfg_unlock(app);
     panel_prof_tick(app);

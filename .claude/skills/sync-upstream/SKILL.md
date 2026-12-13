@@ -73,17 +73,20 @@ Kept fork features (their conflicts resolve toward the fork, then re-check again
   (non-integers keep the default, as upstream's `gui_settings_paths_test` checks). Path
   helpers and pickers resolve toward upstream. The nine `ingest_*` keys are rows again.
 - **Net server** (`gui_net.c`): keep the fork's `/settings`, `/set` on the main thread, the
-  client settings view, the published snapshot (before the listener starts), the fanout +
-  buffer-manager write tap feeding `/rf` + `/baseband` from every backend, `--net-serve`,
+  client settings view, the published snapshot (before the listener starts), the
+  buffer-manager write tap (`server_write_tap`) feeding `/rf` + `/baseband` from every backend, `--net-serve`,
   `--net-client-probe`, `/device` before `/start` (5a92062). Take upstream's client side:
   the client record model (records locally; queued through
   `gui_app_service_local_record_request` because of the view swap), capture boundaries,
-  `rf_stream_ended`, stream revocation, the monitor transport. Drop upstream's
-  `gui_net_tap_rf/audio`, its capture-tap pointer and its fanout; the fork's
-  `gui_net_end_capture` ends the fork fanout's captures (`net_fanout_end_capture`) and the
-  `/rf` header and `/stats` carry the ids. Keep the GDH clean-end hunks in upstream's client
-  code: `client_capture_ended_cleanly` + `rf_capture_ended_clean` in the pump, the main-thread
-  handoff and `client_stop_ingest`, `!gui_net_client_capture_ended_clean(app)` in
+  `rf_stream_ended`, stream revocation, the monitor transport, and (since v1.2.9) upstream's
+  `net/gui_net_fanout.c` with its spool, RF pacing and byte-count clean end. Drop upstream's
+  `gui_net_tap_rf/audio` calls and its `server_capture_tap_*`; the fork's write tap pushes
+  into upstream's fanout (`net_fanout_push`, audio `net_fanout_push_stamped` at the RF write
+  position) and the fork's `gui_net_end_capture` publishes `ended_capture_id/_lost` BEFORE
+  `net_fanout_end_capture`. Keep the GDH clean-end hunks in upstream's client code: the
+  `ended_capture_lost` test after the byte check in `client_stream_complete`,
+  `gui_net_client_capture_ended_clean` returning `rf_stream_clean`,
+  `!gui_net_client_capture_ended_clean(app)` in
   `gui_record_check_source_tracking`, and `gui_net_note_failed_stop()` before
   `gui_app_stop_capture` at `misrc_gui.c`'s dropout stop and device timeout (a clean server
   stop is "Session complete" on the client, a server-side failure is not; guard "net capture
@@ -120,11 +123,11 @@ Kept fork features (their conflicts resolve toward the fork, then re-check again
 
 ```bash
 scripts/build-local.sh --clean                                   # build + --smoke-test
-python3 misrc_tools/test/ci_guard_tests.py --post-build --gui-path build-local/misrc_gui   # 116 PASS since v1.2.8 (88 static)
-meson test -C build-local                                         # 68 targets since v1.2.8; gui_rf_playback_start fails in upstream's own v1.2.8 tree too
+python3 misrc_tools/test/ci_guard_tests.py --post-build --gui-path build-local/misrc_gui   # 121 PASS since v1.2.9 (93 static)
+meson test -C build-local                                         # 80 targets since v1.2.9 (thread_rtkit skips without rtkit); gui_rf_playback_start fails in upstream's own tree too
 build-local/misrc_gui --capture-meta-selftest                     # capture metadata, sidecar, verdict, prompt cancel (scratch dirs)
 build-local/misrc_gui --config <scratch.json> --headless-record <dir> 4 [novideo raw]   # FLAC/RAW, true STREAMINFO count, both log blocks
-bash misrc_tools/test/net_settings_e2e.sh build-local/misrc_gui <free port>  # 33 PASS (5/5 runs at v1.2.7 after 5a92062 + 44c9f10), from the worktree root
+bash misrc_tools/test/net_settings_e2e.sh build-local/misrc_gui <free port>  # 39 PASS (3/3 runs at v1.2.9), from the worktree root
 build-local/misrc_gui --video-name-test                           # both auto-namers agree, FLAC and RAW
 ```
 
@@ -169,6 +172,7 @@ upstream's tree on every machine.
 
 | Sync | Conflicts |
 | --- | --- |
+| 2026-12-12, v1.2.9 (28 commits; exactly the tag, 4 macOS CXADC commits past it deferred) | 13 files. Reece: take **upstream's net fanout** (spool, pacing, byte-count clean end), keep the fork's write-tap feeder, port `ended_capture_lost` into `client_stream_complete`; the fork fanout and `net_fanout_harness.c` retired, `check_net_fanout_runtime` removed, "net capture boundaries" rewritten. `gui_net.c` 28 blocks (fork server + upstream stream code; `server_free` now destroys the fork's mutexes, after the `srv->app` block), `flac_writer.c/.h` (upstream's output queue + the fork's `last_write_errno` fed from both paths), `threading.h` (fork clamp, then upstream's rtkit fallback), `gui_capture.c` (realign + monitor tap; no `gui_net_tap_*`), `gui_record.c` (both start lines), `gui_app.h` (fork), `gui_dropdown.c` (`PANE_OP_LAYOUT` 0-3), `gui_panel.c/.h` + `panel_registry.c` (Quad slots with the fork's per-pane source on the top pair: `panel_slot_render_channel`, `process_config_panels(config, row, ...)`). Silent clashes: `s_callback_count` removed upstream, the fanout's pointer API, `client_get`'s signature, `net_cond_wait_ms` shim, the Quad Full right-click (`panel_channel_hidden`), widened `panel_view_*[64]` / `video_decoder_*[192]` ported to `gui_settings.h`, the pane-menu guard signature. Upstream's new GLFW probe exposed a stale `.deps/install` `.pc` prefix (a deleted worktree) that had silently linked system raylib 5.5 |
 | 2026-12-01, v1.2.8 + bc427ef (`edfa5f0`, 66 commits; merge `f5c03c8`) | 32 files. **Reece reversed the posture: upstream first.** Retired: the ordered record FIFO (upstream's spill now keeps order), the grow-only ring counters, the CXADC RF B toggle, client-records-on-server + `net_client_record_local`, the pre-adopted WAV API, the Local Save refusal. Kept: the net server + settings table, the fork features, and hunks for the local spill dir, the true FLAC count and no self-install. The fork's record features moved into the new `output/gui_record_gdh.c` (#included, `gui_record_gdh_*` hooks). Ingest metadata is back beside capture metadata (two buttons); Preview is last. `gui_record.c` 80 blocks, `gui_ui.c` 22, `gui_net.c` 18 (the fork server + upstream's client stream machinery; three seams lost a closing brace or a variable), `gui_cxadc.c` 9, `misrc_gui.c` 8. Silent clashes: the overlay `to_logical_w` division (again), `DEVICE_TYPE_RTLSDR` needs RTL-SDR to compile, the stub pair in `gui_playback_audio_stub.c` (now weak), the ingest rows positionally in the round-trip harness, the Clay-text guard (now function-scoped). Upstream's own failing test: `gui_rf_playback_start` |
 | 2026-11-11, v1.2.7 (`b5a3cf5`, 155 commits; merge `55ba9c3`) | 24 files: `gui_ui.c` (26 hunks: fork effective-recording model extended to the M-Client, upstream's mode toggle + hold menu replace the fork's direct-pick buttons by Reece's call); `gui_record.c` (14, toward the FIFO; Local Save and `gui_record_clock` dropped, macOS stops onto the session); `gui_net.c` (13: fork fanout/registry/`/set`, `/monitor/` routing on the shared listener, fanout telemetry from the fork's fanout); `misrc_gui.c` (8); `gui_cxadc.c` (6: open_count + upstream's Windows WMI fallback in the fork's per-card helper); `gui_settings.c` (fork + M-Client profile hooks; `gen_tape_format`, `monitor_local_save_*` appended); `gui_simulated.c` (upstream testgen + fork counter); `meson.build`; `build-deps-unix.sh`; 14 small. Silent clashes: `gui_net_is_client` now true in mode 4; hsdaoh Opus tap via the removed `gui_net_tap_audio`; `ingest_*` in `gui_monitor_settings.c`; stack buffer to CLAY_TEXT; overlay `to_logical_w`; unbounded opus/openh264 builds; three short guard windows; usage `%s` count. Reece's calls: exactly the tag (c1dae40 deferred), no self-install, Local Save refused, CLI true total_samples, upstream mode toggle. The e2e exposed two latent net races (5a92062, 44c9f10) |
 | 2026-10-21, v1.2.6 (`9c3894c`, 25 commits; merge `2deb08a`) | 14 files: `buffer_manager.c/.h` (observer + tap both); `meson.build` (hsdaoh probe combined, interleaved test blocks rebuilt); `gui_app.h` (fork); `gui_settings.c` (rebuilt: upstream helpers/pickers, fork load/save); `misrc_gui.c` (icons + modal frame, Space play/pause ahead of the net-aware disconnect, view_begin ahead of the shared layout); `gui_playback.c` (ABOVE); `gui_record.c` (session paths widened, `check_output_paths` + video/CC); `gui_extract.c` (unpack switch follows per-block B); `gui_cvbs.c`, `gui_vhs_fm.c`, `clay_renderer_raylib.c` (upstream); `gui_ui.c` (locks merged); `ci_guard_tests.py`. Silent clashes: `s_metadata_window_open`; defaults/sanitize/namer copies in the table; `gui_net.c` `val[600]`; two upstream tests written against upstream's settings/finalize; four stale guards. Reece adopted settings format 2, oversize-loads-empty, and upstream's `gui_font` measure |
@@ -187,4 +191,6 @@ Reece asks): `gui_rf_playback_start` aborts in upstream's own tree on wm
 (`start_test_fclose` assertion); `gui_capture_watchdog_test` fails to link without the weak
 stub pair; `DEVICE_TYPE_RTLSDR` is used unconditionally, so a build without RTL-SDR does not
 compile; `/start` before `/device` in upstream's net poll; `/rf` fed only from the hsdaoh
-callback.
+callback (`gui_net_tap_rf/audio`, still in v1.2.9); the stray `-Wcomment` at
+`gui_capture.c` (37351f8). Before building, check that `.deps/install`'s `.pc` files name the
+main checkout's prefix: a stale one now fails meson's GLFW probe instead of linking raylib 5.5.

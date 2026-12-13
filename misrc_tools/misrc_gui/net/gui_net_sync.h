@@ -1,7 +1,6 @@
 /*
  * MISRC GUI - Portable mutex / condition-variable shims for the networking
- * module. gui_net.c and gui_net_fanout.c share these so the fanout can be
- * compiled and exercised on its own (misrc_tools/test/net_fanout_harness.c).
+ * module (gui_net.c). Upstream's gui_net_fanout.c has its own since v1.2.9.
  */
 #ifndef GUI_NET_SYNC_H
 #define GUI_NET_SYNC_H
@@ -31,6 +30,7 @@
   static inline int net_cond_timedwait_ms(net_cond_t *c, net_mutex_t *m, int timeout_ms) {
       return SleepConditionVariableCS(c, m, (DWORD)timeout_ms) ? 0 : -1;
   }
+  #define net_cond_wait_ms(c, m, ms) ((void)SleepConditionVariableCS(c, m, (DWORD)(ms)))
 #else
   #include <errno.h>
   #include <pthread.h>
@@ -53,6 +53,9 @@
       if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
       return (pthread_cond_timedwait(c, m, &ts) == ETIMEDOUT) ? -1 : 0;
   }
+  /* Returns on a broadcast or after ms, whichever comes first (upstream's
+   * gui_net.c spelling of the timed wait). */
+  #define net_cond_wait_ms(c, m, ms) ((void)net_cond_timedwait_ms(c, m, (int)(ms)))
 #endif
 
 #endif /* GUI_NET_SYNC_H */

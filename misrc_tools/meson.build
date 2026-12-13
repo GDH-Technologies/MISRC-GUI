@@ -117,8 +117,8 @@ endif
 
 if host_system == 'linux'
   # Expose GNU extensions (cpu_set_t / CPU_* macros, sched_setaffinity,
-  # pthread_attr_setaffinity_np) used by the big.LITTLE thread affinity
-  # path in common/threading.h.
+  # pthread_attr_setaffinity_np) used by the core set affinity path in
+  # common/threading.h.
   cflags += ['-D_GNU_SOURCE']
 endif
 
@@ -696,13 +696,33 @@ if raylib_dep.found()
   # raylib's bundled GLFW exports it; else a system glfw3; else compile out.
   popout_probe = 'void *glfwCreateWindow(int, int, const char *, void *, void *);\n' + \
                  'int main(void) { return glfwCreateWindow(0, 0, 0, 0, 0) ? 0 : 0; }\n'
-  if host_system == 'android'
+  # The probe links static libraylib.a, so it needs the same platform libs the
+  # GUI links (gui_ldflags below). Without them it failed on Linux and macOS
+  # and those desktops fell back to Android's in-app panel full screen.
+  popout_probe_args = []
+  if host_system == 'linux'
+    popout_probe_args = ['-lGL', '-lm', '-lpthread', '-ldl', '-lrt', '-lX11']
+  elif host_system == 'darwin'
+    popout_probe_args = ['-Wl,-framework,OpenGL', '-Wl,-framework,Cocoa', '-Wl,-framework,IOKit',
+                         '-Wl,-framework,CoreAudio', '-Wl,-framework,CoreVideo']
+  elif host_system == 'windows' or host_system == 'cygwin'
+    popout_probe_args = ['-lopengl32', '-lgdi32', '-lwinmm']
+  endif
+  # Desktop builds must have real pop-out windows: a missing GLFW is a build
+  # error (default popout_panels=enabled), never a silent fall back to the
+  # Android full-screen panel. -Dpopout_panels=disabled opts out explicitly.
+  if host_system == 'android' or get_option('popout_panels').disabled()
+    message('Pop-out panels off: in-app panel full screen instead')
     gui_deps += [declare_dependency(compile_args: ['-DMISRC_POPOUT_DISABLED=1'])]
   elif not meson.get_compiler('c').links(popout_probe, dependencies: raylib_dep,
+                                         args: popout_probe_args,
                                          name: 'GLFW 3 through raylib (pop-out panels)')
     glfw_dep = dependency('glfw3', required: false)
     if glfw_dep.found()
       gui_deps += [glfw_dep]
+    elif get_option('popout_panels').enabled()
+      error('Pop-out panels need GLFW 3 (raylib\'s bundled GLFW or glfw3); ' +
+            'see meson-log.txt for the failed link, or pass -Dpopout_panels=disabled')
     else
       message('Pop-out panels disabled: no GLFW 3 through raylib or glfw3')
       gui_deps += [declare_dependency(compile_args: ['-DMISRC_POPOUT_DISABLED=1'])]
@@ -835,6 +855,9 @@ if raylib_dep.found()
   elif host_system == 'linux'
     gui_ldflags += ['-lGL', '-lm', '-lpthread', '-ldl', '-lrt', '-lX11']
     sources_gui += 'misrc_capture/simple_capture/simple_capture_v4l2.c'
+    # rtkit priority fallback for the capture threads (libsystemd's sd-bus,
+    # dlopen'd at run time - no build dependency; see common/threading.h)
+    sources_gui += 'common/thread_rtkit.c'
   elif host_system == 'android'
     # NativeActivity + raylib rcore_android.c use EGL + GLES. raylib 5.5 links
     # GLESv2 (see cmake/LibraryConfigurations.cmake); we also link GLESv3
@@ -890,6 +913,14 @@ if raylib_dep.found()
     'misrc_gui/processing/gui_sdr_rf.c',
     dependencies: sdr_rf_deps, c_args: cflags + ['-fno-fast-math'], pic: true)
   gui_extra_link_with = [sdr_rf_lib]
+  # Compile separately with strict float arithmetic: the corner positions must
+  # match raylib's DrawLineEx() bit for bit (see test gui_polyline_ab).
+  polyline_cflags = gui_cflags + ['-fno-fast-math', '-ffp-contract=off']
+  polyline_lib = static_library('gui_polyline',
+    'misrc_gui/visualization/gui_polyline.c',
+    dependencies: [raylib_dep.partial_dependency(compile_args: true, includes: true)],
+    c_args: polyline_cflags, pic: true)
+  gui_extra_link_with += [polyline_lib]
   if host_system != 'android'
     misrc_capture_cli_lib = static_library('misrc_capture_cli',
                 'misrc_capture/misrc_capture.c',
@@ -934,6 +965,14 @@ if raylib_dep.found()
       dependencies: [raylib_dep], c_args: cflags, link_args: gui_ldflags)
     test('gui_font', font_test)
 
+    # Waveform trace drawing: gui_draw_polyline() against DrawLineEx() per
+    # segment, pixel for pixel on the real GPU. Skips (77) without a display.
+    polyline_ab_test = executable('gui_polyline_ab_test',
+      'test/gui_polyline_ab_harness.c',
+      dependencies: [raylib_dep], c_args: gui_cflags, link_args: gui_ldflags,
+      link_with: [polyline_lib])
+    test('gui_polyline_ab', polyline_ab_test, timeout: 180)
+
     # Exercise the real overlay layout/click code with drawing stubs, without
     # opening a window or linking capture backends. LTO drops unrelated code
     # from the included waveform implementation, including in debug builds.
@@ -969,6 +1008,14 @@ if raylib_dep.found()
       c_args: gui_cflags,
     )
     test('gui_caption_logic', caption_logic_test)
+
+    # Paused step presentation in lockstep (core/gui_step_sync.h): the Video
+    # panel and the Spectro show a new playhead in the same drawn frame.
+    step_sync_test = executable('gui_step_sync_test',
+      ['test/gui_step_sync_test.c'],
+      c_args: gui_cflags,
+    )
+    test('gui_step_sync', step_sync_test)
 
     fft_label_test = executable('gui_fft_label_test',
       ['test/gui_fft_label_harness.c', 'misrc_gui/ui/gui_chrome_hide.c',
@@ -1418,6 +1465,14 @@ rf_resampler_test = executable('gui_rf_resampler_test',
   ['test/gui_rf_resampler_test.c', 'misrc_gui/signal/gui_rf_resampler.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
 test('gui_rf_resampler', rf_resampler_test)
+# Block halfband decimator against the per-sample filter, bit for bit. Strict
+# IEEE arithmetic on both sides so the comparison holds on every compiler.
+rf_resampler_exact_test = executable('gui_rf_resampler_exact_test',
+  ['test/gui_rf_resampler_exact_test.c', 'misrc_gui/signal/gui_rf_resampler.c'],
+  dependencies: rf_test_deps,
+  c_args: cflags + ['-O3', '-fno-fast-math', '-ffp-contract=off'],
+  link_args: ldflags)
+test('gui_rf_resampler_exact', rf_resampler_exact_test)
 hifi_narrow_test = executable('gui_hifi_narrow_test',
   ['test/gui_hifi_narrow_test.c', 'misrc_gui/signal/gui_rf_resampler.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
@@ -1451,6 +1506,13 @@ rf_marks_test = executable('gui_rf_stream_marks_test',
   ['test/gui_rf_stream_marks_test.c','misrc_gui/processing/gui_rf_stream_marks.c'],
   dependencies: [dependency('threads')], c_args: cflags, link_args: ldflags)
 test('gui_rf_stream_marks', rf_marks_test)
+# Legacy /rf and /baseband fanout: byte-exact delivery through memory and
+# the disk spool (slow stream), queue and spool limits, capture boundaries,
+# audio paced by RF. Spool files go to the build folder and have no names.
+net_fanout_test = executable('gui_net_fanout_test',
+  ['test/gui_net_fanout_test.c', 'misrc_gui/net/gui_net_fanout.c', 'common/file_utils.c'],
+  dependencies: [dependency('threads')], c_args: cflags, link_args: ldflags)
+test('gui_net_fanout', net_fanout_test, args: [meson.current_build_dir()], timeout: 120)
 rf_pressure_test = executable('gui_rf_preview_pressure_test',
   ['test/gui_rf_preview_pressure_test.c', 'misrc_gui/processing/gui_rf_preview_pressure.c'],
   c_args: cflags)
@@ -1459,6 +1521,48 @@ rf_policy_test = executable('gui_rf_preview_policy_test',
   ['test/gui_rf_preview_policy_test.c', 'misrc_gui/processing/gui_rf_preview_policy.c'],
   c_args: cflags)
 test('gui_rf_preview_policy', rf_policy_test)
+
+if host_system == 'linux'
+  # MISRC's core policy (common/threading.h): half the fast cluster (at
+  # least 4, no cap) on desktops, every core on low-power systems, turbo
+  # bins are not a big.LITTLE cluster, user affinity limits kept.
+  thread_core_set_test = executable('thread_core_set_test',
+    ['test/thread_core_set_test.c'],
+    dependencies: [dependency('threads')],
+    c_args: cflags,
+    link_args: ldflags)
+  test('thread_core_set', thread_core_set_test)
+  # rtkit priority fallback (common/thread_rtkit.c): skipped (77) where
+  # rtkit or an active session is missing (CI runners, SSH).
+  thread_rtkit_test = executable('thread_rtkit_test',
+    ['test/thread_rtkit_test.c', 'common/thread_rtkit.c'],
+    dependencies: [dependency('threads')],
+    c_args: cflags,
+    link_args: ldflags + ['-ldl'])
+  test('thread_rtkit', thread_rtkit_test)
+  if flac_dep.found()
+    # Low-power core policy: libFLAC's encoder workers spread over every
+    # core while the writer keeps to the fast cluster (synthetic policy).
+    flac_writer_spread_test = executable('flac_writer_spread_test',
+      ['test/flac_writer_spread_test.c', 'common/flac_writer.c'],
+      dependencies: [flac_dep, dependency('threads')],
+      c_args: cflags,
+      link_args: ldflags)
+    test('flac_writer_spread', flac_writer_spread_test)
+  endif
+endif
+
+if flac_dep.found()
+  # FLAC writer output queue (common/flac_writer.c, async_output_bytes): files
+  # identical to direct writes, the encoder waits only when the queue is
+  # full, a failed write fails the encode.
+  flac_writer_async_test = executable('flac_writer_async_test',
+    ['test/flac_writer_async_test.c', 'common/flac_writer.c'],
+    dependencies: [flac_dep, dependency('threads')],
+    c_args: cflags,
+    link_args: ldflags)
+  test('flac_writer_async', flac_writer_async_test, timeout: 120)
+endif
 
 if windows_flac_affinity_deps.length() > 0
   flac_writer_affinity_test = executable('flac_writer_affinity_test',
@@ -1548,6 +1652,32 @@ ringbuffer_wrap_test = executable('ringbuffer_wrap_test',
   c_args: cflags,
 )
 test('ringbuffer_wrap', ringbuffer_wrap_test)
+
+# RF sample alignment across frames the capture device tore under USB
+# back-pressure (tolerated by the parser, odd 16-bit word count).
+frame_parser_realign_test = executable('frame_parser_realign_test',
+  ['test/frame_parser_realign_test.c', 'common/frame_parser.c'],
+  include_directories: include_directories('common'),
+  dependencies: [hsdaoh_dep],
+  c_args: cflags,
+)
+test('frame_parser_realign', frame_parser_realign_test)
+
+# Line CRC: carry-less multiply folding against the byte-wise table.
+frame_crc16_test = executable('frame_crc16_test',
+  'test/frame_crc16_test.c',
+  include_directories: include_directories('common'),
+  dependencies: [hsdaoh_dep],
+  c_args: cflags,
+)
+test('frame_crc16', frame_crc16_test)
+
+# Extraction-thread clip / peak kernels against the per-sample definition.
+rf_level_stats_test = executable('gui_rf_level_stats_test',
+  'test/gui_rf_level_stats_test.c',
+  c_args: cflags,
+)
+test('gui_rf_level_stats', rf_level_stats_test)
 
 # Byte-exact direct RAW record path: the real tap push + writer thread
 # against the real buffer manager/ringbuffer, with an in-memory spill stub
