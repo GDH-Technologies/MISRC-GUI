@@ -18,6 +18,23 @@ verify_commands = [
   "build-local/misrc_gui --smoke-test",
 ]
 cross_repo_targets = ["GDH-Technologies/digitization-toolkit", "GDH-Technologies/cxadc-linux"]
+# Suggested `Area:` names for PR titles (/gdh-github:open-pr).
+pr_areas = [
+  "RF Preview",
+  "Capture devices",
+  "Scopes",
+  "Monitor & Remote",
+  "HiFi",
+  "Playback",
+  "USB reference",
+  "Capture metadata",
+  "Streaming",
+  "Net server",
+  "CI",
+  "Deploy",
+  "Upstream sync",
+  "Claude config",
+]
 
 [github.priority_examples]
 urgent = "Samples being lost or corrupted right now, or no rig can capture."
