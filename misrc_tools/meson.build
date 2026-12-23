@@ -107,6 +107,10 @@ host_cpu_family = host_machine.cpu_family()
 
 host_system = host_machine.system()
 windows_static_deps = host_system == 'windows' or host_system == 'cygwin'
+# Browser build (Emscripten, web/emscripten-cross.ini): simulator only. No USB
+# devices, no CLI tools, no tests; the GUI is linked to misrc_gui.js + .wasm.
+# See web/README.md.
+is_web = host_system == 'emscripten'
 if host_system == 'windows'
   ldflags += ['-lshell32']
 endif
@@ -125,6 +129,41 @@ endif
 if host_system != 'windows' and host_system != 'cygwin'
   # Expose POSIX APIs like clock_gettime/nanosleep and types like ssize_t.
   cflags += ['-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE']
+endif
+
+# Branch padding for Intel's Skylake family (Skylake to Cascade Lake; Intel
+# notice 000055650, the "Jump Conditional Code" erratum). On those CPUs a jump
+# that crosses or ends on a 32-byte boundary is kept out of the
+# decoded-instruction cache, and which jumps do so changes with every edit to
+# a source file. The assembler option pads the code so that none does.
+# Measured 2026-12-17, i9-7980XE, GCC 11.4 on Linux:
+# - gain there: CVBS panel decode 10-13 % faster (PAL 0.60x -> 0.52x of real
+#   time, NTSC 0.57x -> 0.51x, SECAM 0.68x -> 0.61x), and two builds of the
+#   same source time the same again (they differed by about 5 % either way);
+# - cost everywhere: misrc_gui 0.9 % larger (64 KB), and 0.8-1.1 % more
+#   instructions executed on that path, all of them padding. Not timed on a
+#   CPU without the erratum.
+# The link line needs the option too: with LTO the code is generated there.
+# GCC on x86 Linux and Windows only. clang spells the option differently and
+# is left alone, so macOS and Android builds are unchanged.
+# -Dbranch_padding=disabled builds without it.
+branch_padding = get_option('branch_padding')
+branch_padding_arg = '-Wa,-mbranches-within-32B-boundaries'
+branch_padding_target = ((host_cpu_family == 'x86_64' or host_cpu_family == 'x86') and
+                         (host_system == 'linux' or host_system == 'windows' or host_system == 'cygwin') and
+                         meson.get_compiler('c').get_id() == 'gcc')
+if branch_padding.disabled()
+  message('Branch padding (Intel JCC erratum): disabled by option')
+elif debug_build and not branch_padding.enabled()
+  message('Branch padding (Intel JCC erratum): off in debug builds')
+elif branch_padding_target and meson.get_compiler('c').has_argument(branch_padding_arg)
+  add_project_arguments(branch_padding_arg, language: 'c')
+  add_project_link_arguments(branch_padding_arg, language: 'c')
+  message('Branch padding (Intel JCC erratum): on')
+elif branch_padding.enabled()
+  error('branch_padding=enabled needs GCC on x86 Linux or Windows and an assembler that accepts ' + branch_padding_arg)
+else
+  message('Branch padding (Intel JCC erratum): not used for this target')
 endif
 
 if host_cpu_family == 'x86_64'
@@ -200,7 +239,11 @@ foreach _libdir : ['lib', 'lib64']
   endforeach
 endforeach
 
-if vendored_pc_dir != ''
+if is_web
+  # web/build-deps-web.sh installs a zero-device hsdaoh stub (no USB in a
+  # browser) into .deps/install-web.
+  hsdaoh_dep = dependency('hsdaoh')
+elif vendored_pc_dir != ''
   hs_cflags = run_command('pkg-config', '--cflags', hsdaoh_pc_name,
                           env: {'PKG_CONFIG_PATH': vendored_pc_dir}, check: true).stdout().strip().split()
   hs_libs = run_command('pkg-config', '--libs', hsdaoh_pc_name,
@@ -349,6 +392,47 @@ else
   message('libusb-1.0 not found, building without DdD support. Use -Dddd=enabled to make this a hard error.')
 endif
 
+# Magewell Pro Capture raw-ADC backend (Windows only). The driver is the Rust
+# workspace in third_party/mwadc, a mirror of https://github.com/JonasCz/mwadc
+# (make mwadc changes there, see third_party/mwadc/AGENTS.md). gui_mwadc.c only
+# uses its C header and loads mwadc_ffi.dll at run time, so the device simply
+# does not appear when the DLL or the card is missing. When cargo is found, the
+# build also compiles the C API crate and puts mwadc_ffi.dll next to the GUI
+# binary (the standalone mwadc.exe CLI is not built here).
+mwadc_enabled = false
+if host_system == 'windows' and not get_option('mwadc').disabled()
+  cflags += ['-DENABLE_MWADC=1']
+  mwadc_enabled = true
+  mwadc_cargo = find_program('cargo', required: get_option('mwadc'), native: true)
+  if mwadc_cargo.found()
+    message('Building the Magewell raw-ADC backend and mwadc_ffi.dll from third_party/mwadc (cargo)')
+    mwadc_python = find_program('python3', 'python', native: true)
+    custom_target('mwadc',
+      output: ['mwadc_ffi.dll'],
+      command: [mwadc_python, files('../third_party/mwadc/scripts/meson-cargo.py'),
+                mwadc_cargo, meson.current_source_dir() / '../third_party/mwadc',
+                meson.current_build_dir() / 'mwadc-cargo',
+                get_option('debug') ? 'debug' : 'release', '@OUTPUT@'],
+      build_by_default: true,
+      build_always_stale: true,  # cargo tracks its own sources
+      console: true,
+      install: true,
+      install_dir: get_option('bindir'))
+  else
+    message('Building the Magewell raw-ADC backend; cargo not found, so mwadc_ffi.dll is not built')
+  endif
+elif host_system != 'android' and not is_web and not get_option('mwadc').disabled()
+  # Linux / macOS desktop: no mwadc_ffi yet, so the backend is built for the
+  # device simulator only (--simulate-device magewell, gui_device_sim.c), to
+  # check the Magewell UX without a card. gui_mwadc.c is compiled unmodified
+  # through gui_mwadc_posix.c; without the flag no Magewell device is listed.
+  cflags += ['-DENABLE_MWADC=1']
+  mwadc_enabled = true
+  message('Building the Magewell raw-ADC backend for --simulate-device only (no card support on this OS)')
+elif get_option('mwadc').enabled()
+  error('The Magewell raw-ADC backend (mwadc) is not available on Android or the web build')
+endif
+
 # RTL-SDR support (optional, librtlsdr + libusb-1.0 on all platforms).
 # The RTL-SDR raw I/Q backend (gui_rtlsdr.c) is only compiled when librtlsdr
 # is found; the device-agnostic Demod panel (gui_demod.c) is always compiled.
@@ -444,7 +528,8 @@ endif
 # The CLI tools (misrc_extract, misrc_capture) are not built for Android: an
 # APK has no terminal to run them, and they would only add cross-link risk.
 # The Android build target is the libmisrc_gui.so NativeActivity library below.
-if host_system != 'android'
+# The web build has no command line either.
+if host_system != 'android' and not is_web
   extract_exe = executable('misrc_extract',
                 sources_extract,
                 dependencies: [],
@@ -462,6 +547,10 @@ if host_system != 'android'
         args: [files('test/gui_macos_cxadc_reconnect_test.py')])
       test('gui_macos_cxadc_stream', path_test_python,
         args: [files('test/gui_macos_cxadc_stream_test.py')])
+      test('gui_macos_cxadc_launch', path_test_python,
+        args: [files('test/gui_macos_cxadc_launch_test.py')])
+      test('gui_macos_cxadc_rate_ui', path_test_python,
+        args: [files('test/gui_macos_cxadc_rate_ui_test.py')])
     endif
     test('path_io', path_test_python,
       args: [files('test/path_io_test.py'), path_io_test.full_path(), extract_exe.full_path()],
@@ -522,7 +611,11 @@ endif
 # LD DTS shares FFmpeg's audio codec libraries with Monitor Video. It needs
 # AVChannelLayout (FFmpeg 5.1+) but does not need libswscale.
 modern_codecs = get_option('modern_monitor_codecs')
-ffmpeg_static = windows_static_deps or host_system == 'android'
+# Static FFmpeg (pkg-config --static, so its private libraries and
+# frameworks link too): the Windows one-EXE and Android builds, and the
+# minimal FFmpeg the macOS Intel CI job links (-Dffmpeg_static=true,
+# scripts/build-monitor-ffmpeg-minimal.sh macos).
+ffmpeg_static = windows_static_deps or host_system == 'android' or get_option('ffmpeg_static')
 ffmpeg_required = raylib_dep.found() and modern_codecs.enabled()
 avcodec_dep = dependency('libavcodec', required: ffmpeg_required, static: ffmpeg_static)
 avutil_dep = dependency('libavutil', required: ffmpeg_required, static: ffmpeg_static)
@@ -551,6 +644,8 @@ if raylib_dep.found()
     # Release updater (releases page button + auto-patch manifest + confirmed
     # self-update; unit-tested by test/gui_updater_test.c)
     'misrc_gui/core/gui_updater.c',
+    # Debug mode: --debug / --debug-log (unit-tested by test/gui_debug_test.c)
+    'misrc_gui/core/gui_debug.c',
     # Input
     'misrc_gui/input/gui_capture.c',
     'misrc_gui/input/gui_cxadc.c',
@@ -617,6 +712,8 @@ if raylib_dep.found()
     # Server/Client networking (cxadc_vhs_server-style peer mode)
     'misrc_gui/net/gui_net.c',
     'misrc_gui/net/gui_net_fanout.c',
+    # Stop callout: local stop link with other capture apps (127.0.0.1:28092)
+    'misrc_gui/net/gui_stop_callout.c',
     'misrc_gui/net/gui_monitor_transport.c',
     'misrc_gui/net/gui_monitor_audio.c',
     'misrc_gui/net/gui_monitor_settings.c',
@@ -683,6 +780,18 @@ if raylib_dep.found()
     endif
   endif
 
+  # Magewell raw-ADC backend (run-time loaded mwadc_ffi.dll)
+  if mwadc_enabled
+    if host_system == 'windows'
+      sources_gui += ['misrc_gui/input/gui_mwadc.c', 'misrc_gui/ui/gui_ui_mwadc.c',
+                      'misrc_gui/input/gui_mwadc_bundle.c']
+    else
+      sources_gui += ['misrc_gui/input/gui_mwadc_posix.c', 'misrc_gui/ui/gui_ui_mwadc.c']
+    endif
+  endif
+  # --simulate-device: lists devices that are not attached (UX checks).
+  sources_gui += ['misrc_gui/input/gui_device_sim.c', 'misrc_gui/input/gui_device_sim_standin.c']
+
   # Add RTL-SDR support to GUI if available
   if rtlsdr_enabled
     sources_gui += 'misrc_gui/input/gui_rtlsdr.c'
@@ -711,7 +820,7 @@ if raylib_dep.found()
   # Desktop builds must have real pop-out windows: a missing GLFW is a build
   # error (default popout_panels=enabled), never a silent fall back to the
   # Android full-screen panel. -Dpopout_panels=disabled opts out explicitly.
-  if host_system == 'android' or get_option('popout_panels').disabled()
+  if host_system == 'android' or is_web or get_option('popout_panels').disabled()
     message('Pop-out panels off: in-app panel full screen instead')
     gui_deps += [declare_dependency(compile_args: ['-DMISRC_POPOUT_DISABLED=1'])]
   elif not meson.get_compiler('c').links(popout_probe, dependencies: raylib_dep,
@@ -740,7 +849,12 @@ if raylib_dep.found()
   # OpenH264 is mandatory for the Monitor Client's video feature. Do not
   # silently produce an apparently successful GUI without H.264 support.
   openh264_dep = dependency('openh264', required: false, static: windows_static_deps or host_system == 'android')
-  if openh264_dep.found()
+  if is_web
+    # The browser build has no network Monitor (a page cannot open raw
+    # TCP/UDP sockets), so the H.264 Monitor video decoder is left out.
+    message('Web build: Monitor H.264 video left out (no network modes)')
+    openh264_define = '-DMISRC_HAVE_OPENH264=0'
+  elif openh264_dep.found()
     gui_deps += [openh264_dep]
     # GUI is C, while the static OpenH264 archive uses the C++ runtime.
     # Link the runtime AFTER OpenH264 to resolve RTTI/new/delete on MinGW
@@ -880,6 +994,30 @@ if raylib_dep.found()
     gui_ldflags += ['-Wl,-framework,AVFoundation', '-Wl,-framework,CoreMedia', '-Wl,-framework,Security']
     sources_gui += 'misrc_capture/simple_capture/simple_capture_avfoundation.m'
     sources_gui += 'misrc_gui/input/gui_cxadc_macos.c'
+  elif is_web
+    # raylib PLATFORM=Web (Emscripten GLFW, WebGL 2 = GLES 3.0). Threads are
+    # Web Workers sharing one SharedArrayBuffer memory, so the page must be
+    # cross-origin isolated (COOP/COEP headers, or web/coi-serviceworker.js
+    # on hosts such as GitHub Pages that cannot set headers).
+    # ASYNCIFY lets the desktop `while (!WindowShouldClose())` loop run
+    # unchanged: raylib's web WindowShouldClose() yields to the browser with
+    # emscripten_sleep(). IGNORE_INDIRECT keeps the instrumentation to the
+    # direct main -> WindowShouldClose path (decoders stay uninstrumented).
+    # -msimd128: wasm SIMD (every current browser; Safari since 16.4) so
+    # the -ftree-vectorize loops vectorize as they do with SSE/NEON.
+    gui_cflags += ['-DGRAPHICS_API_OPENGL_ES3', '-msimd128']
+    gui_ldflags += ['-sUSE_GLFW=3', '-sMIN_WEBGL_VERSION=2', '-sMAX_WEBGL_VERSION=2',
+                    '-sASYNCIFY=1', '-sASYNCIFY_IGNORE_INDIRECT=1', '-sASYNCIFY_STACK_SIZE=65536',
+                    '-sALLOW_MEMORY_GROWTH=1', '-sINITIAL_MEMORY=512MB', '-sMAXIMUM_MEMORY=4GB',
+                    '-sSTACK_SIZE=2MB', '-sDEFAULT_PTHREAD_STACK_SIZE=2MB',
+                    '-sPTHREAD_POOL_SIZE=24', '-sENVIRONMENT=web,worker',
+                    '-sEXIT_RUNTIME=0', '-sFORCE_FILESYSTEM=1',
+                    # HEAPF32: raylib's miniaudio reads Module.HEAPF32 in its Web
+                    # Audio callback (Audio Mon aborted without it).
+                    '-sEXPORTED_RUNTIME_METHODS=FS,callMain,HEAPF32',
+                    '-sEXPORTED_FUNCTIONS=_main,_malloc,_free',
+                    '--profiling-funcs', '-lm']
+    sources_gui += 'misrc_capture/simple_capture/simple_capture_android.c'
   endif
 
   gui_includes = include_directories('misrc_gui/ui')
@@ -891,11 +1029,30 @@ if raylib_dep.found()
   if host_system == 'windows' or host_system == 'cygwin'
     windows_mod = import('windows')
     gui_win_resources = windows_mod.compile_resources('misrc_gui/assets/misrc_gui.rc')
+    # -Dmwadc_dll=<path>: bundle a prebuilt mwadc_ffi.dll inside the exe (the
+    # release stays a single MISRC.exe; gui_mwadc_bundle.c extracts it).
+    mwadc_dll = get_option('mwadc_dll')
+    if mwadc_enabled and mwadc_dll != ''
+      if not fs.is_file(mwadc_dll)
+        error('-Dmwadc_dll: no such file: ' + mwadc_dll)
+      endif
+      mwadc_rc_conf = configuration_data()
+      mwadc_rc_conf.set('MWADC_DLL', mwadc_dll.replace('\\', '/'))
+      mwadc_rc = configure_file(input: 'misrc_gui/assets/mwadc_bundle.rc.in',
+                                output: 'mwadc_bundle.rc',
+                                configuration: mwadc_rc_conf)
+      gui_win_resources += windows_mod.compile_resources(mwadc_rc, depend_files: [mwadc_dll])
+      gui_cflags += ['-DMWADC_BUNDLED_DLL=1']
+      message('Bundling ' + mwadc_dll + ' inside the GUI executable')
+    endif
   endif
 
   # Headless CLI capture mode: compile misrc_capture.c into the GUI binary
   # (non-Android only) with main renamed to misrc_capture_main, so the GUI
   # binary can run as the full misrc_capture CLI when capture args are passed.
+  # MISRC_CAPTURE_EMBEDDED: that main takes the command line the GUI gives it
+  # (UTF-8 already, without the GUI's --debug / --debug-log <file>) and does
+  # not read the process's own again, which on Windows would bring them back.
   # The static lib's extern symbols (usage/list_devices/audio_file_writer/etc.)
   # are unique to this TU and don't collide with the GUI's; common symbols are
   # resolved from the GUI's own common/ objects at link time.
@@ -921,13 +1078,13 @@ if raylib_dep.found()
     dependencies: [raylib_dep.partial_dependency(compile_args: true, includes: true)],
     c_args: polyline_cflags, pic: true)
   gui_extra_link_with += [polyline_lib]
-  if host_system != 'android'
+  if host_system != 'android' and not is_web
     misrc_capture_cli_lib = static_library('misrc_capture_cli',
                 'misrc_capture/misrc_capture.c',
                 version_target,
                 include_directories: include_directories('misrc_capture'),
                 dependencies: deps,
-                c_args: cflags + ['-Dmain=misrc_capture_main'])
+                c_args: cflags + ['-Dmain=misrc_capture_main', '-DMISRC_CAPTURE_EMBEDDED=1'])
     gui_extra_link_with += [ misrc_capture_cli_lib ]
   endif
 
@@ -945,6 +1102,17 @@ if raylib_dep.found()
                 link_with: gui_extra_link_with,
                 c_args: gui_cflags,
                 install: true)
+  elif is_web
+    # misrc_gui.js + misrc_gui.wasm; web/index.html is the page around them.
+    misrc_gui_exe = executable('misrc_gui',
+                sources_gui,
+                dependencies: gui_deps,
+                include_directories: gui_includes,
+                link_args: gui_ldflags,
+                link_with: gui_extra_link_with,
+                c_args: gui_cflags,
+                name_suffix: 'js',
+                install: true)
   else
     # Captured into misrc_gui_exe so the update_cli test can depend on the
     # real built binary (it drives the headless update CLI end to end).
@@ -959,6 +1127,10 @@ if raylib_dep.found()
                 install: true)
   endif
 
+  if is_web
+    message('Web build: GUI only (no tests, no CLI tools)')
+    subdir_done()
+  endif
   if host_system != 'android'
     font_test = executable('gui_font_test',
       ['test/gui_font_test.c', 'common/file_utils.c'],
@@ -982,8 +1154,11 @@ if raylib_dep.found()
     endforeach
     overlay_test_deps += meson.get_compiler('c').find_library('m', required: false)
     if rtlsdr_enabled
+      # common/file_utils.c: threading.h's core-policy sysfs readers open
+      # through file_open_read_utf8 (see threading.h; same for the other
+      # thrd_create_with_priority / core-policy targets below).
       rtl_settling_test = executable('gui_rtlsdr_settling_test',
-        'test/gui_rtlsdr_settling_test.c',
+        ['test/gui_rtlsdr_settling_test.c', 'common/file_utils.c'],
         dependencies: overlay_test_deps + [dependency('threads')],
         include_directories: gui_includes, c_args: cflags,
         override_options: ['b_ndebug=false'])
@@ -1067,6 +1242,14 @@ if raylib_dep.found()
     if path_test_python.found()
       test('update_cli', path_test_python,
         args: [files('test/update_cli_test.py'), misrc_gui_exe.full_path()],
+        depends: [misrc_gui_exe])
+      # Debug mode end-to-end: the REAL misrc_gui binary with --debug and
+      # --debug-log <file> on paths that end before a window opens. Checks
+      # that --debug stays a GUI flag wherever it stands, the header comes
+      # first, the log file takes stdout and stderr, a new run starts it
+      # empty and a restarted instance continues it.
+      test('debug_cli', path_test_python,
+        args: [files('test/debug_cli_test.py'), misrc_gui_exe.full_path()],
         depends: [misrc_gui_exe])
     endif
     if flac_dep.found()
@@ -1225,7 +1408,11 @@ if raylib_dep.found()
       link_args: ldflags,
       override_options: ['b_lto=true', 'optimization=2'],
     )
-        test('gui_cvbs_baseband', cvbs_baseband_test, timeout: 120)
+        # Measured ~142 s on an 18-core desktop (over the old 120 s budget).
+        # 2026-12-17, i9-7980XE, idle: 136 s built with GCC 11.4, 155 s with
+        # clang 14 (the Levels: Fixed cold-start cases added ~17 s). The
+        # budget keeps more than twice the slower of the two.
+        test('gui_cvbs_baseband', cvbs_baseband_test, timeout: 360)
     cvbs_field_order_test = executable('gui_cvbs_field_order_test',
       ['test/gui_cvbs_field_order_test.c', 'common/rb_event.c', 'misrc_gui/signal/gui_trigger.c', 'misrc_gui/signal/gui_hs_trigger.c',
        'misrc_gui/signal/gui_vectorscope.c', 'misrc_gui/signal/gui_wfm.c',
@@ -1288,10 +1475,12 @@ if raylib_dep.found()
       ['test/gui_audio_hifi_monitor_test.c', 'misrc_gui/output/gui_stream_sync.c'],
       dependencies: overlay_test_deps + [dependency('threads')],
       include_directories: gui_includes, c_args: gui_cflags, link_args: ldflags)
-    test('gui_audio_hifi_monitor', audio_hifi_monitor_test)
+    # Real-time paced audio work: ~32 s measured on an 18-core desktop (the
+    # default 30 s budget timed it out); keep headroom for slower CI runners.
+    test('gui_audio_hifi_monitor', audio_hifi_monitor_test, timeout: 90)
     if soxr_dep.found()
       audio_soxr_lifecycle_test = executable('gui_audio_soxr_lifecycle_test',
-        ['test/gui_audio_soxr_lifecycle_test.c', 'misrc_gui/output/gui_stream_sync.c'],
+        ['test/gui_audio_soxr_lifecycle_test.c', 'misrc_gui/output/gui_stream_sync.c', 'common/file_utils.c'],
         dependencies: overlay_test_deps + [dependency('threads')],
         include_directories: gui_includes, c_args: gui_cflags, link_args: ldflags)
       test('gui_audio_soxr_lifecycle', audio_soxr_lifecycle_test)
@@ -1303,7 +1492,9 @@ if raylib_dep.found()
        'test/gui_playback_audio_stub.c'],
       dependencies: overlay_test_deps + [dependency('threads')],
       include_directories: gui_includes,
-      c_args: gui_cflags,
+      # This TU compiles gui_capture.c itself (the real gui_app_start/stop_
+      # capture); the audio stub must omit its shims or the link sees both.
+      c_args: gui_cflags + ['-DGUI_PLAYBACK_AUDIO_STUB_OMIT_CAPTURE_START'],
       link_args: ldflags,
       override_options: ['b_lto=true', 'optimization=2'],
     )
@@ -1450,6 +1641,12 @@ cut_markers_test = executable('gui_cut_markers_test',
   ['test/gui_cut_markers_test.c', 'misrc_gui/input/gui_cut_markers.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
 test('gui_cut_markers', cut_markers_test, timeout: 60)
+# Debug mode (--debug / --debug-log): the command-line scan, the environment
+# switches, and the log file taking stdout and stderr (new and continued run).
+gui_debug_test = executable('gui_debug_test',
+  ['test/gui_debug_test.c', 'misrc_gui/core/gui_debug.c'],
+  dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
+test('gui_debug', gui_debug_test, timeout: 60)
 hifi_probe_test = executable('gui_hifi_probe_test',
   ['test/gui_hifi_probe_test.c', 'misrc_gui/signal/gui_hifi_probe.c'],
   dependencies: rf_test_deps, c_args: rf_test_cflags, link_args: ldflags)
@@ -1513,6 +1710,17 @@ net_fanout_test = executable('gui_net_fanout_test',
   ['test/gui_net_fanout_test.c', 'misrc_gui/net/gui_net_fanout.c', 'common/file_utils.c'],
   dependencies: [dependency('threads')], c_args: cflags, link_args: ldflags)
 test('gui_net_fanout', net_fanout_test, args: [meson.current_build_dir()], timeout: 120)
+# Stop callout: hub / client roles on a test port, stops with their reasons
+# to every linked app, relay, hub takeover, the exit stop sent at shutdown,
+# a port held by another program, and the raw text protocol (POSIX).
+stop_callout_test_ldflags = ldflags
+if host_system == 'windows'
+  stop_callout_test_ldflags += ['-lws2_32']
+endif
+stop_callout_test = executable('gui_stop_callout_test',
+  ['test/gui_stop_callout_test.c', 'misrc_gui/net/gui_stop_callout.c'],
+  dependencies: [dependency('threads')], c_args: cflags, link_args: stop_callout_test_ldflags)
+test('gui_stop_callout', stop_callout_test, timeout: 60)
 rf_pressure_test = executable('gui_rf_preview_pressure_test',
   ['test/gui_rf_preview_pressure_test.c', 'misrc_gui/processing/gui_rf_preview_pressure.c'],
   c_args: cflags)
@@ -1527,7 +1735,7 @@ if host_system == 'linux'
   # least 4, no cap) on desktops, every core on low-power systems, turbo
   # bins are not a big.LITTLE cluster, user affinity limits kept.
   thread_core_set_test = executable('thread_core_set_test',
-    ['test/thread_core_set_test.c'],
+    ['test/thread_core_set_test.c', 'common/file_utils.c'],
     dependencies: [dependency('threads')],
     c_args: cflags,
     link_args: ldflags)
@@ -1535,7 +1743,7 @@ if host_system == 'linux'
   # rtkit priority fallback (common/thread_rtkit.c): skipped (77) where
   # rtkit or an active session is missing (CI runners, SSH).
   thread_rtkit_test = executable('thread_rtkit_test',
-    ['test/thread_rtkit_test.c', 'common/thread_rtkit.c'],
+    ['test/thread_rtkit_test.c', 'common/thread_rtkit.c', 'common/file_utils.c'],
     dependencies: [dependency('threads')],
     c_args: cflags,
     link_args: ldflags + ['-ldl'])
@@ -1544,8 +1752,8 @@ if host_system == 'linux'
     # Low-power core policy: libFLAC's encoder workers spread over every
     # core while the writer keeps to the fast cluster (synthetic policy).
     flac_writer_spread_test = executable('flac_writer_spread_test',
-      ['test/flac_writer_spread_test.c', 'common/flac_writer.c'],
-      dependencies: [flac_dep, dependency('threads')],
+      ['test/flac_writer_spread_test.c', 'common/flac_writer.c', 'common/file_utils.c'],
+      dependencies: [flac_dep, dependency('threads'), meson.get_compiler('c').find_library('m', required: false)],
       c_args: cflags,
       link_args: ldflags)
     test('flac_writer_spread', flac_writer_spread_test)
@@ -1553,20 +1761,31 @@ if host_system == 'linux'
 endif
 
 if flac_dep.found()
+  # libm: CI links the vendored static libFLAC.a, whose lpc/window code needs
+  # it (the shared libFLAC brings it in, so local builds never showed it).
+  # First seen 2026-12-14 when CI began running meson test.
   # FLAC writer output queue (common/flac_writer.c, async_output_bytes): files
   # identical to direct writes, the encoder waits only when the queue is
   # full, a failed write fails the encode.
   flac_writer_async_test = executable('flac_writer_async_test',
-    ['test/flac_writer_async_test.c', 'common/flac_writer.c'],
-    dependencies: [flac_dep, dependency('threads')],
+    ['test/flac_writer_async_test.c', 'common/flac_writer.c', 'common/file_utils.c'],
+    dependencies: [flac_dep, dependency('threads'), meson.get_compiler('c').find_library('m', required: false)],
     c_args: cflags,
     link_args: ldflags)
   test('flac_writer_async', flac_writer_async_test, timeout: 120)
+  # In-place metadata finalize through the writer's own handle (GVfs SMB
+  # shares refuse the read-write reopen; 2026-12-14).
+  flac_writer_metadata_test = executable('flac_writer_metadata_test',
+    ['test/flac_writer_metadata_test.c', 'common/flac_writer.c', 'common/file_utils.c'],
+    dependencies: [flac_dep, dependency('threads'), meson.get_compiler('c').find_library('m', required: false)],
+    c_args: cflags,
+    link_args: ldflags)
+  test('flac_writer_metadata', flac_writer_metadata_test, timeout: 120)
 endif
 
 if windows_flac_affinity_deps.length() > 0
   flac_writer_affinity_test = executable('flac_writer_affinity_test',
-    ['test/flac_writer_affinity_test.c', 'common/flac_writer.c'],
+    ['test/flac_writer_affinity_test.c', 'common/flac_writer.c', 'common/file_utils.c'],
     dependencies: [flac_dep] + windows_flac_affinity_deps,
     c_args: cflags,
     link_args: ldflags)
@@ -1585,7 +1804,9 @@ if flac_dep.found()
      'misrc_gui/signal/gui_rf_resampler.c',
      'misrc_gui/processing/gui_rf_preview_worker.c', 'misrc_gui/signal/gui_beta_hifi.c',
      'misrc_gui/processing/gui_rf_preview_policy.c',
-     'misrc_gui/processing/gui_rf_preview_pressure.c'],
+     'misrc_gui/processing/gui_rf_preview_pressure.c',
+     # threading.h's core-policy sysfs readers open via file_open_read_utf8.
+     'common/file_utils.c'],
     dependencies: rf_record_deps, c_args: rf_test_cflags, link_args: ldflags)
 endif
 
@@ -1692,7 +1913,8 @@ gui_record_direct_test = executable('gui_record_direct_test',
    'misrc_gui/output/gui_record_direct.c',
    'common/buffer_manager.c',
    'common/ringbuffer.c',
-   'common/rb_event.c'],
+   'common/rb_event.c',
+   'common/file_utils.c'],
   dependencies: record_direct_test_deps,
   c_args: cflags,
 )

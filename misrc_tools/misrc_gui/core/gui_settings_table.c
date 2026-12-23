@@ -87,6 +87,10 @@ void gui_settings_init_defaults(gui_settings_t *settings) {
     settings->rf_bits_b = 16;
     settings->cxadc_tenbit_mode_card[0] = false;
     settings->cxadc_tenbit_mode_card[1] = false;
+    settings->cxadc_level_card[0] = -1;         // -1: leave the driver's gain alone
+    settings->cxadc_level_card[1] = -1;
+    settings->cxadc_sixdb_card[0] = -1;
+    settings->cxadc_sixdb_card[1] = -1;
 
     // Individual channel filenames
     for (int i = 0; i < 4; i++) {
@@ -226,6 +230,7 @@ void gui_settings_init_defaults(gui_settings_t *settings) {
     // Vpp defaults to 2.0 (hsdaoh/CXADC/DdD); FX3 overrides to 1.0 on device
     // change. level_autostop_vpp_hsdaoh remembers the hsdaoh 1/2 Vpp jumper.
     settings->level_autostop_enabled = false;
+    settings->stop_callout_follow = false;      // follow other apps' stops: opt-in
     strcpy(settings->level_autostop_level_str, "0.2");
     strcpy(settings->level_autostop_duration_str, "30");
     settings->level_autostop_vpp = 2.0f;
@@ -294,11 +299,23 @@ void gui_settings_init_defaults(gui_settings_t *settings) {
     settings->ddd_use_winusb = false;
     settings->ddd_libusb_raw_io = false;
     settings->hifi34_source = 0;                // Hi-Fi on CH3/4: Auto channel
-    settings->hifi34_format = 0;                // Auto VHS NTSC / PAL (carrier pair)
+    settings->hifi34_format = 0;                // Auto VHS NTSC / PAL (carrier pair); 3 Beta, 4/5 8mm PAL/NTSC
     settings->hifi34_enabled = false;           // decode only when picked by hand
     settings->popout_windows[0] = '\0';
     settings->level_autostop_channel = 0;       // trigger on channel A
     settings->rtlsdr_vga_index = 8;             // Blog V4 stock manual VGA index
+    /* Upstream v1.3.1: Magewell raw-ADC defaults. */
+    settings->mwadc_input_a = 2;                // Component Y on ADC0 (the 10-bit channel)
+    settings->mwadc_input_b = 5;                // Component Pb on ADC2
+    settings->mwadc_aa_mhz = 0;                 // anti-alias filter off (full bandwidth)
+    settings->mwadc_input_offset = 120;         // idle inputs near mid-scale
+    settings->mwadc_afe_gain = 31;
+    settings->mwadc_gain[0] = 0x100;
+    settings->mwadc_gain[1] = settings->mwadc_gain[2] = 0x080;
+    settings->mwadc_offset[0] = settings->mwadc_offset[1] = settings->mwadc_offset[2] = 0;
+    settings->mwadc_rate_hz = 40000000u;        // 40 MSPS
+    settings->mwadc_bits = 10;
+    settings->flac_chop_path[0] = '\0';         // empty: look in its install locations
     settings->rtlsdr_hifi_rf_record = false;
     settings->rtlsdr_hifi_rf_tag[0] = '\0';
     settings->demod_region = 0;                 // 0 = Auto (follows the TV system)
@@ -1091,10 +1108,59 @@ static bool name(const gui_setting_desc_t *d, gui_settings_t *s, const char *val
     return true;                                                                    \
 }
 GS_RANGE_HOOK(hook_hifi34_source, hifi34_source, 0, 2, "expected 0 (Auto), 1 (RF A) or 2 (RF B)")
-GS_RANGE_HOOK(hook_hifi34_format, hifi34_format, 0, 3, "expected 0 (Auto) to 3 (Beta NTSC)")
+GS_RANGE_HOOK(hook_hifi34_format, hifi34_format, 0, 5, "expected 0 (Auto) to 5 (8mm NTSC)")
 GS_RANGE_HOOK(hook_autostop_channel, level_autostop_channel, 0, 1, "expected 0 (A) or 1 (B)")
 GS_RANGE_HOOK(hook_rtlsdr_vga_index, rtlsdr_vga_index, 0, 8, "expected 0 to 8")
 GS_RANGE_HOOK(hook_demod_region, demod_region, 0, 3, "expected 0 (Auto) to 3 (Japan)")
+
+/* Upstream v1.3.1 CXADC gain picks: anything outside the driver's range,
+ * hand-edited files included, means -1 (leave the driver's value alone). */
+static bool cxadc_gain_pick(int *dst, long long max, const char *value, bool strict,
+                            char *err, size_t errcap) {
+    long long v;
+    char perr[32];
+    if (max == 1 && (strcmp(value, "true") == 0 || strcmp(value, "false") == 0)) {
+        *dst = value[0] == 't';
+        return true;
+    }
+    if (!parse_int_text(value, true, &v, perr, sizeof(perr))) {
+        if (strict) { set_err(err, errcap, perr); return false; }
+        v = -1;
+    }
+    if (v < -1 || v > max) {
+        if (strict) {
+            set_err(err, errcap, max == 1 ? "expected -1 (driver value), 0 or 1"
+                                          : "expected -1 (driver value) or 0 to 31");
+            return false;
+        }
+        v = -1;
+    }
+    *dst = (int)v;
+    return true;
+}
+#define GS_GAIN_HOOK(name, member, max)                                              \
+static bool name(const gui_setting_desc_t *d, gui_settings_t *s, const char *value,  \
+                 bool strict, char *err, size_t errcap) {                           \
+    (void)d;                                                                        \
+    return cxadc_gain_pick(&s->member, (max), value, strict, err, errcap);          \
+}
+GS_GAIN_HOOK(hook_cxadc_level_a, cxadc_level_card[0], 31)
+GS_GAIN_HOOK(hook_cxadc_level_b, cxadc_level_card[1], 31)
+GS_GAIN_HOOK(hook_cxadc_sixdb_a, cxadc_sixdb_card[0], 1)
+GS_GAIN_HOOK(hook_cxadc_sixdb_b, cxadc_sixdb_card[1], 1)
+
+/* Upstream v1.3.1: 8 means 8; anything else in the file means 10. */
+static bool hook_mwadc_bits(const gui_setting_desc_t *d, gui_settings_t *s, const char *value,
+                            bool strict, char *err, size_t errcap) {
+    bool is8 = strcmp(value, "8") == 0;
+    if (strict && !is8 && strcmp(value, "10") != 0) {
+        set_err(err, errcap, "expected 8 or 10");
+        return false;
+    }
+    s->mwadc_bits = is8 ? 8 : 10;
+    (void)d;
+    return true;
+}
 
 /* ============================================================================
  * The table. Order = the order the file has always been written.
@@ -1351,6 +1417,29 @@ static const gui_setting_desc_t s_table[] = {
     GS_S  ("panel_view_b",                    panel_view_b,               GS_LOCAL),
     GS_S  ("video_decoder_a",                 video_decoder_a,            GS_LOCAL),
     GS_S  ("video_decoder_b",                 video_decoder_b,            GS_LOCAL),
+    /* Appended at the v1.3.1 sync: upstream's new keys. The CXADC gain rows
+     * write this machine's cards even on a net client (Reece, 2026-12-23: as
+     * upstream), so their saved picks stay here too. The Magewell keys
+     * describe the capture. */
+    GS_IH ("cxadc_level_a",                   cxadc_level_card[0],        GS_LOCAL, hook_cxadc_level_a),
+    GS_IH ("cxadc_level_b",                   cxadc_level_card[1],        GS_LOCAL, hook_cxadc_level_b),
+    GS_IH ("cxadc_sixdb_a",                   cxadc_sixdb_card[0],        GS_LOCAL, hook_cxadc_sixdb_a),
+    GS_IH ("cxadc_sixdb_b",                   cxadc_sixdb_card[1],        GS_LOCAL, hook_cxadc_sixdb_b),
+    GS_B  ("stop_callout_follow",             stop_callout_follow,        GS_LOCAL),
+    GS_I  ("mwadc_input_a",                   mwadc_input_a,              0),
+    GS_I  ("mwadc_input_b",                   mwadc_input_b,              0),
+    GS_I  ("mwadc_aa_mhz",                    mwadc_aa_mhz,               0),
+    GS_I  ("mwadc_input_offset",              mwadc_input_offset,         0),
+    GS_I  ("mwadc_afe_gain",                  mwadc_afe_gain,             0),
+    GS_I  ("mwadc_gain0",                     mwadc_gain[0],              0),
+    GS_I  ("mwadc_offset0",                   mwadc_offset[0],            0),
+    GS_I  ("mwadc_gain1",                     mwadc_gain[1],              0),
+    GS_I  ("mwadc_offset1",                   mwadc_offset[1],            0),
+    GS_I  ("mwadc_gain2",                     mwadc_gain[2],              0),
+    GS_I  ("mwadc_offset2",                   mwadc_offset[2],            0),
+    GS_U32("mwadc_rate_hz",                   mwadc_rate_hz,              0),
+    GS_IH ("mwadc_bits",                      mwadc_bits,                 0, hook_mwadc_bits),
+    GS_S  ("flac_chop_path",                  flac_chop_path,             GS_LOCAL),
 };
 
 #define GS_TABLE_COUNT (sizeof(s_table) / sizeof(s_table[0]))

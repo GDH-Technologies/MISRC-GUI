@@ -63,6 +63,18 @@ static const panel_vtable_t fake_vtable = {
     .process = fake_process,
 };
 
+/* The registry's frame profile line reads these from gui_cvbs.c, which this
+ * harness does not link (upstream v1.3.1). */
+void gui_cvbs_profile_get(uint64_t *resample_us, uint64_t *process_us,
+                          uint64_t *lines_us, uint64_t *lines)
+{
+    if (resample_us) *resample_us = 0;
+    if (process_us) *process_us = 0;
+    if (lines_us) *lines_us = 0;
+    if (lines) *lines = 0;
+}
+int gui_cvbs_display_shed_level(void) { return 0; }
+
 static fake_state_t *pane(channel_panel_config_t *config, bool right)
 {
     return right ? config->right_state : config->left_state;

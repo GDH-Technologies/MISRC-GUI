@@ -258,13 +258,209 @@ def check_macos_brew_install_policy(workflow_path: Path) -> int:
         if snippet in workflow_text:
             return fail(f"Workflow contains non-conditional brew install that emits warning annotations: {snippet}")
     required_snippets = [
-        "for formula in cmake fftw flac libusb libuvc meson nasm ninja pkgconf libsoxr opus; do",
+        # fftw, libuvc and ffmpeg come from Homebrew on Apple Silicon only
+        # (see the macOS Intel static-dependency check).
+        "for formula in cmake flac libusb nasm ninja pkgconf libsoxr opus openh264; do",
         "if ! brew list --versions \"$formula\" >/dev/null 2>&1; then",
-        "brew install \"$formula\"",
+        "missing+=(\"$formula\")",
+        # One brew install for every missing formula: on Intel each brew
+        # install prints Homebrew's Tier 3 notice, which GitHub turns into a
+        # warning annotation (five on 2026-12-19 with one call per formula).
+        # The count test guards macOS bash 3.2, where an empty "${missing[@]}"
+        # fails under set -u.
+        "if (( ${#missing[@]} > 0 )); then",
+        "brew install \"${missing[@]}\" || relink_python_and_retry \"${missing[@]}\"",
+        # meson from PyPI, not brew: brew's meson pulls python@3.15, which has
+        # no Intel bottle (source build) and fails to link over python.org's
+        # /usr/local/bin files on macos-15-intel.
+        "python3 -m venv \"$RUNNER_TEMP/meson-venv\"",
+        "echo \"$RUNNER_TEMP/meson-venv/bin\" >> \"$GITHUB_PATH\"",
     ]
     for snippet in required_snippets:
         if snippet not in workflow_text:
             return fail(f"Workflow is missing macOS conditional brew install snippet: {snippet}")
+    if "libuvc meson nasm" in workflow_text:
+        return fail("macOS brew formula list must not install meson (use the PyPI venv)")
+    for line in workflow_text.splitlines():
+        code = line.strip()
+        if code.startswith("#") or not code.startswith("brew install "):
+            continue
+        if code not in ("brew install \"${missing[@]}\" || relink_python_and_retry \"${missing[@]}\"",
+                        "brew install \"${retry_formulas[@]}\""):
+            return fail(f"macOS installs Homebrew formulas outside the one combined brew install: {code}")
+    return 0
+def check_macos_intel_ffmpeg_policy(repo_root: Path, workflow_path: Path) -> int:
+    """Intel macOS builds FFmpeg (minimal), FFTW and libuvc itself, static,
+    and installs none of them from Homebrew. Homebrew has no Intel bottles for
+    ffmpeg's dependency tree, fftw's libomp or libuvc, and a formula built from
+    source first upgrades every outdated build dependency from source too, cmake
+    included: a cold Intel job spent 73-94 min on ffmpeg and 25 min on fftw
+    (libomp, and cmake 4.4.3 -> 4.5.1) in 2026-12. Apple Silicon keeps all
+    three from Homebrew."""
+    workflow_text = read_text(workflow_path)
+    apple_silicon_only = ("          if [[ \"${{ matrix.arch }}\" != x86_64 ]]; then\n"
+                          "            for formula in fftw libuvc ffmpeg; do")
+    required = [
+        apple_silicon_only,
+        "bash scripts/build-monitor-ffmpeg-minimal.sh macos",
+        "path: .deps/ffmpeg-macos-x86_64",
+        "key: ffmpeg-minimal-macos-x86_64-${{ hashFiles('scripts/build-monitor-ffmpeg-minimal.sh') }}",
+        "-Dffmpeg_static=$FFMPEG_STATIC",
+        "grep -q ' _avcodec_send_packet$' \"$BUILD_DIR/misrc_gui.symbols\"",
+        "gui_monitor_video_ffmpeg.c must see the minimal FFmpeg's headers ahead of Homebrew's",
+        "bash scripts/build-fftw-static.sh",
+        "path: .deps/fftw-macos-x86_64",
+        "key: fftw-static-macos-x86_64-${{ hashFiles('scripts/build-fftw-static.sh') }}",
+        "$PWD/.deps/fftw-macos-x86_64/lib/pkgconfig",
+        "grep -E 'libav|libsw|libfftw'",
+        "grep -q ' _fftwf_execute$' \"$BUILD_DIR/misrc_gui.symbols\"",
+        # libuvc: Homebrew's tag, static, before hsdaoh (whose dylib links it).
+        "if [[ \"$MACOS_ARCH\" == x86_64 && ! -f \"$DEPS_PREFIX/lib/pkgconfig/libuvc.pc\" ]]; then",
+        "git clone --depth 1 --branch v0.0.9 https://github.com/libuvc/libuvc.git .deps/libuvc",
+        "-DDISABLE_JPEG=ON",
+        "key: deps-macos-${{ matrix.arch }}-raylib5.5-libuvc-v0.0.9-${{ hashFiles('third_party/hsdaoh/**') }}",
+        "rm -rf .deps/hsdaoh .deps/raylib",
+        "The Intel app must carry the vendored libuvc inside libhsdaoh, not a Homebrew libuvc dylib",
+    ]
+    for snippet in required:
+        if snippet not in workflow_text:
+            return fail(f"Workflow is missing the macOS Intel static-dependency snippet: {snippet}")
+    code_lines = [line for line in workflow_text.splitlines() if not line.lstrip().startswith("#")]
+    for line in code_lines:
+        for formula in ("ffmpeg", "fftw", "libuvc"):
+            if f"brew install {formula}" in line:
+                return fail(f"Workflow installs Homebrew {formula} outside the Apple Silicon-only list: {line.strip()}")
+        if line.lstrip().startswith("for formula in ") and line.strip() != "for formula in fftw libuvc ffmpeg; do":
+            listed = line.split(";")[0].split()[3:]
+            for formula in ("ffmpeg", "fftw", "libuvc"):
+                if formula in listed:
+                    return fail(f"A macOS formula loop installs {formula} on Intel too: {line.strip()}")
+    if workflow_text.count("for formula in fftw libuvc ffmpeg; do") != 1:
+        return fail("The Apple Silicon-only formula list must appear once, inside its arch check")
+    fftw = read_text(repo_root / "scripts/build-fftw-static.sh")
+    for snippet in ("FFTW_SHA256=", "shasum -a 256", "--enable-single", "--disable-shared",
+                    "--enable-sse2 --enable-avx --enable-avx2"):
+        if snippet not in fftw:
+            return fail(f"build-fftw-static.sh is missing: {snippet}")
+    script = read_text(repo_root / "scripts/build-monitor-ffmpeg-minimal.sh")
+    for snippet in ("--enable-libdav1d --enable-decoder=libdav1d", "--enable-encoder=hevc_videotoolbox",
+                    "--pkg-config-flags=--static", "config_components.h"):
+        if snippet not in script:
+            return fail(f"build-monitor-ffmpeg-minimal.sh macos mode is missing: {snippet}")
+    options = read_text(repo_root / "misrc_tools/meson_options.txt")
+    meson = read_text(repo_root / "misrc_tools/meson.build")
+    if "option('ffmpeg_static'" not in options or "get_option('ffmpeg_static')" not in meson:
+        return fail("meson must offer the ffmpeg_static option the macOS Intel build sets")
+    package = read_text(repo_root / "scripts/package-macos-app.sh")
+    if "grep -q ' _avcodec_send_packet$' <<< \"$GUI_SYMBOLS\"" not in package:
+        return fail("package-macos-app.sh must accept an executable with FFmpeg linked in")
+    return 0
+def check_ci_network_retries(repo_root: Path, workflow_path: Path) -> int:
+    """Every download and clone the build workflow makes is retried: a refused
+    or reset connection to github.com failed three jobs of one GitHub run on
+    2026-12-18 (the Windows x64 job's FFmpeg source clone among them)."""
+    workflow_text = read_text(workflow_path)
+    for number, line in enumerate(workflow_text.splitlines(), 1):
+        code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+        if re.search(r"(^|[\s;&|(])curl\s+-", code) and "--retry" not in code:
+            return fail(f"build.yml line {number}: curl without --retry: {line.strip()}")
+        if re.search(r"(^|[\s;&|(])git clone\b", code) and "scripts/ci-retry.sh git clone" not in code:
+            return fail(f"build.yml line {number}: git clone without scripts/ci-retry.sh: {line.strip()}")
+        if "Invoke-WebRequest" in code and "Invoke-WebRequest $Uri -OutFile $OutFile" not in code:
+            return fail(f"build.yml line {number}: Invoke-WebRequest outside Get-Download: {line.strip()}")
+    script = read_text(repo_root / "scripts/build-monitor-ffmpeg-minimal.sh")
+    for number, line in enumerate(script.splitlines(), 1):
+        if re.search(r"(^|\s)git clone\b", line) and "ci-retry.sh" not in line:
+            return fail(f"build-monitor-ffmpeg-minimal.sh line {number}: git clone without ci-retry.sh")
+    fftw = read_text(repo_root / "scripts/build-fftw-static.sh")
+    for number, line in enumerate(fftw.splitlines(), 1):
+        if re.search(r"(^|\s)curl\s", line) and "--retry" not in line:
+            return fail(f"build-fftw-static.sh line {number}: curl without --retry")
+    if not (repo_root / "scripts/ci-retry.sh").exists():
+        return fail("Missing scripts/ci-retry.sh")
+    # The MSYS2 retry only works on a clean folder: setup-msys2 will not
+    # install over the msys64 a failed first attempt leaves behind ("...
+    # already exists, cannot continue", Forgejo run #8 on 2026-12-19). Each
+    # Windows job clears it between the two attempts.
+    clear_step = "      - name: Clear the failed MSYS2 attempt\n        if: steps.setup_msys2_cached.outcome == 'failure'\n"
+    retries = workflow_text.count("      - name: Setup MSYS2 (retry no cache)\n")
+    if retries == 0 or workflow_text.count(clear_step) != retries:
+        return fail(f"Each MSYS2 retry needs the 'Clear the failed MSYS2 attempt' step before it "
+                    f"({retries} retries, {workflow_text.count(clear_step)} clear steps)")
+    for block in workflow_text.split(clear_step)[1:]:
+        step = block.split("\n      - name: ", 1)
+        if "Remove-Item -LiteralPath $root -Recurse -Force" not in step[0] or \
+           "Stop-Process -Force" not in step[0] or not step[1].startswith("Setup MSYS2 (retry no cache)"):
+            return fail("The 'Clear the failed MSYS2 attempt' step must stop msys64's processes, remove "
+                        "the folder and come right before 'Setup MSYS2 (retry no cache)'")
+    return 0
+def check_linux_raylib_gl_policy(meson_path: Path, workflow_path: Path) -> int:
+    """raylib is built for the OpenGL version the GUI compiles for: meson
+    defines GRAPHICS_API_OPENGL_21 on Linux aarch64 (rlgl.h and the phosphor
+    shader syntax), so the arm64 AppImage's raylib is built for 2.1, as
+    build-deps-unix.sh and build-appimage-local.sh build it. The CI job built
+    it for the default 3.3 until 2026-12-19."""
+    meson = read_text(meson_path)
+    if "host_system == 'linux' and host_cpu_family == 'aarch64'" not in meson or \
+       "-DGRAPHICS_API_OPENGL_21" not in meson:
+        return fail("meson.build no longer defines GRAPHICS_API_OPENGL_21 on Linux aarch64; update this check")
+    workflow_text = read_text(workflow_path)
+    required = [
+        "            linuxdeploy_arch: x86_64\n            artifact_suffix: x86\n            raylib_gl: '3.3'\n",
+        "            linuxdeploy_arch: aarch64\n            artifact_suffix: arm64\n            raylib_gl: '2.1'\n",
+        "-DOPENGL_VERSION=\"${{ matrix.raylib_gl }}\"",
+        "key: deps-linux-${{ matrix.arch }}-raylib5.5-gl${{ matrix.raylib_gl }}-",
+    ]
+    for snippet in required:
+        if snippet not in workflow_text:
+            return fail(f"Linux AppImage job is missing the raylib OpenGL snippet: {snippet.strip()}")
+    return 0
+def check_macos_entitlement_policy(repo_root: Path, workflow_path: Path) -> int:
+    """Release macOS apps must not claim the restricted DriverKit entitlement.
+
+    An ad-hoc (unprovisioned) signature that claims
+    com.apple.developer.driverkit.userclient-access is killed at launch
+    (SIGKILL) on every Mac with SIP on. GitHub's macOS runners do not enforce
+    this, so only real Macs caught it (2026-12-15). The entitlement is opt-in
+    via MISRC_CXADC_ENTITLEMENT=1 and the release workflow must not set it.
+    """
+    driverkit = "com.apple.developer.driverkit.userclient-access"
+    default = read_text(repo_root / "assets/macos/MISRC.entitlements")
+    if driverkit in default:
+        return fail("assets/macos/MISRC.entitlements must not contain the DriverKit entitlement")
+    if "com.apple.security.device.audio-input" not in default:
+        return fail("assets/macos/MISRC.entitlements must keep the microphone entitlement")
+    for rel in ("scripts/sign-macos-app.sh", "scripts/build-local.sh"):
+        text = read_text(repo_root / rel)
+        if 'MISRC_CXADC_ENTITLEMENT:-0}" == 1' not in text or "assets/macos/MISRC.entitlements" not in text:
+            return fail(f"{rel} must sign with MISRC.entitlements unless MISRC_CXADC_ENTITLEMENT=1")
+    if "MISRC_CXADC_ENTITLEMENT" in read_text(workflow_path):
+        return fail("Release workflow must not set MISRC_CXADC_ENTITLEMENT (apps would be killed at launch under SIP)")
+    if "'com.apple.developer.driverkit.userclient-access' not in entitlements" not in read_text(repo_root / "scripts/verify-macos-app.py"):
+        return fail("scripts/verify-macos-app.py must reject the DriverKit entitlement in default builds")
+    return 0
+def check_windows_mwadc_bundle_policy(workflow_path: Path) -> int:
+    """Both Windows jobs bundle the prebuilt Magewell driver DLL inside MISRC.exe.
+
+    The release stays one MISRC.exe (the in-app updater installs the first file
+    of the zip, older installed updaters included), so mwadc_ffi.dll travels as a
+    resource (meson -Dmwadc_dll). It comes from the harrypm/MISRC-ci-cache release
+    for the third_party/mwadc tree (mwadc-cache.yml), sha256-checked, and the x86_64
+    smoke test must load it (MISRC_SMOKE_REQUIRE_MWADC=1). 2026-12-14.
+    """
+    text = read_text(workflow_path)
+    required_counts = [
+        ("- name: Fetch prebuilt mwadc_ffi.dll (MISRC-ci-cache)", 2),
+        ("https://github.com/harrypm/MISRC-ci-cache/releases/download/$tag", 2),
+        ("$tag = \"mwadc-ffi-$($tree.Substring(0, 12))\"", 2),
+        ("-Dmwadc_dll=\"$(cygpath -m \"$PWD/.mwadc/mwadc_ffi.dll\")\"", 2),
+        ("grep -q 'mwadc_api_version' mwadc_ffi.objdump.txt", 2),
+        ("MISRC_SMOKE_REQUIRE_MWADC=1 ./dist/MISRC.exe --smoke-test", 1),
+    ]
+    for snippet, count in required_counts:
+        found = text.count(snippet)
+        if found != count:
+            return fail(f"Windows mwadc bundle: expected {count}x {snippet!r}, found {found}")
     return 0
 def check_msys2_toolchain_policy(workflow_path: Path) -> int:
     """MSYS2 toolchain policy for the Windows CI jobs.
@@ -318,7 +514,9 @@ def check_workflow_fft_dependency_policy(workflow_path: Path) -> int:
         "libfftw3-dev",
         "mingw-w64-ucrt-x86_64-fftw",
         "mingw-w64-clang-aarch64-fftw",
-        "for formula in cmake fftw flac libusb libuvc meson nasm ninja pkgconf libsoxr opus; do",
+        # macOS: Homebrew's fftw on Apple Silicon, a static build on Intel.
+        "            for formula in fftw libuvc ffmpeg; do",
+        "bash scripts/build-fftw-static.sh",
     ]
     for snippet in required_snippets:
         if snippet not in workflow_text:
@@ -683,6 +881,10 @@ def check_built_gui_has_fx3_symbols(repo_root: Path, gui_path: Optional[Path] = 
 
 APPIMAGE_ASSET_DIR = Path("assets/appimage")
 APPIMAGE_DESKTOP_ID = "misrc_gui"
+# The AppStream id the AppImage's own desktop entry and metainfo carry
+# (appstreamcli wants reverse-DNS); the launcher AppRun installs keeps
+# APPIMAGE_DESKTOP_ID.
+APPSTREAM_ID = "io.github.harrypm.misrc_gui"
 # X11 WM_CLASS class the GUI window is created with; the launcher's
 # StartupWMClass must equal it and must NOT contain the version.
 APPIMAGE_WM_CLASS = "MISRC Capture"
@@ -700,11 +902,23 @@ def check_linux_desktop_metadata(repo_root: Path, workflow_path: Path) -> int:
     workflow and scripts/build-appimage-local.sh (inline heredocs in YAML broke
     before). The desktop entry carries a version-independent StartupWMClass."""
     workflow_text = read_text(workflow_path)
+    metainfo = f"usr/share/metainfo/{APPSTREAM_ID}.appdata.xml"
     required_workflow = [
         "install -m 0755 assets/appimage/AppRun AppDir/AppRun",
-        "install -m 0644 assets/appimage/misrc_gui.desktop AppDir/misrc_gui.desktop",
-        "-d AppDir/misrc_gui.desktop",
+        f"install -m 0644 assets/appimage/misrc_gui.desktop AppDir/{APPSTREAM_ID}.desktop",
+        f"-d AppDir/{APPSTREAM_ID}.desktop",
         "ln -sf misrc.png AppDir/.DirIcon",
+        # AppStream metadata: appimagetool validates it with appstreamcli
+        # (2026-12: "appstreamcli command is missing" and "AppStream upstream
+        # metadata is missing" on both AppImage jobs).
+        f"install -D -m 0644 assets/appimage/{APPSTREAM_ID}.appdata.xml AppDir/{metainfo}",
+        f"appstreamcli validate --no-net AppDir/{metainfo}",
+        "            appstream \\\n",
+        # The udev rules AppRun installs (build-appimage-local.sh bundled
+        # them from 2026-11-30; the CI AppImages did not).
+        "install -D -m 0644 third_party/hsdaoh/71-hsdaoh.rules AppDir/usr/share/misrc/71-hsdaoh.rules",
+        "test -s squashfs-root/usr/share/misrc/71-hsdaoh.rules",
+        f"test -s squashfs-root/{metainfo}",
     ]
     for snippet in required_workflow:
         if snippet not in workflow_text:
@@ -722,9 +936,29 @@ def check_linux_desktop_metadata(repo_root: Path, workflow_path: Path) -> int:
             )
 
     local_script = read_text(repo_root / "scripts" / "build-appimage-local.sh")
-    for snippet in ('assets/appimage/AppRun', 'assets/appimage/misrc_gui.desktop'):
+    for snippet in ('assets/appimage/AppRun', 'assets/appimage/misrc_gui.desktop',
+                    f'"$appdir/{APPSTREAM_ID}.desktop"', f'assets/appimage/{APPSTREAM_ID}.appdata.xml',
+                    f'"$appdir/{metainfo}"', '"$appdir/usr/share/misrc/71-hsdaoh.rules"'):
         if snippet not in local_script:
             return fail(f"scripts/build-appimage-local.sh must use the shared file: {snippet}")
+
+    # The metainfo names the AppImage's desktop entry and validates as
+    # appimagetool's appstreamcli check needs (reverse-DNS id).
+    metainfo_path = repo_root / APPIMAGE_ASSET_DIR / f"{APPSTREAM_ID}.appdata.xml"
+    if not metainfo_path.exists():
+        return fail(f"Missing AppStream metadata: {metainfo_path}")
+    metainfo_text = read_text(metainfo_path)
+    for snippet in (f"<id>{APPSTREAM_ID}</id>",
+                    f'<launchable type="desktop-id">{APPSTREAM_ID}.desktop</launchable>',
+                    "<binary>misrc_gui</binary>", "<project_license>GPL-3.0-or-later</project_license>"):
+        if snippet not in metainfo_text:
+            return fail(f"{metainfo_path.name} is missing {snippet}")
+    appstreamcli = shutil.which("appstreamcli")
+    if appstreamcli:
+        res = subprocess.run([appstreamcli, "validate", "--no-net", str(metainfo_path)],
+                             capture_output=True, text=True)
+        if res.returncode != 0:
+            return fail(f"appstreamcli validate {metainfo_path.name} failed:\n{res.stdout}{res.stderr}")
     for snippet in ('cat > "$appdir/AppRun"', 'cat > "$appdir/misrc.desktop"'):
         if snippet in local_script:
             return fail(f"scripts/build-appimage-local.sh still has an inline copy: {snippet}")
@@ -1238,6 +1472,124 @@ def check_debug_view_contract(gui_c_path: Path) -> int:
     return 0
 
 
+def check_cut_marker_command_contract(repo_root: Path) -> int:
+    """Copy FLAC-Chop command (input/gui_cut_markers.c, ui/gui_ui.c).
+
+    The copied line always carries a position: the channel's IN / OUT, or the
+    playhead as IN when neither is set (reported twice as a command "without
+    position data"). The Copy item must build the line from
+    gui_cut_marks_for_command(), never from the raw marks. The Windows and
+    macOS halves of the command (finding FLAC-Chop, quoting for cmd and
+    PowerShell) only run on those runners, so their jobs must run the test.
+    """
+    ui_c = read_text(repo_root / "misrc_tools/misrc_gui/ui/gui_ui.c")
+    copy_at = ui_c.find("case GUI_CUT_ACTION_COPY_COMMAND: {")
+    end_at = ui_c.find("default:", copy_at)
+    if copy_at < 0 or end_at < 0:
+        return fail("gui_ui.c: the Copy FLAC-Chop command case was not found")
+    copy_case = ui_c[copy_at:end_at]
+    for snippet in (
+        "const gui_cut_marks_t send = gui_cut_marks_for_command(",
+        "&m, gui_playback_get_cue_samples_channel(app, ch), &from_playhead);",
+        "gui_cut_marks_flac_chop_command(&send, exe, path, cmd, sizeof(cmd))",
+        "SetClipboardText(cmd);",
+    ):
+        if snippet not in copy_case:
+            return fail(f"gui_ui.c: the Copy FLAC-Chop command case must keep: {snippet}")
+    if "gui_cut_marks_flac_chop_command(&m," in ui_c:
+        return fail("gui_ui.c: the FLAC-Chop command must not be built from the raw marks "
+                    "(with none set it has no position)")
+    markers_c = read_text(repo_root / "misrc_tools/misrc_gui/input/gui_cut_markers.c")
+    for snippet in ("gui_cut_marks_t gui_cut_marks_for_command(", "send.in = playhead;"):
+        if snippet not in markers_c:
+            return fail(f"gui_cut_markers.c: missing {snippet}")
+    meson = read_text(repo_root / "misrc_tools/meson.build")
+    if "test('gui_cut_markers', cut_markers_test" not in meson:
+        return fail("meson.build: the gui_cut_markers test is missing")
+    workflow = read_text(repo_root / ".github/workflows/build.yml")
+    if workflow.count("flac_writer_affinity_test gui_debug_test gui_cut_markers_test\n") != 2 or \
+            workflow.count("flac_writer_affinity gui_debug debug_cli gui_cut_markers\n") != 2:
+        return fail("build.yml: both Windows jobs must build and run the gui_cut_markers test")
+    if workflow.count('meson compile -C "$BUILD_DIR" gui_debug_test gui_cut_markers_test\n') != 1 or \
+            workflow.count("--print-errorlogs gui_debug debug_cli gui_cut_markers\n") != 1:
+        return fail("build.yml: the macOS build job must build and run the gui_cut_markers test")
+    return 0
+
+
+def check_debug_mode_contract(repo_root: Path) -> int:
+    """--debug / --debug-log <file> (core/gui_debug.c, docs/DEBUGGING.md).
+
+    The mode is set up at the top of main(), before the argument loop: each
+    source file keeps its first misrc_debug_enabled() answer, and the log file
+    has to be in place before the first line is printed. Both flags are GUI
+    flags (the loop must take them, or the launch routes into the capture
+    CLI), the AppImage launcher treats them as a GUI launch, and the guide
+    the usage text names exists and is indexed.
+    """
+    gui_c = read_text(repo_root / "misrc_tools/misrc_gui/core/misrc_gui.c")
+    main_at = gui_c.find("int main(int argc, char **argv)")
+    scan_at = gui_c.find("gui_debug_scan_args(argc, argv, &debug_args);")
+    loop_at = gui_c.find("for (int i = 1; i < argc; i++) {", main_at)
+    if main_at < 0 or scan_at < main_at or loop_at < 0 or scan_at > loop_at:
+        return fail("misrc_gui.c: main() must scan for --debug / --debug-log before its argument loop")
+    for snippet in (
+        "gui_debug_enable_env();",
+        "debug_log_open = gui_debug_log_open(",
+        "gui_debug_print_header(MIRSC_TOOLS_VERSION",
+        'if (strcmp(a, "--debug") == 0) {',
+        'if (strcmp(a, "--debug-log") == 0) {',
+        "--debug-log requires a <file> value",
+        "if (debug_view && !s_debug_mode) {",
+        "char **capture_argv = gui_debug_strip_args(argc, argv, &capture_argc);",
+        "[--debug] [--debug-log <file>]",
+        "Guide: docs/DEBUGGING.md",
+    ):
+        if snippet not in gui_c:
+            return fail(f"Missing debug mode contract snippet in misrc_gui.c: {snippet}")
+    debug_c = read_text(repo_root / "misrc_tools/misrc_gui/core/gui_debug.c")
+    for name in ("MISRC_GUI_DEBUG", "MISRC_DEBUG", "MISRC_PAUSED_TRACE", "MISRC_STEP_TRACE", "MISRC_AUDIO_TRACE"):
+        if f'"{name}",' not in debug_c:
+            return fail(f"gui_debug.c: gui_debug_enable_env() must turn on {name}")
+    apprun = read_text(repo_root / "assets/appimage/AppRun")
+    for snippet in ("--debug-view | --debug | --auto-connect) shift ;;", "--config | --debug-log) shift;"):
+        if snippet not in apprun:
+            return fail(f"AppRun must treat the debug flags as a GUI launch: {snippet}")
+    meson = read_text(repo_root / "misrc_tools/meson.build")
+    for snippet in ("'misrc_gui/core/gui_debug.c',", "test('gui_debug', gui_debug_test", "test('debug_cli', path_test_python,"):
+        if snippet not in meson:
+            return fail(f"meson.build: missing debug mode source or test: {snippet}")
+    # The capture CLI inside the GUI must use the command line it is handed
+    # (the copy without the two flags). On Windows file_init_utf8_argv() hands
+    # back the whole process command line, so a call in that main puts --debug
+    # in front of the CLI's getopt again (Forgejo run #15, Windows x64).
+    if "c_args: cflags + ['-Dmain=misrc_capture_main', '-DMISRC_CAPTURE_EMBEDDED=1'])" not in meson:
+        return fail("meson.build: the GUI's copy of misrc_capture.c must be built with -DMISRC_CAPTURE_EMBEDDED=1")
+    capture_c = read_text(repo_root / "misrc_tools/misrc_capture/misrc_capture.c")
+    capture_main_at = capture_c.find("int main(int argc, char **argv)")
+    guarded_init = ("#if !defined(MISRC_CAPTURE_EMBEDDED)\n"
+                    "    if (!file_init_utf8_argv(&argc, &argv)) return 1;\n"
+                    "#endif\n")
+    if (capture_main_at < 0 or capture_c.count("file_init_utf8_argv(&argc, &argv)") != 1
+            or guarded_init not in capture_c[capture_main_at:]):
+        return fail("misrc_capture.c: main() must call file_init_utf8_argv() only when it is not built into the GUI")
+    # The log file's Windows and macOS branches only run on those runners.
+    workflow = read_text(repo_root / ".github/workflows/build.yml")
+    if workflow.count("--no-rebuild --print-errorlogs flac_writer_affinity gui_debug debug_cli ") != 2:
+        return fail("build.yml: both Windows jobs must run the gui_debug and debug_cli tests")
+    if workflow.count('meson test -C "$BUILD_DIR" --no-rebuild --print-errorlogs gui_debug debug_cli ') != 1:
+        return fail("build.yml: the macOS build job must run the gui_debug and debug_cli tests")
+    guide = repo_root / "docs/DEBUGGING.md"
+    if not guide.is_file():
+        return fail("docs/DEBUGGING.md is missing (the --help text and the release notes point at it)")
+    guide_text = read_text(guide)
+    for word in ("--debug", "--debug-log", "Windows", "macOS", "Linux"):
+        if word not in guide_text:
+            return fail(f"docs/DEBUGGING.md must cover {word}")
+    if "(DEBUGGING.md)" not in read_text(repo_root / "docs/README.md"):
+        return fail("docs/README.md must index DEBUGGING.md (docs folder HARD rule)")
+    return 0
+
+
 def check_settings_persistence_contract(gui_settings_c_path: Path) -> int:
     source = read_text(gui_settings_c_path)
     required_snippets = [
@@ -1505,7 +1857,8 @@ def check_apprun_runtime_behavior(repo_root: Path, icon_path: Path) -> int:
             return fail("AppRun did not re-point the launcher to the AppImage that ran last")
 
         # 4. GUI-only flags integrate too (mirrors misrc_gui.c main()).
-        for args in (["--debug-view"], ["--config", "/tmp/x.json"], ["--auto-connect", "--config", "/tmp/x.json"]):
+        for args in (["--debug-view"], ["--debug"], ["--debug-log", "/tmp/x.log"],
+                     ["--config", "/tmp/x.json"], ["--auto-connect", "--config", "/tmp/x.json"]):
             fresh = _apprun_home(root, "home_flags_" + "_".join(a.strip("-/.") for a in args))
             _apprun_run(apprun, calls, fresh, args, appimage)
             if not (fresh / ".local/share/applications/misrc_gui.desktop").exists():
@@ -2731,6 +3084,11 @@ SETTINGS_CLIENT_LOCAL_KEYS = frozenset((
     "titlebar_app", "ddd_use_winusb", "ddd_libusb_raw_io", "hifi34_source", "hifi34_format",
     "hifi34_enabled", "popout_windows", "demod_region", "panel_view_a", "panel_view_b",
     "video_decoder_a", "video_decoder_b",
+    # upstream v1.3.1: the CXADC gain rows act on this machine's cards even on
+    # a net client; following another app's stop and the FLAC-Chop location are
+    # this machine's too.
+    "cxadc_level_a", "cxadc_level_b", "cxadc_sixdb_a", "cxadc_sixdb_b",
+    "stop_callout_follow", "flac_chop_path",
 ))
 # net_client_record_local left the set at the v1.2.8 sync: the setting is gone
 # (a legacy net client always records locally, as upstream does).
@@ -5145,6 +5503,11 @@ def check_playback_drag_drop_contract(repo_root: Path) -> int:
         ("PLAYBACK_AUDIO_FEED_LOOKAHEAD_MS", "the feed lookahead contract"),
         ("gui_playback_drop_zone(", "the panel-zone mapping"),
         ("gui_playback_classify_drop(", "the content classifier"),
+        # Kept-slot self-heal (2026-12-12): a stale saved channel file must
+        # never veto a fresh drop; the worker re-validates kept slots with the
+        # same classifier and apply clears the unreadable ones.
+        ("drop_stale_cleared", "the kept-slot stale clear"),
+        ("drop_remote", "the remote-mode kept-path exemption"),
     ]:
         if snippet not in pb_c:
             return fail(f"gui_playback.c drag-and-drop is missing {label}: {snippet}")
@@ -5540,7 +5903,8 @@ def check_raw_direct_passthrough_contract(repo_root: Path) -> int:
 
     # UI closes producer admission without joining. The finalizer waits for
     # accepted pushes and the RF tail before publishing writer drain.
-    stop_body = func_body_from(record_c, "void gui_record_stop(gui_app_t *app)")
+    # gui_record_stop() is a wrapper; the stop itself (with its reason) is here.
+    stop_body = func_body_from(record_c, "void gui_record_stop_for(gui_app_t *app, gui_stop_reason_t reason)")
     finalizer = func_body_from(record_c, "static void gui_record_finalize_stop_sync")
     tap_disable_pos = stop_body.find("gui_record_direct_tap_disable")
     extract_stop_pos = stop_body.find("gui_extract_request_record_stop")
@@ -5629,7 +5993,9 @@ def check_cxadc_rate_probe_contract(repo_root: Path) -> int:
         (cxadc_h, "gui_cxadc_probe_card_rates", "probe entry point declaration"),
         (capture_c, "gui_cxadc_probe_card_rates(cxadc_card_count", "startup enumeration probe"),
         (capture_c, "gui_cxadc_get_effective_rate_hz(0, tenbit_mode_a", "CXADC profile sync uses the effective rate"),
-        (ui_c, "gui_cxadc_get_effective_rate_hz(card_idx, false", "UI base rate uses the effective rate"),
+        # The UI's one CXADC rate getter, gui_ui_cxadc_hw_rate_for_tenbit. The
+        # old base-rate getter had no caller after 34535bd and was removed in
+        # f6667d5.
         (ui_c, "gui_cxadc_get_effective_rate_hz(card_idx, tenbit", "UI hw rate uses the effective rate"),
         (tiers_h, "cxadc_snap_rate_tier_hz", "tier snap helper"),
         (tiers_h, "35795454", "upsampled 35.8 exclusion documented/absent as tier"),
@@ -6166,6 +6532,8 @@ def check_priority_clamp_runtime(repo_root: Path) -> int:
             "-D_GNU_SOURCE",
             f"-I{include_dir}",
             str(harness_path),
+            # threading.h's core-policy sysfs readers open through file_utils.c.
+            str(repo_root / "misrc_tools/common/file_utils.c"),
             "-lpthread",
             "-o",
             str(exe_path),
@@ -6229,6 +6597,8 @@ def check_flac_worker_priority_runtime(repo_root: Path) -> int:
             "-DHAVE_FLAC_THREADING=1",
             f"-I{include_dir}",
             str(harness_path),
+            # threading.h's core-policy sysfs readers open through file_utils.c.
+            str(repo_root / "misrc_tools/common/file_utils.c"),
             str(flac_writer_path),
         ] + flac_flags.stdout.split() + [
             "-lpthread",
@@ -7029,7 +7399,11 @@ def check_audio_record_alignment_contract(repo_root: Path) -> int:
         (audio_c, "s_audio_record_start_tail = atomic_load_explicit(", "latched Start cursor"),
         (audio_c, "s_audio_record_stop_tail = atomic_load_explicit(", "latched Stop cursor"),
         (audio_c, "static void audio_write_recorded_block(", "shared block-write helper"),
-        (audio_c, "bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO, take, 0)", "no-wait reads at the recorded boundaries"),
+        # Boundary reads wait (bounded) only when a cut cursor lies ahead of the
+        # producer: the Magewell line-in (PR #34) trails its RF by up to a
+        # frame. Every other source has the data in the ring already, so the
+        # read returns at once, as the timeout-0 reads before it did.
+        (audio_c, "bufmgr_read_begin(a->bufmgr, BUF_CAPTURE_AUDIO, take, AUDIO_RECORD_CURSOR_WAIT_MS)", "bounded waits at the recorded boundaries"),
         (audio_c, "[AUDIO] Record start aligned", "start-alignment log line"),
         (audio_c, "[AUDIO] Record stop aligned", "stop-alignment log line"),
         (audio_c, "file_open_utf8(s_audio_record_paths[i]", "recording opens latched WAV output paths"),
@@ -7039,6 +7413,10 @@ def check_audio_record_alignment_contract(repo_root: Path) -> int:
     for text, snippet, label in required_snippets:
         if snippet not in text:
             return fail(f"Audio record alignment contract missing {label}: {snippet}")
+    wait_match = re.search(r"#define AUDIO_RECORD_CURSOR_WAIT_MS (\d+)", audio_c)
+    if not wait_match or int(wait_match.group(1)) > 1000:
+        return fail("AUDIO_RECORD_CURSOR_WAIT_MS must be defined and at most 1000 ms "
+                    "(the audio thread holds the meters and monitor while it waits)")
 
     # The transition handler must sit at the TOP of the audio loop, before
     # the main full-block read, so transitions are observed within the
@@ -7125,6 +7503,58 @@ def check_cxadc_sync_start_contract(repo_root: Path) -> int:
         return fail("cxadc_sync_card_starts must run after the capture-start probes and before the RF thread starts")
     if not (gate_pos < sync_call_pos):
         return fail("cxadc_sync_card_starts must be gated on card_count > 1")
+    return 0
+
+
+def check_ci_regression_suite_contract(repo_root: Path) -> int:
+    """The regression test suite (meson test: the loading/playback harnesses,
+    the capture watchdog, the drag-and-drop pipeline, ...) must RUN in CI on
+    every push/PR. A green build with unexecuted tests let three regressions
+    sit latent from 2026-11-17 to 2026-12-12 (the gui_capture_watchdog_test
+    duplicate-symbol link break, the threading.h sysfs unregistered-fclose
+    abort in gui_rf_playback_start_test, and the stale-file drop veto):
+    CI built binaries + smoke-tested them, and the local gate runs static
+    guards + the main binary only - nothing ever executed the suite."""
+    workflow = read_text(repo_root / ".github/workflows/build.yml")
+    for snippet, label in [
+        (
+            'meson test -C "$BUILD_DIR" --print-errorlogs --timeout-multiplier',
+            "the full regression suite run",
+        ),
+        ("if: matrix.arch == 'x86_64'", "the suite's single-arch gating"),
+    ]:
+        if snippet not in workflow:
+            return fail(f"build.yml regression suite is missing {label}: {snippet}")
+    return 0
+
+
+def check_hifi34_per_channel_contract(repo_root: Path) -> int:
+    """Hi-Fi decode on CH3/4 (gui_hifi34.c): PER-CHANNEL decoders
+    (harrypm 2026-12-12: "the decoder is not channel isolated" - the panel
+    decodes the channel it is opened on), and the monitor-cycle invariant:
+    while a hifi34 worker exists its audio decode stays enabled (a CH1/2 <->
+    CH3/4 or Audio Mon cycle used to disable the outgoing monitor source and
+    nothing re-enabled it, killing the whole decode - the HiFi panel shares
+    the audio path)."""
+    h34_c = read_text(repo_root / "misrc_tools/misrc_gui/processing/gui_hifi34.c")
+    for snippet, label in [
+        ("gui_hifi34_get_status_channel", "the per-channel status"),
+        ("gui_hifi34_copy_recent_channel", "the per-channel history ring"),
+        ("panel_has_view(&app->panel_config_a, PANEL_VIEW_HIFI)", "the panel-driven decode candidates"),
+        ("gui_rf_preview_worker_set_audio_enabled(w, true)", "the audio-enable invariant re-assert"),
+    ]:
+        if snippet not in h34_c:
+            return fail(f"gui_hifi34.c per-channel decode is missing {label}: {snippet}")
+    cvbs_c = read_text(repo_root / "misrc_tools/misrc_gui/signal/gui_cvbs.c")
+    if "rf_routes_own_worker(s_rf_audio_source)" not in cvbs_c:
+        return fail(
+            "gui_cvbs.c must not audio-disable the gui_hifi34 override worker on a monitor "
+            "source change (rf_routes_own_worker guard: only route-owned workers are "
+            "re-enabled by the routes loop)"
+        )
+    panel_c = read_text(repo_root / "misrc_tools/misrc_gui/visualization/gui_hifi_panel.c")
+    if "gui_hifi34_copy_recent_channel(channel," not in panel_c:
+        return fail("gui_hifi_panel.c must render the channel it is opened on (per-channel ring)")
     return 0
 
 
@@ -7298,6 +7728,11 @@ def main() -> int:
         ("shell script Git executable modes", lambda: check_shell_script_git_modes(repo_root)),
         ("actions runtime policy", lambda: check_actions_runtime_policy(workflow_path)),
         ("macOS brew install policy", lambda: check_macos_brew_install_policy(workflow_path)),
+        ("macOS Intel FFmpeg policy", lambda: check_macos_intel_ffmpeg_policy(repo_root, workflow_path)),
+        ("CI network retries", lambda: check_ci_network_retries(repo_root, workflow_path)),
+        ("Linux raylib OpenGL policy", lambda: check_linux_raylib_gl_policy(meson_path, workflow_path)),
+        ("macOS entitlement policy", lambda: check_macos_entitlement_policy(repo_root, workflow_path)),
+        ("Windows mwadc_ffi.dll bundle policy", lambda: check_windows_mwadc_bundle_policy(workflow_path)),
         ("workflow FFT dependency policy", lambda: check_workflow_fft_dependency_policy(workflow_path)),
         ("MSYS2 toolchain policy", lambda: check_msys2_toolchain_policy(workflow_path)),
         ("libc direct-include contract", lambda: check_libc_direct_include_contract(repo_root)),
@@ -7317,6 +7752,8 @@ def main() -> int:
         ("Windows GUI link no DLL import libs", lambda: check_windows_gui_link_no_dll_import_libs(meson_path)),
         ("optional-dep guard consistency", lambda: check_optional_dep_guard_consistency(repo_root)),
         ("debug-view runtime contract", lambda: check_debug_view_contract(gui_c_path)),
+        ("debug mode contract (--debug / --debug-log)", lambda: check_debug_mode_contract(repo_root)),
+        ("cut marker command contract (always a position)", lambda: check_cut_marker_command_contract(repo_root)),
         ("settings persistence contract", lambda: check_settings_persistence_contract(gui_settings_c_path)),
         ("UI scale integration contract", lambda: check_ui_scale_integration_contract(
             repo_root, gui_c_path, gui_settings_c_path, meson_path)),
@@ -7362,7 +7799,9 @@ def main() -> int:
         ("local build bootstrap contract", lambda: check_local_build_bootstrap_contract(repo_root, dev_notes_path, installation_md_path)),
         ("local deps cache contract", lambda: check_local_deps_cache_contract(repo_root, workflow_path, dev_notes_path, installation_md_path)),
         ("local CI guard gate contract", lambda: check_local_guard_gate_contract(repo_root)),
+        ("CI regression suite contract", lambda: check_ci_regression_suite_contract(repo_root)),
         ("playback drag-and-drop contract", lambda: check_playback_drag_drop_contract(repo_root)),
+        ("Hi-Fi CH3/4 per-channel decode contract", lambda: check_hifi34_per_channel_contract(repo_root)),
         ("Windows modal move/size render contract", lambda: check_windows_modal_resize_contract(repo_root)),
         ("SECAM FM-chroma mode contract", lambda: check_secam_mode_contract(repo_root)),
         ("raw direct passthrough contract", lambda: check_raw_direct_passthrough_contract(repo_root)),

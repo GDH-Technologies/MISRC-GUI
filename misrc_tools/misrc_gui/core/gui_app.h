@@ -1,6 +1,7 @@
 #ifndef GUI_APP_H
 #define GUI_APP_H
 
+#include "../net/gui_stop_callout.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -8,6 +9,9 @@
 #include <stddef.h>
 #include <time.h>
 #include "raylib.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
+#endif
 #include "../../common/buffer_manager.h"
 #include "gui_step_sync.h"
 #include "../../common/file_utils.h"
@@ -222,8 +226,9 @@ typedef enum {
 #ifdef ENABLE_DDD
     DEVICE_TYPE_DDD,                     // DomesdayDuplicator USB device
 #endif
-#ifdef ENABLE_RTLSDR
-    DEVICE_TYPE_RTLSDR,                  // RTL-SDR (RTL2832) USB receiver
+    DEVICE_TYPE_RTLSDR,                  // RTL-SDR (RTL2832) USB receiver (always declared: shared code compares against it)
+#ifdef ENABLE_MWADC
+    DEVICE_TYPE_MWADC,                   // Magewell Pro Capture HDMI raw ADC (mwadc_ffi.dll)
 #endif
 } device_type_t;
 
@@ -242,6 +247,7 @@ typedef struct {
     bool ddd_capture_supported;
     bool ddd_clockgen;
 #endif
+    bool sim_standin;   // --simulate-device stand-in (gui_device_sim_standin.c), not a real device
 } device_info_t;
 
 // GUI settings (bound to UI controls): gui_settings_t and its descriptor table.
@@ -576,6 +582,18 @@ typedef struct gui_app {
     int net_local_record_request;
 } gui_app_t;
 
+// Take app->panel_config_lock (release it with atomic_flag_clear). In the
+// browser a worker that holds the lock may be waiting on the main thread,
+// where its console and file writes run, so the waiting thread runs those
+// queued calls instead of spinning on them. Elsewhere it is a plain spin.
+static inline void gui_panel_config_lock(gui_app_t *app) {
+    while (atomic_flag_test_and_set(&app->panel_config_lock)) {
+#ifdef __EMSCRIPTEN__
+        emscripten_current_thread_process_queued_calls();
+#endif
+    }
+}
+
 static inline void gui_app_count_parser_errors(gui_app_t *app, uint32_t count) {
     if (!app || count == 0) return;
     atomic_fetch_add(&app->parser_error_count, count);
@@ -619,6 +637,12 @@ void gui_app_finish_capture_transitions(gui_app_t *app);
 void gui_app_stop_capture(gui_app_t *app);
 int gui_app_start_recording(gui_app_t *app);
 void gui_app_stop_recording(gui_app_t *app);
+// Same, saying why (gui_stop_reason_t): logged and sent to the other
+// capture apps on this machine by the stop callout (net/gui_stop_callout.h).
+void gui_app_stop_recording_for(gui_app_t *app, gui_stop_reason_t reason);
+// Act on (or just note) another capture app's announced stop (net/gui_stop_callout.h).
+// Main loop only: the windowed and headless loops in misrc_gui.c, --net-serve in gui_net.c.
+void misrc_poll_stop_callout(gui_app_t *app);
 /* Runs a legacy net client's queued local record start/stop. Main thread,
  * outside the client's settings view (during it app->settings is the
  * server's copy, and the files must be named from this machine's own). */

@@ -112,6 +112,12 @@ static Clay_ElementData Clay_GetElementData(int channel) { return tracks[channel
 void gui_playback_seek_sample_channel(gui_app_t *app, int channel, uint64_t sample) {
     (void)app; ++seek_calls; sought_channel = channel; sought_sample = sample;
 }
+/* The timeline's user seeks go through the link-aware entry point (Synced
+   also moves the peer channel; that mapping lives in gui_playback.c). The
+   timeline contract checked here is the seek on the scrubbed channel. */
+void gui_playback_seek_linked_channel(gui_app_t *app, int channel, uint64_t sample) {
+    gui_playback_seek_sample_channel(app, channel, sample);
+}
 '''
 
 CHECKS = r'''
@@ -248,6 +254,8 @@ int main(void) {
     progress.queued = true;
     gui_ui_format_playback_index_progress(scan_text, sizeof(scan_text), &progress, false, true);
     assert(strcmp(scan_text, "Verification queued") == 0);
+    gui_ui_format_playback_index_progress(scan_text, sizeof(scan_text), &progress, true, true);
+    assert(strcmp(scan_text, "Verify queued") == 0);
     progress.queued = false;
     progress.total_bytes = 0;
     gui_ui_format_playback_index_progress(scan_text, sizeof(scan_text), &progress, false, true);
@@ -257,10 +265,10 @@ int main(void) {
     gui_ui_format_playback_index_progress(scan_text, sizeof(scan_text), &progress, false, true);
     assert(strcmp(scan_text, "Verifying length: 49% (35.7/71.5 GB)") == 0);
     gui_ui_format_playback_index_progress(scan_text, sizeof(scan_text), &progress, true, true);
-    assert(strcmp(scan_text, "Verifying: 49%") == 0);
+    assert(strcmp(scan_text, "Verifying dur 49%") == 0);
     progress.waiting = true;
     gui_ui_format_playback_index_progress(scan_text, sizeof(scan_text), &progress, true, true);
-    assert(strcmp(scan_text, "Verification waiting: 49%") == 0);
+    assert(strcmp(scan_text, "Verify waiting 49%") == 0);
     progress.active = false;
     gui_ui_format_playback_index_progress(scan_text, sizeof(scan_text), &progress, true, true);
     assert(scan_text[0] == '\0');

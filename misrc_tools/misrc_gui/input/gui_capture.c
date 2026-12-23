@@ -24,6 +24,7 @@
 #include "../visualization/gui_phosphor_rt.h"
 #include "../visualization/gui_fft.h"
 #include "gui_simulated.h"
+#include "gui_device_sim_standin.h"
 #include "gui_playback.h"
 #include "gui_cxadc.h"
 #include "../visualization/gui_preview_panel.h"
@@ -47,6 +48,9 @@
 #include "../signal/gui_cvbs.h"
 #include "../signal/gui_demod.h"
 #include "../signal/gui_testgen.h"
+#ifdef ENABLE_MWADC
+#include "gui_mwadc.h"
+#endif
 #ifdef ENABLE_RTLSDR
 #include "gui_rtlsdr.h"
 #ifdef __ANDROID__
@@ -1421,6 +1425,10 @@ void gui_app_init(gui_app_t *app) {
     atomic_init(&app->net_device_catalogue_generation, 0u);
 #endif
     gui_net_init_globals();
+    // Stop callout: tell the other capture apps on this machine when a
+    // recording stops (and hear theirs). 127.0.0.1 only; a no-op on Android
+    // and in the browser build.
+    gui_stop_callout_app_start();
     // Stock loadup is always Local (net_mode is a per-session setting, NOT
     // resumed from saved settings) so a restart never auto-resumes a
     // server/client state that may be stale or broken. The user re-enables
@@ -1453,16 +1461,22 @@ void gui_app_cleanup(gui_app_t *app) {
     // Local Save sends its last writes, closes and COMMIT on the server connection.
     // Keep that connection alive until the recording finalizer has finished.
     if (gui_monitor_local_save_recording()) {
-        if (app->is_recording) gui_app_stop_recording(app);
+        if (app->is_recording) gui_app_stop_recording_for(app, GUI_STOP_REASON_EXIT);
         gui_record_wait_for_finalize();
     }
 
     gui_net_stop(app);
+    // After every recording stop above, so a stop (reason exit) still goes out.
+    gui_stop_callout_app_shutdown();
     gui_net_cleanup_globals();
 
     if (app->is_capturing) {
         gui_app_stop_capture(app);
     }
+#ifdef ENABLE_MWADC
+    // A Magewell start still in progress at exit: stop it (puts the card back to normal video use).
+    gui_mwadc_release();
+#endif
 #ifdef ENABLE_DDD
     // Safety net: ensure the DdD Clockgen Lite ALSA audio device is always
     // closed on app exit, even if capture was already stopped (the normal
@@ -1547,6 +1561,7 @@ void gui_app_enumerate_devices(gui_app_t *app) {
     atomic_fetch_add(&app->net_device_catalogue_generation, 1u);
 #endif
     app->device_count = 0;
+    for (int i = 0; i < MAX_DEVICES; i++) app->devices[i].sim_standin = false;
     // Use shared device enumeration (hsdaoh + simple_capture + optionally FX3)
     misrc_device_list_t devices;
     misrc_device_list_init(&devices);
@@ -1695,6 +1710,10 @@ void gui_app_enumerate_devices(gui_app_t *app) {
     }
 #endif
 
+    // --simulate-device stand-ins (MISRC, FX3ADC, DdD + DdD Clockgen, RTL-SDR),
+    // before the clockgen entries: MISRC Clockgen finds its MISRC among them.
+    gui_device_sim_standin_enumerate(app);
+
     // Add CXADC / MISRC Clockgen mode options.
     // CXADC mode requires cxadcN RF card nodes. MISRC Clockgen is a first-class
     // device type (pure USB-audio clockgen; MISRC v1.5 + shared-clock clockgen)
@@ -1762,6 +1781,33 @@ void gui_app_enumerate_devices(gui_app_t *app) {
             dst->type = DEVICE_TYPE_RTLSDR;
             dst->index = rtls[i].index;
             dst->rtlsdr_blog_v4 = rtls[i].blog_v4;
+            app->device_count++;
+        }
+    }
+#endif
+
+    // Magewell Pro Capture raw-ADC cards (only when mwadc_ffi.dll is present).
+#ifdef ENABLE_MWADC
+    {
+        mwadc_gui_device_t mws[4];
+        int mw_count = gui_mwadc_enumerate(mws, 4);
+        for (int i = 0; i < mw_count && app->device_count < MAX_DEVICES; i++) {
+            device_info_t *dst = &app->devices[app->device_count];
+            snprintf(dst->name, sizeof(dst->name), "[Magewell] %s", mws[i].name);
+            snprintf(dst->serial, sizeof(dst->serial), "%s", mws[i].serial);
+            dst->type = DEVICE_TYPE_MWADC;
+            dst->index = mws[i].board;
+            app->device_count++;
+        }
+        // A Magewell card is on the PCI bus but the SDK runtime is missing: list it with board -1;
+        // selecting it or starting a capture shows the install dialog (gui_mwadc_show_sdk_missing).
+        if (gui_mwadc_sdk_missing() && app->device_count < MAX_DEVICES) {
+            device_info_t *dst = &app->devices[app->device_count];
+            snprintf(dst->name, sizeof(dst->name), "[Magewell] %s: MWCaptureRT not installed",
+                     gui_mwadc_missing_card());
+            snprintf(dst->serial, sizeof(dst->serial), "MWADC_NOSDK");
+            dst->type = DEVICE_TYPE_MWADC;
+            dst->index = -1;
             app->device_count++;
         }
     }
@@ -2095,6 +2141,9 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
     if (!app || gui_playback_is_starting(app)) {
         return -1;
     }
+#ifdef ENABLE_MWADC
+    if (gui_mwadc_is_starting()) return 0; // the card is still connecting
+#endif
 #ifdef __ANDROID__
     if (gui_net_capture_controls_locked(app)) return -1;
 #endif
@@ -2158,6 +2207,13 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
                 break;
             }
         }
+        // --simulate-device misrc-clockgen: its simulated MISRC, even with a real one attached.
+        for (int i = 0; i < app->device_count; i++) {
+            if (app->devices[i].type == DEVICE_TYPE_HSDAOH && app->devices[i].sim_standin) {
+                hs_idx = i;
+                break;
+            }
+        }
         if (hs_idx < 0) {
             fprintf(stderr, "[GUI] MISRC Clockgen: no hsdaoh (MISRC v1.5a) device found for RF feed\n");
             gui_app_set_status(app, "MISRC Clockgen needs a connected MISRC v1.5a device");
@@ -2168,8 +2224,13 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
         // RF A+B comes from the hsdaoh device (raw-parser); clockgen provides audio.
         app->capture_backend_upstream = false;
         app->capture_has_channel_b = true;
+        // --simulate-device misrc-clockgen: the MISRC is a stand-in.
+        if (app->devices[hs_idx].sim_standin) return gui_device_sim_standin_start(app, dev);
         // Do NOT return: fall through to the common init + hsdaoh open path.
     }
+
+    // --simulate-device stand-ins: the device's type, the Test Gen generator's samples.
+    if (dev->sim_standin) return gui_device_sim_standin_start(app, dev);
 
     // Handle simulated device separately
     if (dev->type == DEVICE_TYPE_SIMULATED) {
@@ -2285,6 +2346,17 @@ static int gui_app_start_capture_inner(gui_app_t *app) {
             proc_set_priority(PROC_PRIORITY_NORMAL);
         }
         return fx3_rc;
+    }
+#endif
+
+#ifdef ENABLE_MWADC
+    // Magewell raw ADC: two of the card's ADCs -> channels A/B.
+    if (dev->type == DEVICE_TYPE_MWADC) {
+        proc_set_priority(PROC_PRIORITY_ABOVE);
+        // The card arms on a worker; gui_app_poll_capture_start() finishes the start.
+        int mw_rc = gui_mwadc_start(app, dev->index);
+        if (mw_rc != 0) proc_set_priority(PROC_PRIORITY_NORMAL);
+        return mw_rc;
     }
 #endif
 
@@ -2773,6 +2845,33 @@ windows_mf_open_hid:
 
 void gui_app_poll_capture_start(gui_app_t *app) {
     if (!app) return;
+#ifdef ENABLE_MWADC
+    {
+        int mw = gui_mwadc_poll_start(app);
+        if (mw > 0) {
+            app->capture_start_time = gui_runtime_time();
+            app->reconnect_pending = false;
+            app->reconnect_attempts = 0;
+            {
+                time_t t = time(NULL);
+                struct tm tmv;
+#ifdef _WIN32
+                localtime_s(&tmv, &t);
+#else
+                localtime_r(&t, &tmv); // --simulate-device magewell on Linux / macOS
+#endif
+                snprintf(app->capture_timestamp, sizeof(app->capture_timestamp), "%04d.%02d.%02d_%02d.%02d.%02d",
+                         (tmv.tm_year + 1900), (tmv.tm_mon + 1), (tmv.tm_mday),
+                         (tmv.tm_hour), (tmv.tm_min), (tmv.tm_sec));
+            }
+            gui_capture_hold_power_assertions();
+            // Line-in -> BUF_CAPTURE_AUDIO: the monitor/meters/WAV thread, as for DdD Clockgen.
+            if (gui_mwadc_line_audio_running()) (void)gui_audio_start(app, &app->buffers);
+        } else if (mw < 0) {
+            proc_set_priority(PROC_PRIORITY_NORMAL);
+        }
+    }
+#endif
 #ifdef __ANDROID__
     android_poll_capture_transition(app);
 #endif
@@ -2868,7 +2967,7 @@ void gui_app_finish_capture_transitions(gui_app_t *app)
     gui_net_join_transition();
     atomic_store(&app->net_reenumerate_pending, false);
     gui_record_cancel_capture_confirmation(app);
-    if (app->is_recording) gui_app_stop_recording(app);
+    if (app->is_recording) gui_app_stop_recording_for(app, GUI_STOP_REASON_EXIT);
 #ifdef ENABLE_RTLSDR
     /* Exit stops the backend that owns the USB handle even if the UI
      * selection or network mode no longer describes that backend. */
@@ -2991,7 +3090,7 @@ static void android_stop_capture_async(gui_app_t *app, const char *status, bool 
     } else if (app->is_capturing) {
         /* Recording control belongs to the main thread. Complete its stop
          * handoff before the capture worker can start tearing the backend down. */
-        if (app->is_recording) gui_app_stop_recording(app);
+        if (app->is_recording) gui_app_stop_recording_for(app, GUI_STOP_REASON_CAPTURE);
         s_capture_stop_status = status;
         (void)android_spawn_capture_worker(app, capture_stop_thread,
                                           status ? status : "Stopping capture...");
@@ -3186,12 +3285,17 @@ static void gui_app_stop_capture_impl(gui_app_t *app) {
     proc_set_priority(PROC_PRIORITY_NORMAL);
 
     if (app->is_recording) {
-        gui_app_stop_recording(app);
+        gui_app_stop_recording_for(app, GUI_STOP_REASON_CAPTURE);
     }
     gui_capture_release_power_assertions();
 
     // Check if this is a simulated, playback, or FX3 capture
     device_info_t *dev = &app->devices[app->selected_device];
+    if (gui_device_sim_standin_active()) {   // --simulate-device stand-in
+        gui_device_sim_standin_stop(app);
+        gui_app_clear_display(app);
+        return;
+    }
     if (dev->type == DEVICE_TYPE_SIMULATED) {
         gui_simulated_stop(app);
         gui_app_clear_display(app);
@@ -3217,6 +3321,15 @@ static void gui_app_stop_capture_impl(gui_app_t *app) {
 #ifdef ENABLE_FX3
     if (dev->type == DEVICE_TYPE_FX3) {
         gui_fx3_stop(app);
+        gui_app_clear_display(app);
+        return;
+    }
+#endif
+#ifdef ENABLE_MWADC
+    if (dev->type == DEVICE_TYPE_MWADC) {
+        gui_mwadc_stop(app);
+        // Line-in stopped above; the audio thread drains the ring and closes the WAVs (no-op if not started).
+        gui_audio_stop(app);
         gui_app_clear_display(app);
         return;
     }
@@ -3406,6 +3519,10 @@ bool gui_app_control_capturing(const gui_app_t *app) {
     if (m_state >= 0) return m_state >= 1;
     if (gui_net_is_client(app)) return gui_net_client_peer_capturing(app);
     return app->is_capturing;
+}
+
+void gui_app_stop_recording_for(gui_app_t *app, gui_stop_reason_t reason) {
+    gui_record_stop_for(app, reason);
 }
 
 // --- Level autostop helpers (device-aware level scaling) ---

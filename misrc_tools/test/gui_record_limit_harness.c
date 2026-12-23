@@ -30,8 +30,10 @@ static void expect_true(bool condition, const char *message)
 
 double GetTime(void) { return fake_now; }
 
-void gui_app_stop_recording(gui_app_t *app)
+void gui_app_stop_recording_for(gui_app_t *app, gui_stop_reason_t reason)
 {
+    /* The limit's stop is announced to other capture apps as a timer stop. */
+    expect_true(reason == GUI_STOP_REASON_TIMER, "the time limit stops with reason timer");
     stop_calls++;
     app->is_recording = false;
 }

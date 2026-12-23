@@ -1,5 +1,43 @@
 # MISRC GUI development notes
 
+## 2026-12-22 Stop callout: recording stops (with their reason) to other capture apps; Follow external stop (UX signed off by harrypm; NOT yet user-verified on hardware)
+
+- harrypm 2026-12-22: "make a stop callout feature so that other capture and control apps can key it to
+  stop i.g vrecord QT6 so it can have a 'stop with MISRC GUI level stop'". Choices (asked): every stop
+  sends, the receiving app selects which triggers it follows; both ways, "needs a icon for this in
+  timer/auto stop control"; this machine only; both apps in this pass. Prompt log:
+  `prompt_stop_callout_readme.md`.
+- `net/gui_stop_callout.c/.h`: TCP 127.0.0.1:28092 (MISRC_STOP_CALLOUT_PORT overrides, 0 = off). The
+  first MISRC GUI listens (hub), a second one connects as a client and takes over when the hub exits.
+  The hub relays each line to its other clients. Text protocol v1 (`hello app= proto=1`,
+  `stop app= reason=`), documented for other apps in `docs/STOP_CALLOUT.md`. One worker thread per
+  endpoint; announce() only queues; shutdown waits up to 0.5 s so the exit stop still goes out.
+- Reasons: `gui_record_stop_for(app, reason)` (gui_record_stop() = manual) announces once the stop is
+  committed and writes `Recording stopped (reason: X)` to the capture log. Every call site passes its
+  reason (level, dropout via gui_record_set_next_stop_reason before the capture stop, timer, remote,
+  external, capture, disk, error, exit).
+- Follow: `stop_callout_follow` (settings file, default false, machine-local: not in the Monitor &
+  Remote sync table). misrc_poll_stop_callout() in both main loops (GUI and headless server).
+- UI: Record Control window: an icon-only chain-link button (new CUSTOM_LAYOUT_ELEMENT_TYPE_LINK_ICON,
+  34x34, lit = Follow external stop ON) at the right end of the top row after Arm / Disarm (harrypm
+  2026-12-22 picked this place over a row of its own under Level autostop); at the bottom a status line
+  (linked apps / port busy) and `Last: <app> stopped (<reason>)`. Window max height 420 -> 520.
+- Port 8092 (first pick) was taken on this machine by a web/serve.py run, so the default moved to 28092
+  (outside the usual dev ports, below the Linux / Windows / macOS ephemeral ranges).
+- Bug found by the new test: the hello deadline used `now - connected_ms` with `now` read before the
+  connect, so a millisecond tick in between underflowed and dropped the link as PORT_BUSY.
+- Tests: `gui_stop_callout` (hub/client, relay, takeover, exit stop, sanitising, port busy, raw text
+  protocol; 25 serial + 16 parallel runs clean); meson 81/81 + the new test; ci_guard_tests both modes
+  (the raw-direct stop contract now reads gui_record_stop_for); mingw64 compile of the module + test
+  with and without -D_POSIX_C_SOURCE=200809L. End to end: headless server + simulated device with a
+  scripted client (remote, external, exit; follow on and off) and with vrecord-qt6 --cli --test-signal
+  (vrecord timer -> MISRC follows; MISRC remote -> vrecord follows or not by its "other" box).
+- Commit 886cc6b pushed to GitHub main on harrypm's word before Forgejo run #26 finished (at push:
+  Windows guard tests passed, the other jobs were waiting for runners); the run's result is checked
+  after the push.
+- vrecord-qt6 side (harrypm/vrecord e6abfdf, qt6/src/MisrcStopLink.cpp): Config > MISRC GUI page, settings
+  MISRC_STOP_LINK_CHOICE + MISRC_STOP_ON_LEVEL/DROPOUT/TIMER/MANUAL/OTHER, self-test checks.
+
 ## 2026-12-04 Missed frames beside vrecord: ntfs-3g output drive + 4 KB writes (glibc setvbuf); FLAC output queue; core policy + rtkit priority (NOT yet user-verified)
 
 - harrypm 2026-12-04: missed-frame dropouts while vrecord recorded; "MISRC GUI should use 4-8 cores in
@@ -558,6 +596,179 @@ Recent capture regressions showed that small callback-gating changes can silentl
   - RF: waveform/scope feed present and stable.
   - Audio monitor: `Audio Mon` audible and `BUF_CAPTURE_AUDIO` no longer pinned at 0%.
 - Prefer minimal, isolated fixes in `frame_parser`, `gui_capture`, `gui_extract`, and `gui_audio`; avoid unrelated UI/settings churn during capture debugging.
+
+
+## 2026-12-17 CVBS decoder: PAL / SECAM slower than real time again (v1.3.0)
+
+- Symptom: "PAL/SECAM decoder is unstable after 5~10 seconds, NTSC is dead stable" (v1.3.0, live and
+  playback). Same mechanism as 2026-10-19: the panel decode cost more than real time, `BUF_DISPLAY`
+  overran and every dropped block was a jump in the stream.
+- Measured (harness, i9-7980XE, 10 s at 40 MSPS): PAL 1.05x, SECAM 1.23x, NTSC 0.75x of real time. The
+  cost had crept up release by release (v1.2.6 0.81x, v1.2.7 0.86x, v1.2.8 1.02x); only NTSC had a
+  vector pixel path.
+- Fix (`signal/gui_cvbs.c` only, sync logic untouched): vector pixel loop for PAL / SECAM / gray lines,
+  a polyphase FIR panel resampler in place of soxr for 40 MSPS, cheaper SECAM chroma stages. Now PAL
+  0.59x, NTSC 0.58x, SECAM 0.69x; GUI display buffer at 0 % with 0 drops in all three for 70-150 s.
+- arm64 (Apple Silicon, Linux arm64) runs the plain C loops: it gets the resampler and the SECAM
+  stages, not the vector pixel loop. Not measured there.
+- Rule added to `cvbs_decoder_realtime_sync_rules.md`: profile lines for PAL, NTSC and SECAM with every
+  change to shared decoder code, and a simulated-source GUI check per standard (step 7).
+- Quality check of that fix, same day: it was right for 40 MSPS through the Video panel and wrong in three
+  places it had not been measured. Tape Decode (and any capture-rate decode) got 20-25 % slower because the
+  vector pixel loop was offered where it cannot form a group; inputs slower than the panel rate lost colour
+  through the new resampler; the SECAM carrier table was rebuilt on most lines of a direct feed. All three
+  fixed, with tests. Rules added: measure the panel path AND the capture-rate path; nothing kept between
+  lines is keyed on the measured rate.
+- The check also turned up older weaknesses. The user answered it point by point the same day, and the
+  follow-up (prompt log, section "Follow-up") did this:
+  - Tape Decode converts a faster capture to its tape family's rate before decoding: 20 MSPS for VHS /
+    Video8 / Betamax, 24 MSPS for S-VHS / Hi8 / U-matic. At 40 MSPS in it ran above real time on one core
+    here, in v1.3.0 too, and the display buffer overflowed after 12 to 28 s; it now runs at 0.59x (PAL)
+    to 0.77x (NTSC) at 20 MSPS. The 24 MSPS families leave little headroom (0.82x to 0.91x).
+  - Branch padding is a build option (`branch_padding`), on by default in GCC release builds for x86 Linux
+    and Windows. It is not free: about 1 % more code and instructions on every CPU, for 10-13 % on
+    Skylake-family Intel.
+  - Levels: Fixed latches after lock, from three whole, settled fields that agree, and only once the
+    decoder's own committed porch level agrees as well. That last condition was found on a real capture:
+    without it Fixed held black 2.1 IRE high. On the HackDAC PAL and NTSC captures the held black is now
+    within 0.4 IRE of Auto's on every path; before, it was up to 10 IRE (PAL) and 21 IRE (NTSC) off. Hard
+    rule 11 in the rules file; regression tests mutation-checked.
+  - The suite passes when built with clang 14: its one failing test was that Fixed bug. CI still runs the
+    suite in GCC builds only.
+  - Tabled by the user: the plain C margin (arm64), NTSC hue by input rate, the longest functions.
+- Still true: timing deltas of a few percent between two builds on this workstation are branch placement
+  (Skylake-family Intel), not code. The rules file says how to tell: count instructions, or build both
+  sides with the placement option. New findings are in the rules file's open list: items 7 to 14 are older
+  than this work (12 and 14 done on 2026-12-19); item 15 (one NTSC Tape Decode cold start in 480 stays
+  scrambled, the same in Auto and Fixed) came from the release check.
+- Release check, 2026-12-18: main merged with GitHub main (d48e844 Linux launch, e441b04 `--auto-record`
+  stop reason), plus two fixes from the wiki-picture branch (974b415 Magewell temperature, 9e80d37 Spectro
+  direction), and pushed to GitHub. Run the suite at normal priority: under `nice -n 19`
+  `gui_rf_preview_worker` fails by design.
+- 2026-12-19, before v1.3.1:
+  - The branch's third fix, 3f1ffb7 (lossless simulator, display backlog cuts, `--radio` NaN), is merged
+    (2fa7e53), so it goes into v1.3.1.
+  - The network monitor decodes at the panel's rates through the panel's own conversion code, and no longer
+    writes the panel's decode timing from its threads (63f54c6, rules item 12).
+  - The unused OSD width parameter and the suite's "FAIL" bar lines are gone (0114376, item 14).
+  - CI: AppStream metadata, the HSDAOH udev rules and an OpenGL 2.1 arm64 raylib in the AppImages, and
+    retries on every download and clone (bd3a9d8).
+  - macOS Intel links a minimal static FFmpeg, where the job used to build Homebrew's for 73-94 min. The
+    monitor client offers AV1 only where it can decode it (a48eedb).
+  - The Intel slice builds FFTW and libuvc itself as well, static (2c5043d, 764984e). Homebrew has no
+    Intel bottles for libomp (fftw's dependency) or libuvc. A source build first upgrades any outdated
+    build dependency from source, and cmake took 20 min.
+  - GitHub run on 8755ff1: all green in 13.5 min. The Intel job took 12 min with every cache cold.
+  - The macOS step installs every missing Homebrew formula in one call, so Intel shows one Tier 3
+    annotation instead of five (11b4754).
+  - The record-limit timecode parser no longer writes a byte past each separator variable (9238780).
+    Clang's macOS warnings from the Clay border widths, a dead CXADC helper and the pop-out stubs are
+    gone (f6667d5).
+- Prompt log with all numbers: `prompt_cvbs_pal_secam_realtime_bug.md`.
+- 2026-12-20, the cut-marker menu's *Copy FLAC-Chop command* (harrypm: "broken and does not provide samples
+  number"):
+  - The line started with a bare `flac-chop`, which only the Linux .deb puts on PATH, so it failed when pasted.
+    It now starts with FLAC-Chop's own path: settings `flac_chop_path`, then where the releases install it
+    (Windows per user in `%LOCALAPPDATA%\Programs`, macOS `.app`, Linux .deb or an AppImage next to MISRC's,
+    in `~/Applications` or `~/Downloads`).
+  - The status bar leads with the IN / OUT samples (the whole command used to push them off the end), and
+    says when no marks are set. When FLAC-Chop is not found it says "failed", so the bar shows that line
+    in full as an error.
+  - Checked live on the Forgejo Linux AppImage: the pasted line opened FLAC-Chop v1.2.2 with the marks.
+  - Prompt log: `prompt_cut_markers_readme.md`, follow-up 2.
+- 2026-12-21, the same command again (harrypm: "the flac chop command still does not have position data"):
+  - With IN / OUT set the line had its positions on every route tried on the v1.3.1 AppImage (menu, **I** /
+    **O**, playing, paused, after seeks and field steps). With no marks set it had none, and FLAC-Chop
+    opened the file at its start.
+  - Copying with no marks now sends the playhead as IN (`gui_cut_marks_for_command()`); set marks go out
+    unchanged. Copying sets no mark.
+  - The Windows and macOS halves of the command code had never run in a test: `gui_cut_markers` now runs
+    in both Windows jobs and the macOS job.
+  - Test traps for live checks: `xdotool key` is too short for raylib to see (hold the key 0.15 s), and
+    an error status line takes a second row, which moves CH B's row by 12 px.
+  - Forgejo run #17 (70e863a): all 13 core jobs passed; `gui_cut_markers` passed on Windows x64 and both
+    Macs, its first run there.
+  - Prompt log: `prompt_cut_markers_readme.md`, follow-up 3.
+- 2026-12-21, debug mode (harrypm: "make the debugging mode full scope add a small debugging guide"):
+  - `--debug` turns on everything at once: the verbose logs (`MISRC_DEBUG`), the paused / step / audio
+    traces, raylib's log and the Windows console. `--debug-log <file>` writes all of it to a file instead.
+    Both begin with a header: version, time, system, command line, settings file.
+  - Set up first thing in `main()` (`core/gui_debug.c`), because each source file keeps its first
+    `misrc_debug_enabled()` answer. The flags work anywhere on the command line.
+  - The log file is the way to keep the output on macOS (the administrator restart has no terminal and
+    drops environment variables) and from a Windows shortcut. A restarted instance continues the file.
+  - Windows: the debug console no longer replaces a file or a pipe the launcher gave the streams. That
+    also applies to `--debug-view`.
+  - Windows hazard: `common/utf8_argv.c` frees every argument by index at exit. Never replace or move an
+    `argv` entry there.
+  - Windows hazard: `file_init_utf8_argv()` hands back the whole process command line on every call. Code
+    that is given a shortened command line must not call it again. The capture CLI built into the GUI did,
+    and met `--debug` (found by the Windows runner in Forgejo run #15); it is now built with
+    `MISRC_CAPTURE_EMBEDDED` and uses the command line the GUI gives it.
+  - Guide: `docs/DEBUGGING.md`. Prompt log: `prompt_debug_mode_readme.md`.
+- 2026-12-21, Test Gen decoders and the CVBS time base (harrypm: "it should not start both channels CVBS in
+  test mode as we know RF A is CVBS and RF B is FM RF", "20us/div for cvbs in trigger mode"):
+  - On capture start from a Test Gen feed (Test Signal, simulated HSDAOH / MISRC clockgen), CH A's Video
+    panels get the CVBS decoder and CH B's get RF Preview with the Test Gen tape format
+    (`gui_video_testgen_rf()`, 302d7bf). `--video decoder=` still wins. The Fmt button moves CH B too.
+  - A waveform entering CVBS trigger mode opens at zoom 8, 20 us/div at 40 MSPS (2c8748a). Clearing the
+    generator's CVBS default (the simulated MISRC does on its first frame) puts the stock zoom back
+    (f3be71c): untriggered at 20 us/div the lines piled up. `--wave zoom=` wins at launch.
+  - Trap: `gui_waveform_overlay_test` compiles `gui_oscilloscope.c` in, so any new call from that file to
+    another module needs a stub in `test/gui_waveform_overlay_harness.c` (the first build of 302d7bf
+    failed to link there).
+  - harrypm: RF Preview on simulated tape RF "is a mess", "Not accurate". Not looked into; the wiki shows
+    simulated tape RF as waveform and FFT only.
+  - Forgejo run #19 (f3be71c): every build and test job passed. Release download link check failed once on
+    a runner DNS lookup (`release-assets.githubusercontent.com`), the same asset resolved earlier in the
+    job and from here. Windows arm64 has no runner there.
+  - Run #21 failed the same check the same way (`Could not resolve host: github.com`, decode-station again).
+    `release_link_check.py` now retries curl network errors 3 times, 10 s apart (0f58ec0); an HTTP answer
+    is still final. Run #22 (0f58ec0): all 13 jobs passed, the link check included.
+  - The browser build (`web/`, merge bf0ad30) passed on every platform in run #21: native code only gained
+    `__EMSCRIPTEN__` / `is_web` guards. Its own build (`web/build-web.sh`) is not in CI yet.
+- 2026-12-22, browser build on the local Forgejo pages (`https://git.mediamadness.org/_pages/harrypm/misrc-gui/`,
+  behind the Forgejo sign-in; server setup is in the FUTO Forgejo note). Three fixes found there:
+  - The page froze about 1 s after Test Gen started, every time: the UI thread spun on `panel_config_lock`
+    (in `gui_video_testgen_rf()`) while the display thread held it inside `panel_process_all()` and waited
+    on the main thread to print a log line. Worker printf / FS calls are proxied to the main browser
+    thread, so a bare spin there deadlocks. `gui_panel_config_lock()` (gui_app.h) runs the queued calls
+    while it waits; natively it is the same spin (735c865, 14 UI-thread sites). Do not add a new bare
+    `while (atomic_flag_test_and_set(&app->panel_config_lock)) {}` on the UI thread. Symptom: the console
+    stops after "[SIM] PAL VHS: regenerated" with one "[FFT] Resized to 4096" instead of two.
+  - Audio Mon aborted the page: raylib's miniaudio reads `Module.HEAPF32` in its Web Audio callback;
+    `HEAPF32` added to EXPORTED_RUNTIME_METHODS (d27d3b9).
+  - The page's error box shows file:line and the first stack lines of an uncaught error (38b5dc5), so a
+    screenshot is enough to report a browser failure. A Firefox `NS_ERROR_OUT_OF_MEMORY` with a white
+    Video panel (harrypm's Firefox 159, once, before these fixes) is not reproduced and still open.
+  - Forgejo run #25 (d27d3b9, all three): every job passed (Windows arm64 has no runner). Run #23 had
+    failed only because mbp-m1 went offline seconds into the macOS guard job.
+- 2026-12-21, RF Preview on a PAL VHS tape that gave no picture, then black and white (harrypm: "figure out
+  why misrc GUI VHS FM PAL decoder is not playing nice with this sample no decode or B/W"; capture
+  `LMC000084_PAL_UK_TUGS_VOL_05_..._VIDEO_RF_12-bit_20msps.flac`, 16.8 s). Fixed in 222a18d (NOT yet
+  user-verified in the GUI):
+  - No picture: the tape plays 63.95 us lines, so each field ends 10-15 us early and the head switch takes
+    it back in one step. That step falls after the 3rd / 4th pre-EQ pulse, every field, so only 1-2
+    equalizers followed on the new timing and every field failed the 3-EQ cadence test. One 8-16 us step
+    per train now continues the count. A stepped train needs the full count (`rf_eq_train_ready`): without
+    that, a dropout on the first EQ on the DdD tape gave a wrong-parity field, and the next field was
+    rejected as well.
+  - Black and white: the colour-under is 133 Hz above 40.125 fH (about 30 ppm at 4.43 MHz: the recorder's
+    chroma crystal was not locked to the source burst), ~3 degrees per line. Every burst was there but the
+    field coherence was 0.07-0.11 (0.40 needed). Each field now takes the per-line drift that maximises its
+    burst coherence (+-10 degrees, zero included). Dropped first try: a slope from bursts two lines apart.
+    On the Teletext Italy tape, which has no offset, it was biased 0.1-0.8 degrees per line and mean
+    coherence fell 0.67 -> 0.56.
+  - Offline (`gui_rf_preview_file`, base vs fix): Tugs 0 -> 418 frames, colour locked; DdD PAL high-gain
+    rejects 111 -> 3 per 8 s. The same or better: India and Tape_03 headswitch tests, NTSC LP TV example (+8 fields),
+    NTSC Tape_22, MESECAM tape275, 630B Tomas, Teletext Italy, Vmux0. Spiderman NTSC, the 40 MSPS NTSC SP
+    file and both Hi8 captures gave no sync on either build. All 80 meson tests and the guard tests pass.
+  - Cost: about 0.12 M instructions per field for the drift search. callgrind can't measure it on this
+    harness: two runs of the same base build gave 6.48 G and 7.14 G instructions.
+  - Forgejo run #21 (222a18d): every build and test job passed, macOS arm64 / universal included. The
+    release download link check failed on one URL with `Could not resolve host: github.com` (curl rc 6,
+    the other 5 resolved; HTTP 200 from here), the same runner DNS flake as run #19. Windows arm64 has no
+    runner there.
 
 ## 2026-09-02 Status bar dynamic scaling/spacing regression (OPEN)
 

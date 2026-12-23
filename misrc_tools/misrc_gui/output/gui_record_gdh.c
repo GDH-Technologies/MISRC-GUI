@@ -1500,8 +1500,10 @@ int gui_record_capture_meta_selftest_main(const char *keep_dir, int linked_secon
                  "source-loss: the log has no 'Recording incomplete' verdict");
     }
     CM_CHECK(gui_record_last_stop_failed(), "source-loss: gui_record_last_stop_failed() is false");
-    CM_CHECK(strcmp(gui_record_stop_status(), "Recording incomplete") == 0,
-             "source-loss: the stop status is not \"Recording incomplete\"");
+    /* A RAW run into a small tmpfs /tmp also trips the disk guard, whose note
+     * the status line shows instead (upstream v1.3.1). */
+    CM_CHECK(s_disk_guard_note[0] || strcmp(gui_record_stop_status(), "Recording incomplete") == 0,
+             "source-loss: the stop status is \"%s\", not \"Recording incomplete\"", gui_record_stop_status());
     free(side);
     free(log_text);
     printf("  source-loss run: %s\n", s_cm_failures > before ? "FAILED" : "ok");

@@ -968,6 +968,14 @@ static void waveform_channel_label(char *buf, size_t len, int channel,
 static void waveform_apply_signal_defaults(waveform_panel_state_t *state,
                                            waveform_signal_type_t type);
 
+// CVBS trigger view zoom (samples per pixel): 20 us/div at 40 MSPS, so the
+// H-sync-triggered picture shows a line or so instead of 100 us/div of
+// squashed lines (user 2026-12-21: "20us/div for cvbs in trigger mode").
+// Applied when a panel enters CVBS trigger mode (Test Gen CH1 default,
+// Signal: CVBS, Trig: CVBS, --wave trig=cvbs) and by the double-click
+// reset in that mode. A --wave zoom= launch value still wins at launch.
+#define ZOOM_SCALE_CVBS 8.0f
+
 // Channel default signal type: CH1 = composite CVBS, CH2 = tape FM RF
 // (the Test Gen channel mapping). TEST SIGNAL MODE ONLY: applied once, at
 // the panel's first render/click while the Simulated generator is the
@@ -999,6 +1007,10 @@ static void waveform_clear_generator_signal(waveform_panel_state_t *state) {
     state->trigger_enabled = false;
     state->trigger_mode = TRIGGER_MODE_RISING;
     state->trigger_level = 0;
+    // The CVBS default's 20 us/div goes with its trigger: untriggered at
+    // that zoom the lines pile up (the simulated MISRC hit this).
+    if (s_wave_launch_zoom <= 0.0f && state->zoom_scale == ZOOM_SCALE_CVBS)
+        state->zoom_scale = ZOOM_SCALE_DEFAULT;
     state->config_dirty = true;
     waveform_state_unlock(state);
 }
@@ -1012,6 +1024,7 @@ static void waveform_apply_signal_defaults(waveform_panel_state_t *state,
             // Composite video: auto-detected CVBS H-sync trigger
             state->trigger_enabled = true;
             state->trigger_mode = TRIGGER_MODE_CVBS_HSYNC;
+            if (s_wave_launch_zoom <= 0.0f) state->zoom_scale = ZOOM_SCALE_CVBS;
             break;
         case WAVE_SIGNAL_FM_RF:
         case WAVE_SIGNAL_AUDIO:
@@ -1621,6 +1634,9 @@ static void *waveform_create(void) {
     state->pw_marks_hidden = s_wave_launch_marks_off;
     if (s_wave_launch_trig == -1) state->trigger_enabled = false;
     else if (s_wave_launch_trig >= 0) { state->trigger_enabled = true; state->trigger_mode = (trigger_mode_t)s_wave_launch_trig; }
+    if (s_wave_launch_zoom <= 0.0f && state->trigger_enabled &&
+        state->trigger_mode == TRIGGER_MODE_CVBS_HSYNC)
+        state->zoom_scale = ZOOM_SCALE_CVBS;
     state->trigger_display_pos = -1;
 
     // Initialize display state
@@ -2314,11 +2330,14 @@ static bool waveform_handle_control_click(waveform_panel_state_t *state, struct 
             if (CheckCollisionPointRec(click, opt_rect)) {
                 waveform_state_lock(state);
                 bool was_enabled = state->trigger_enabled;
+                bool was_cvbs = was_enabled && state->trigger_mode == TRIGGER_MODE_CVBS_HSYNC;
                 state->trigger_enabled = true;
                 if (!was_enabled) {
                     state->trigger_source = waveform_default_trigger_source_for_channel(channel);
                 }
                 state->trigger_mode = (trigger_mode_t)i;
+                if (!was_cvbs && state->trigger_mode == TRIGGER_MODE_CVBS_HSYNC)
+                    state->zoom_scale = ZOOM_SCALE_CVBS;
                 state->config_dirty = true;
                 waveform_state_unlock(state);
                 state->trigger_dropdown_open = false;
@@ -2403,6 +2422,9 @@ static bool waveform_panel_handle_click(void *state_ptr, struct gui_app *app, in
                        % GUI_TESTGEN_FORMAT_COUNT;
         app->settings.gen_tape_format = next_fmt;
         gui_settings_save(&app->settings);
+        // CH2 carries the tape RF: its RF Preview panels follow the format.
+        gui_video_testgen_rf(app, 1, gui_testgen_clamp_system(app->settings.video_system),
+                             next_fmt, true);
         gui_app_set_status(app, next_fmt == 0 ? "Test Gen Format: VHS" :
                                  next_fmt == 1 ? "Test Gen Format: S-VHS" :
                                  next_fmt == 2 ? "Test Gen Format: Betamax" :
@@ -2928,7 +2950,9 @@ static void waveform_render(void *state_ptr, gui_app_t *app, int channel,
             state->mm_last_click_y = mouse.y;
             if (double_click) {
                 waveform_state_lock(state);
-                state->zoom_scale = ZOOM_SCALE_DEFAULT;
+                state->zoom_scale = (state->trigger_enabled &&
+                                     state->trigger_mode == TRIGGER_MODE_CVBS_HSYNC)
+                                        ? ZOOM_SCALE_CVBS : ZOOM_SCALE_DEFAULT;
                 state->trigger_level = 0;
                 state->trigger_display_pos = -1;
                 state->config_dirty = true;
@@ -3301,9 +3325,7 @@ void gui_waveform_panel_register(void) {
 void gui_waveform_apply_generator_defaults(gui_app_t *app) {
     if (!app) return;
 
-    while (atomic_flag_test_and_set(&app->panel_config_lock)) {
-        /* spin */
-    }
+    gui_panel_config_lock(app);
 
     const waveform_signal_type_t want[2] = { WAVE_SIGNAL_CVBS, WAVE_SIGNAL_FM_RF };
     channel_panel_config_t *configs[2] = { &app->panel_config_a, &app->panel_config_b };

@@ -30,6 +30,10 @@
 #include "../input/gui_playback.h"
 #include "../input/gui_cut_markers.h"
 #include "../input/gui_cxadc.h"
+#ifdef ENABLE_MWADC
+#include "../input/gui_mwadc.h"
+#include "gui_ui_mwadc.h"
+#endif
 #ifdef ENABLE_DDD
 #include "../input/gui_ddd_clockgen.h"
 #include "../input/gui_ddd_v1.h"
@@ -126,6 +130,16 @@ static int s_cxadc_dc_anchor_device_index = -1;
 static bool s_cxadc_dc_anchor_valid[2] = { false, false };
 static int s_cxadc_dc_anchor_raw[2] = { 0, 0 };
 static int s_cxadc_dc_relative[2] = { 0, 0 };
+// CXADC sidebar Gain:/6dB: rows (layout signed off by harrypm 2026-12-10).
+// The driver value is read once per selected device (WMI reads are slow on
+// Windows, so never per frame); a saved setting (>= 0) wins over it.
+static int s_cxadc_gain_device_index = -1;
+static bool s_cxadc_gain_read[2] = { false, false };
+static int s_cxadc_gain_level[2] = { -1, -1 };   // -1 = unknown
+static int s_cxadc_dc_raw[2] = { -1, -1 };       // driver center_offset shown on DC:, -1 = unknown
+static int s_cxadc_gain_sixdb[2] = { -1, -1 };   // -1 = unknown
+static char s_cxadc_gain_text[2][8];
+static char s_cxadc_dc_text[2][8];
 
 void gui_ui_set_scale_percent(int percent)
 {
@@ -276,6 +290,26 @@ void gui_ui_prepare_window_platform(void)
             s_compositor_scales_window = true;
         }
     }
+#endif
+}
+
+bool gui_ui_launch_needs_x11(void)
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* Only the patched raylib is known to carry GLFW's Wayland backend. */
+    if (!GdhSetWindowPlatformHints || !glfwInitHint) return true;
+    const char *want = getenv("MISRC_GUI_PLATFORM");
+    if (want && strcmp(want, "x11") == 0) return true;
+    if (want && strcmp(want, "wayland") == 0) return false;
+    /* GLFW 3.4's own order: the session type decides when its display variable
+     * is set, else Wayland is tried before X11. */
+    const char *session = getenv("XDG_SESSION_TYPE");
+    const char *x11 = getenv("DISPLAY");
+    const char *wayland = getenv("WAYLAND_DISPLAY");
+    if (session && strcmp(session, "x11") == 0 && x11 && x11[0]) return true;
+    return !(wayland && wayland[0]);
+#else
+    return false;
 #endif
 }
 
@@ -481,30 +515,6 @@ static bool gui_ui_selected_device_is_misrc_clockgen(const gui_app_t *app)
 
 static void format_msps_label(char *dst, size_t dst_len, float khz);
 static void gui_ui_warn_low_rate(gui_app_t *app, float rate_khz);
-static float gui_ui_cxadc_base_rate_khz(const gui_app_t *app, int card_idx)
-{
-    if (!app) return 28636.0f;
-    if (card_idx < 0 || card_idx > 1) card_idx = 0;
-    bool tenbit = app->settings.cxadc_tenbit_mode_card[card_idx];
-    // CXADC Clockgen Mod (2-card entry, index > 1): always 40/20 MSPS
-    // (40 8-bit, 20 10-bit) — the clockgen drives a true 40 MHz base.
-    // Stock single card: always 28.6 MSPS base (the 8-bit crystal rate),
-    // NOT halved to 14.3 for 10-bit. 8-bit is the assumed stock default.
-    bool clockgen = false;
-    if (gui_ui_selected_device_is_cxadc(app, &clockgen) && clockgen) {
-        return tenbit ? 20000.0f : 40000.0f;
-    }
-    // Stock: detect the card's 8-bit rate; fall back to 28.6 MHz. Never
-    // return 14.3 (the 10-bit half) as the base — stock is always 28.6.
-    // Uses the measured (effective) rate when a probe has run, so a
-    // stale sysfs crystal parameter on a modded card cannot cap this.
-    uint32_t detected_hz = 0;
-    if (gui_cxadc_get_effective_rate_hz(card_idx, false, &detected_hz) &&
-        detected_hz > 0) {
-        return (float)detected_hz / 1000.0f;
-    }
-    return 28636.0f;
-}
 // Tenbit-aware hardware rate: the actual capture rate for the card's current
 // tenbit mode. Clockgen mod forces 40/20; stock detects or falls back to
 // 28.6 (8-bit) / 14.3 (10-bit). Used as the resample baseline and cycle max.
@@ -550,10 +560,45 @@ static void format_cxadc_hw_label(char *dst, size_t dst_len, float khz)
 static int s_cxadc_rate_pos[2] = { 0, 0 };
 static int s_cxadc_rate_total[2] = { 0, 0 };
 
+#if defined(__APPLE__)
+// Only the recording rate changes here; native ADC clocks and bit mode stay put.
+static void gui_ui_cxadc_macos_cycle_rate(gui_app_t *app, int card_idx)
+{
+    if (!app || card_idx < 0 || card_idx > 1) return;
+    if (app->is_recording || gui_record_is_finalizing()) {
+        gui_app_set_status(app, "Stop recording and wait for finalization before changing RF output rate");
+        return;
+    }
+    float native = (float)gui_cxadc_macos_rate() / 1000.0f;
+    if (!(native > 0)) return;
+    bool *enabled = card_idx ? &app->settings.enable_resample_b : &app->settings.enable_resample_a;
+    float *rate = card_idx ? &app->settings.resample_rate_b : &app->settings.resample_rate_a;
+    float current = *enabled ? *rate : native;
+    const float presets[] = {28000, 24000, 20000, 10000};
+    float next = native;
+    for (size_t i = 0; i < sizeof(presets)/sizeof(presets[0]); ++i) {
+        if (presets[i] < native - 0.5f && presets[i] < current - 0.5f) {
+            next = presets[i];
+            break;
+        }
+    }
+    *rate = next;
+    *enabled = next < native - 0.5f;
+    gui_settings_save(&app->settings);
+    char message[160];
+    snprintf(message, sizeof(message), "CH %c: %s %.6g MSPS; native input remains %.6g MSPS",
+             card_idx ? 'B' : 'A', *enabled ? "software" : "native",
+             (double)next/1000.0, (double)native/1000.0);
+    gui_app_set_status(app, message);
+    gui_ui_warn_low_rate(app, next);
+}
+#endif
+
 static void gui_ui_cxadc_cycle_rate(gui_app_t *app, int card_idx)
 {
 #if defined(__APPLE__)
-    (void)card_idx;gui_app_set_status(app,"macOS CXADC: stock 28.636363 MSPS unsigned8 only; F8 for hardware settings");return;
+    gui_ui_cxadc_macos_cycle_rate(app, card_idx);
+    return;
 #endif
     if (!app) return;
     if (card_idx < 0 || card_idx > 1) card_idx = 0;
@@ -727,6 +772,192 @@ static bool gui_ui_map_cxadc_channel_to_card(const gui_app_t *app, int channel, 
     }
     return true;
 }
+
+// Current gain values shown in a channel's Gain:/6dB: rows: the saved pick
+// when the user made one, else the card's driver value (read once per
+// selected device). -1 = unknown (no card / unreadable).
+static void gui_ui_cxadc_gain_values(gui_app_t *app, int channel, int *level_out, int *sixdb_out)
+{
+    *level_out = -1;
+    *sixdb_out = -1;
+    if (app->selected_device != s_cxadc_gain_device_index) {
+        s_cxadc_gain_device_index = app->selected_device;
+        s_cxadc_gain_read[0] = s_cxadc_gain_read[1] = false;
+    }
+    int card_idx = -1;
+    if (!gui_ui_map_cxadc_channel_to_card(app, channel, &card_idx)) return;
+    if (!s_cxadc_gain_read[card_idx]) {
+        s_cxadc_gain_read[card_idx] = true;
+        int level = -1;
+        bool sixdb = false;
+        s_cxadc_gain_level[card_idx] = (gui_cxadc_get_level(card_idx, &level) == 0) ? level : -1;
+        s_cxadc_gain_sixdb[card_idx] = (gui_cxadc_get_sixdb(card_idx, &sixdb) == 0) ? (sixdb ? 1 : 0) : -1;
+        int dc = -1;
+        s_cxadc_dc_raw[card_idx] = (gui_cxadc_get_center_offset(card_idx, &dc) == 0) ? dc : -1;
+    }
+    int saved_level = app->settings.cxadc_level_card[card_idx];
+    int saved_sixdb = app->settings.cxadc_sixdb_card[card_idx];
+    *level_out = (saved_level >= 0) ? saved_level : s_cxadc_gain_level[card_idx];
+    *sixdb_out = (saved_sixdb >= 0) ? saved_sixdb : s_cxadc_gain_sixdb[card_idx];
+}
+
+static void gui_ui_cxadc_gain_write_failed(gui_app_t *app, const char *what)
+{
+    char msg[160];
+#if defined(__APPLE__)
+    snprintf(msg, sizeof(msg), "CXADC %s: %s", what, gui_cxadc_macos_error());
+    gui_app_set_status(app, msg);
+#else
+    if (errno == EACCES || errno == EPERM) {
+#if defined(_WIN32)
+        snprintf(msg, sizeof(msg), "CXADC %s write denied - re-run as administrator", what);
+        gui_app_set_status(app, msg);
+#else
+        gui_app_set_status(app, "CXADC permission denied: run sudo chgrp video /sys/class/cxadc/cxadc*/device/parameters/*");
+#endif
+    } else {
+        snprintf(msg, sizeof(msg), "Failed to update CXADC %s", what);
+        gui_app_set_status(app, msg);
+    }
+#endif
+}
+
+static void gui_ui_cxadc_dc_failed(gui_app_t *app, const char *fallback)
+{
+    if (errno == EACCES || errno == EPERM) {
+#if defined(_WIN32)
+        gui_app_set_status(app, "CXADC DC-offset write denied - re-run as administrator");
+#else
+        gui_app_set_status(app, "CXADC permission denied: run sudo chgrp video /sys/class/cxadc/cxadc*/device/parameters/*");
+#endif
+    } else {
+        gui_app_set_status(app, fallback);
+    }
+}
+
+// Sidebar DC: change, from the step buttons and the wheel (delta, with
+// absolute_raw < 0) or a typed value (absolute_raw, the driver's raw
+// center_offset). The status line shows the change relative to the value
+// the card had when first touched this session, as before.
+static void gui_ui_cxadc_dc_change(gui_app_t *app, int channel, int delta, int absolute_raw)
+{
+    if (app->selected_device != s_cxadc_dc_anchor_device_index) {
+        s_cxadc_dc_anchor_device_index = app->selected_device;
+        memset(s_cxadc_dc_anchor_valid, 0, sizeof(s_cxadc_dc_anchor_valid));
+        memset(s_cxadc_dc_anchor_raw, 0, sizeof(s_cxadc_dc_anchor_raw));
+        memset(s_cxadc_dc_relative, 0, sizeof(s_cxadc_dc_relative));
+    }
+    int card_idx = -1;
+    if (!gui_ui_map_cxadc_channel_to_card(app, channel, &card_idx)) {
+        gui_app_set_status(app, "CXADC card not available for this channel");
+        return;
+    }
+    if (card_idx < 0 || card_idx > 1) {
+        gui_app_set_status(app, "Invalid CXADC card index");
+        return;
+    }
+    int current_raw = 0;
+    if (gui_cxadc_get_center_offset(card_idx, &current_raw) != 0) {
+        gui_ui_cxadc_dc_failed(app, "Failed to read CXADC DC offset");
+        return;
+    }
+    if (!s_cxadc_dc_anchor_valid[card_idx]) {
+        s_cxadc_dc_anchor_raw[card_idx] = current_raw;
+        s_cxadc_dc_relative[card_idx] = 0;
+        s_cxadc_dc_anchor_valid[card_idx] = true;
+    }
+    int target_raw = absolute_raw >= 0 ? absolute_raw
+                   : s_cxadc_dc_anchor_raw[card_idx] + s_cxadc_dc_relative[card_idx] + delta;
+    const int cxadc_dc_raw_max = gui_cxadc_center_offset_max();
+    if (target_raw < 0) target_raw = 0;
+    if (target_raw > cxadc_dc_raw_max) target_raw = cxadc_dc_raw_max;
+    const int target_relative = target_raw - s_cxadc_dc_anchor_raw[card_idx];
+    if (gui_cxadc_set_center_offset(card_idx, target_raw) == 0) {
+        s_cxadc_dc_relative[card_idx] = target_relative;
+        s_cxadc_dc_raw[card_idx] = target_raw;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "CH %c CXADC%d DC: %+d (raw %d)", (channel == 0) ? 'A' : 'B', card_idx, target_relative, target_raw);
+        gui_app_set_status(app, msg);
+    } else {
+        gui_ui_cxadc_dc_failed(app, "Failed to update CXADC DC offset");
+    }
+}
+
+// GDH: above this level the CX front end's own noise starts interfering with
+// the signal, so the sidebar tints the value (it is not blocked).
+#define CX_LEVEL_NOISE_WARN 10
+
+// Sidebar Gain:/6dB: click: write the card now (Linux/Windows apply it
+// while streaming) and save the pick, which capture start re-applies.
+// macOS refuses writes during capture: the pick is saved and applies at
+// the next capture start. A refused write anywhere else is not saved.
+// Sidebar DC: middle click: back to the card's value before this session's
+// first DC change (the zero of the "DC: +N" status). Nothing changed yet:
+// nothing to undo. Not the driver's 0: a card's centre is tuned per card.
+static void gui_ui_cxadc_dc_reset(gui_app_t *app, int channel)
+{
+    int card_idx = -1;
+    if (!gui_ui_map_cxadc_channel_to_card(app, channel, &card_idx) || card_idx < 0 || card_idx > 1) {
+        gui_app_set_status(app, "CXADC card not available for this channel");
+        return;
+    }
+    if (app->selected_device != s_cxadc_dc_anchor_device_index || !s_cxadc_dc_anchor_valid[card_idx] ||
+        s_cxadc_dc_relative[card_idx] == 0) {
+        gui_app_set_status(app, channel ? "CH B CXADC DC unchanged this session" : "CH A CXADC DC unchanged this session");
+        return;
+    }
+    gui_ui_cxadc_dc_change(app, channel, 0, s_cxadc_dc_anchor_raw[card_idx]);
+}
+
+static void gui_ui_cxadc_gain_click(gui_app_t *app, int channel, int level_delta, bool toggle_sixdb)
+{
+    int card_idx = -1;
+    if (!gui_ui_map_cxadc_channel_to_card(app, channel, &card_idx)) {
+        gui_app_set_status(app, "CXADC card not available for this channel");
+        return;
+    }
+    int level = -1, sixdb = -1;
+    gui_ui_cxadc_gain_values(app, channel, &level, &sixdb);
+    char ch = (channel == 0) ? 'A' : 'B';
+    char msg[128];
+#if defined(__APPLE__)
+    bool defer = app->is_capturing;
+#else
+    bool defer = false;
+#endif
+    if (level_delta != 0) {
+        if (level < 0) level = CXADC_LEVEL_DEFAULT;
+        int next = level + level_delta;
+        if (next < CXADC_LEVEL_MIN) next = CXADC_LEVEL_MIN;
+        if (next > CXADC_LEVEL_MAX) next = CXADC_LEVEL_MAX;
+        if (defer || gui_cxadc_set_level(card_idx, next) == 0) {
+            app->settings.cxadc_level_card[card_idx] = next;
+            if (!defer) s_cxadc_gain_level[card_idx] = next;
+            gui_settings_save(&app->settings);
+            snprintf(msg, sizeof(msg), "CH %c CXADC%d gain level: %d%s", ch, card_idx, next,
+                     defer ? " (applies on next capture start)" : "");
+            gui_app_set_status(app, msg);
+            /* GDH: a gain change inside a recording belongs in its log. */
+            if (app->is_recording) gui_record_log_capture_event(app, "INFO", msg, GUI_ERROR_CLASS_NONE, 0);
+        } else {
+            gui_ui_cxadc_gain_write_failed(app, "gain level");
+        }
+    }
+    if (toggle_sixdb) {
+        bool next = !(sixdb == 1);
+        if (defer || gui_cxadc_set_sixdb(card_idx, next) == 0) {
+            app->settings.cxadc_sixdb_card[card_idx] = next ? 1 : 0;
+            if (!defer) s_cxadc_gain_sixdb[card_idx] = next ? 1 : 0;
+            gui_settings_save(&app->settings);
+            snprintf(msg, sizeof(msg), "CH %c CXADC%d 6 dB boost: %s%s", ch, card_idx, next ? "ON" : "OFF",
+                     defer ? " (applies on next capture start)" : "");
+            gui_app_set_status(app, msg);
+            if (app->is_recording) gui_record_log_capture_event(app, "INFO", msg, GUI_ERROR_CLASS_NONE, 0);
+        } else {
+            gui_ui_cxadc_gain_write_failed(app, "6 dB boost");
+        }
+    }
+}
 // The Test Gen device ("[Simulated] Test Signal").
 static bool gui_ui_selected_device_is_test_gen(const gui_app_t *app)
 {
@@ -742,6 +973,14 @@ static bool gui_ui_selected_device_is_playback(const gui_app_t *app)
     return app->devices[app->selected_device].type == DEVICE_TYPE_PLAYBACK;
 }
 
+
+// DEVICE_TYPE_DDD exists only with ENABLE_DDD (libusb); builds without libusb
+// (the browser build) have no DdD entries at all.
+#ifdef ENABLE_DDD
+#define GUI_UI_TYPE_IS_DDD(t) ((t) == DEVICE_TYPE_DDD)
+#else
+#define GUI_UI_TYPE_IS_DDD(t) ((void)(t), false)
+#endif
 
 #ifdef ENABLE_DDD
 // DdD is single-channel (channel A only); channel B has no signal source.
@@ -850,6 +1089,10 @@ static void gui_ui_level_autostop_reconcile_vpp(gui_app_t *app)
     gui_settings_save(&app->settings);
 }
 
+#ifndef ENABLE_RTLSDR
+// Builds without librtlsdr: no SDR devices (shared toolbar code still asks).
+static bool gui_ui_selected_device_is_sdr(const gui_app_t *app) { (void)app; return false; }
+#endif
 #ifdef ENABLE_RTLSDR
 // Generic SDR device check. True for any I/Q-providing SDR backend (today
 // only RTL-SDR; add future SDR backends here so the SDR controls show for
@@ -971,29 +1214,17 @@ static void gui_ui_trace_capture_mode_render(gui_app_t *app, bool rendered_mode,
 /* ui_text_field_t moved to gui_ui.h: the USB Reference Video dialog draws
  * editable tags too, and could not name a field otherwise. */
 
-// Above this the CX front end's own noise starts interfering with the signal,
-// so the value is tinted as a warning rather than blocked.
-#define CX_LEVEL_NOISE_WARN 10
 
-// The CXADC capture gain shown in the stats panel. Reading sysfs once a frame
-// would be a syscall per channel per frame for a value that only moves when
-// the user clicks (or when something outside the GUI writes it), so the read
-// is rate-limited and the last good value is reused in between. -1 means the
-// card did not answer, and the row renders the value as "--".
-#define CX_LEVEL_POLL_INTERVAL_S 0.5
-static int    s_cx_level_value[2]     = { -1, -1 };
-static double s_cx_level_polled_at[2] = { 0.0, 0.0 };
-
-static int gui_ui_cxadc_level_cached(int card_idx, bool force) {
-    if (card_idx < 0 || card_idx > 1) return -1;
-    double now = GetTime();
-    if (force || now - s_cx_level_polled_at[card_idx] >= CX_LEVEL_POLL_INTERVAL_S) {
-        int v = 0;
-        s_cx_level_value[card_idx] = (gui_cxadc_get_level(card_idx, &v) == 0) ? v : -1;
-        s_cx_level_polled_at[card_idx] = now;
-    }
-    return s_cx_level_value[card_idx];
+static bool gui_ui_cxadc_field(ui_text_field_t field, int *channel, bool *is_dc)
+{
+    if (field < UI_TEXT_FIELD_CXADC_DC_A || field > UI_TEXT_FIELD_CXADC_GAIN_B) return false;
+    const int k = (int)field - (int)UI_TEXT_FIELD_CXADC_DC_A;
+    if (channel) *channel = k & 1;
+    if (is_dc) *is_dc = k < 2;
+    return true;
 }
+static char s_cxadc_draft[8];   // typed DC:/Gain: value while editing
+#define CXADC_VALUE_PAD 5          // DC:/Gain: value field side padding (cursor hit test)
 
 // Unified cursor-based text editing state (settings panel)
 /* The M-Client browser navigates the SERVER filesystem, never Windows disk. */
@@ -1883,7 +2114,7 @@ static bool gui_ui_seek_playback_from_track(gui_app_t *app, int track_index, flo
     if (target_sample >= channel_total_samples) {
         target_sample = channel_total_samples - 1;
     }
-    gui_playback_seek_sample_channel(app, track_index, target_sample);
+    gui_playback_seek_linked_channel(app, track_index, target_sample);
     return true;
 }
 
@@ -1909,7 +2140,6 @@ static char stat_rec_duration[2][24];
 // at its use site in render_channel_stats. Guarded to match that use site,
 // which is itself #if !defined(_WIN32): cxadc-win exposes no gain control, so
 // an unguarded definition would be an unused-variable warning on Windows.
-static char stat_cx_level[2][16];
 #endif
 
 // Playback file display buffers
@@ -1947,6 +2177,7 @@ static char status_missed_display[16];
 static char status_errors_display[16];
 static char status_rf_buf_display[16];
 static char status_aud_buf_display[16];
+static char status_card_temp_display[16];
 static char status_free_space_display[120];
 static char status_message_display[256];
 static char status_record_timer_display[16];
@@ -2186,7 +2417,7 @@ static bool parse_record_limit_timecode(const char *src, uint32_t *out_seconds)
     unsigned int hh = 0;
     unsigned int mm = 0;
     unsigned int ss = 0;
-    // %1[ stores the separator AND a terminating NUL, so each needs two bytes.
+    /* %1[...] stores the character and a terminating NUL: two bytes. */
     char sep1[2] = {0};
     char sep2[2] = {0};
 
@@ -2540,7 +2771,7 @@ static void gui_record_limit_runtime_tick(gui_app_t *app)
         gui_record_log_capture_event(app, "INFO", "Record timer reached deadline; stopping recording",
                                      GUI_ERROR_CLASS_NONE, 0);
         gui_app_set_status(app, "Record time limit reached");
-        gui_app_stop_recording(app);
+        gui_app_stop_recording_for(app, GUI_STOP_REASON_TIMER);
         s_record_limit_deadline_active = false;
         s_record_limit_deadline_s = 0.0;
         s_record_limit_anchor_s = 0.0;
@@ -2552,6 +2783,23 @@ static Color ui_disabled_color(Color c) {
     // Dim and slightly transparent.
     return (Color){ (unsigned char)(c.r * 0.55f), (unsigned char)(c.g * 0.55f), (unsigned char)(c.b * 0.55f), (unsigned char)(c.a * 0.80f) };
 }
+
+// Audio record-output toggles: greyed "N/A" (the saved toggle kept) while the capture source lacks
+// the output's channels, e.g. CH3/CH4 on the Magewell line-in. output = record-output index.
+static Color audio_output_toggle_bg(const gui_app_t *app, int output, bool on) {
+    if (!gui_audio_output_available(app, output)) return ui_disabled_color(COLOR_BUTTON);
+    return on ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON;
+}
+
+static Clay_String audio_output_toggle_text(const gui_app_t *app, int output, bool on) {
+    if (!gui_audio_output_available(app, output)) return CLAY_STRING("N/A");
+    return on ? CLAY_STRING("ON") : CLAY_STRING("OFF");
+}
+
+static Color audio_output_fg(const gui_app_t *app, int output) {
+    return gui_audio_output_available(app, output) ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
+}
+
 int gui_ui_clamp_int(int value, int min_value, int max_value)
 {
     if (value < min_value) return min_value;
@@ -3076,6 +3324,13 @@ static bool gui_ui_text_field_get_buffer(gui_app_t *app, ui_text_field_t field, 
             *dst = app->settings.net_client_port_str;
             *cap = sizeof(app->settings.net_client_port_str);
             return true;
+        case UI_TEXT_FIELD_CXADC_DC_A:
+        case UI_TEXT_FIELD_CXADC_DC_B:
+        case UI_TEXT_FIELD_CXADC_GAIN_A:
+        case UI_TEXT_FIELD_CXADC_GAIN_B:
+            *dst = s_cxadc_draft;
+            *cap = sizeof(s_cxadc_draft);
+            return true;
         default:
             return false;
     }
@@ -3132,6 +3387,13 @@ static bool gui_ui_text_field_can_edit(gui_app_t *app, ui_text_field_t field)
         field == UI_TEXT_FIELD_NET_CLIENT_HOST ||
         field == UI_TEXT_FIELD_NET_CLIENT_PORT) {
         return s_version_info_window_open;
+    }
+    // CXADC DC:/Gain: values live in the channel stats sidebar, editable
+    // whenever a card maps to the channel (like their step buttons).
+    int cxadc_channel = 0;
+    if (gui_ui_cxadc_field(field, &cxadc_channel, NULL)) {
+        return gui_ui_selected_device_is_cxadc(app, NULL) &&
+               gui_ui_map_cxadc_channel_to_card(app, cxadc_channel, NULL);
     }
     if (!app->settings_panel_open || gui_ui_settings_locked(app)) return false;
     switch (field) {
@@ -3323,7 +3585,8 @@ static bool gui_ui_text_field_char_allowed(ui_text_field_t field, int ch)
         return (ch >= 32 && ch < 127);
     }
     if (field == UI_TEXT_FIELD_RTLSDR_FREQ || field == UI_TEXT_FIELD_RTLSDR_RATE ||
-        field == UI_TEXT_FIELD_NET_SERVER_PORT || field == UI_TEXT_FIELD_NET_CLIENT_PORT) {
+        field == UI_TEXT_FIELD_NET_SERVER_PORT || field == UI_TEXT_FIELD_NET_CLIENT_PORT ||
+        gui_ui_cxadc_field(field, NULL, NULL)) {
         return (ch >= '0' && ch <= '9');
     }
     if (field == UI_TEXT_FIELD_NET_CLIENT_HOST) {
@@ -3349,6 +3612,10 @@ static void gui_ui_text_field_font(ui_text_field_t field, int *font_size, int *f
             id = 0;
             break;
         case UI_TEXT_FIELD_FLAC_AFFINITY:
+        case UI_TEXT_FIELD_CXADC_DC_A:
+        case UI_TEXT_FIELD_CXADC_DC_B:
+        case UI_TEXT_FIELD_CXADC_GAIN_A:
+        case UI_TEXT_FIELD_CXADC_GAIN_B:
             size = FONT_SIZE_STATS;
             id = 0;
             break;
@@ -3855,6 +4122,27 @@ static bool gui_ui_commit_rtlsdr_value(gui_app_t *app, ui_text_field_t field, co
 }
 #endif
 
+// Typed CXADC DC:/Gain: value: applied as if stepped there (clamped to the
+// driver range, saved like a step). An empty draft changes nothing.
+static void gui_ui_commit_cxadc_value(gui_app_t *app, ui_text_field_t field, const char *draft)
+{
+    int channel = 0;
+    bool is_dc = false;
+    if (!gui_ui_cxadc_field(field, &channel, &is_dc) || !draft[0]) return;
+    long v = strtol(draft, NULL, 10);
+    if (v < 0) v = 0;
+    if (v > 1000) v = 1000;
+    if (is_dc) {
+        gui_ui_cxadc_dc_change(app, channel, 0, (int)v);
+        return;
+    }
+    int level = -1, sixdb = -1;
+    gui_ui_cxadc_gain_values(app, channel, &level, &sixdb);
+    if (level < 0) level = CXADC_LEVEL_DEFAULT;
+    if (v > CXADC_LEVEL_MAX) v = CXADC_LEVEL_MAX;
+    if ((int)v != level) gui_ui_cxadc_gain_click(app, channel, (int)v - level, false);
+}
+
 static void gui_ui_handle_active_text_edit(gui_app_t *app)
 {
     if (s_active_text_field == UI_TEXT_FIELD_NONE) return;
@@ -3874,6 +4162,7 @@ static void gui_ui_handle_active_text_edit(gui_app_t *app)
 #else
     const bool sdr_edit = false;
 #endif
+    const bool cxadc_edit = gui_ui_cxadc_field(s_active_text_field, NULL, NULL);
     // Level-autostop level text field: clamp the edited 0.X into 0.1-0.8 on commit.
     // The live string is allowed to be partial while typing; final clamping happens
     // here so the saved value is always in range.
@@ -3958,6 +4247,11 @@ static void gui_ui_handle_active_text_edit(gui_app_t *app)
         }
         if (finish_edit_requested) {
             gui_ui_text_clamp_state(dst);
+            if (cxadc_edit) {
+                gui_ui_commit_cxadc_value(app, s_active_text_field, dst);
+                gui_ui_clear_text_edit();
+                return;
+            }
 #ifdef ENABLE_RTLSDR
             if (sdr_edit) {
                 if (gui_ui_commit_rtlsdr_value(app, s_active_text_field, dst))
@@ -4024,11 +4318,16 @@ static void gui_ui_handle_active_text_edit(gui_app_t *app)
     /* upstream v1.2.7: the M-Client server-folder address is navigation, not
      * a setting -- it never saves; Enter browses to it. */
     bool browser_path = (s_active_text_field == UI_TEXT_FIELD_MONITOR_SERVER_BROWSER_PATH);
-    if (changed && !sdr_edit && !browser_path) {
+    if (changed && !sdr_edit && !cxadc_edit && !browser_path) {
         gui_ui_commit_text_edit(app, true);
     }
 
     if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_ESCAPE)) {
+        if (cxadc_edit) {   // Enter applies, Esc cancels
+            if (!IsKeyPressed(KEY_ESCAPE)) gui_ui_commit_cxadc_value(app, s_active_text_field, dst);
+            gui_ui_clear_text_edit();
+            return;
+        }
 #ifdef ENABLE_RTLSDR
         if (sdr_edit) {
             if (IsKeyPressed(KEY_ESCAPE) || gui_ui_commit_rtlsdr_value(app, s_active_text_field, dst))
@@ -4197,6 +4496,9 @@ void gui_ui_publish_caption_layout(void)
                                  (int)lroundf(btn.boundingBox.x * scale));
 }
 static CustomLayoutElement s_record_limit_icon_element;
+static CustomLayoutElement s_stop_link_icon_element;   // Follow external stop toggle
+static char s_stop_link_status[96];
+static char s_stop_link_last[112];
 static CustomLayoutElement s_version_icon_element;
 static CustomLayoutElement s_metadata_icon_element;
 // Shared by both channels' gear buttons: the icon element carries no
@@ -4371,6 +4673,12 @@ static void render_settings_panel(gui_app_t *app) {
     // DdD/FX3 are single-channel and single-card CXADC has no RF-B source.
     // In both cases RF-B controls are disabled (grayed out).
     bool settings_b_disabled = settings_ddd_mode || settings_fx3_mode || (settings_cxadc_mode && !settings_cxadc_has_channel_b);
+#ifdef ENABLE_MWADC
+    // Magewell: RF B only exists with a channel B input (Magewell settings dialog).
+    const bool settings_mwadc_mode = gui_ui_selected_device_is_mwadc(app);
+    const bool settings_mwadc_b_off = settings_mwadc_mode && !gui_ui_mwadc_channel_b_on(app);
+    settings_b_disabled = settings_b_disabled || settings_mwadc_b_off;
+#endif
     // CH-B settings controls (bits/tags/resample) are editable only when
     // channel B is both available and enabled for capture.
     bool settings_b_controls_disabled = settings_b_disabled || !app->settings.capture_b;
@@ -4871,11 +5179,19 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                                                  app->settings.rtlsdr_hifi_rf_tag, true);
                         }
                     } else {
+#ifdef ENABLE_MWADC
+                        const bool mw_b_na = settings_mwadc_b_off;
+#else
+                        const bool mw_b_na = false;
+#endif
                         CLAY(CLAY_ID("ToggleRowCaptureA"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                            CLAY(CLAY_ID("ToggleCaptureA"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.capture_a ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                                CLAY_TEXT(app->settings.capture_a ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                            const bool a_on = app->settings.capture_a;
+                            Color cap_a_toggle_bg = a_on ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON;
+                            Color cap_a_fg = COLOR_TEXT;
+                            CLAY(CLAY_ID("ToggleCaptureA"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(cap_a_toggle_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                                CLAY_TEXT(a_on ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(cap_a_fg) }));
                             }
-                            CLAY_TEXT(CLAY_STRING("RF A"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                            CLAY_TEXT(CLAY_STRING("RF A"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(cap_a_fg) }));
 
                             // RF bit depth selector (moved up into Capture segment)
                             CLAY(CLAY_ID("CaptureRowSpacerA"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
@@ -4888,13 +5204,17 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                         }
 
                         CLAY(CLAY_ID("ToggleRowCaptureB"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                            Color cap_b_toggle_bg = settings_b_disabled ? ui_disabled_color(app->settings.capture_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON) : (app->settings.capture_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON);
-                            Color cap_b_toggle_fg = settings_b_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
+                            const bool b_off_ui = settings_b_disabled || mw_b_na;
+                            Color cap_b_toggle_bg = b_off_ui ? ui_disabled_color(app->settings.capture_b && !mw_b_na ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON) : (app->settings.capture_b ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON);
+                            Color cap_b_toggle_fg = b_off_ui ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
                             CLAY(CLAY_ID("ToggleCaptureB"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(cap_b_toggle_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                                CLAY_TEXT(app->settings.capture_b ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(cap_b_toggle_fg) }));
+                                CLAY_TEXT(mw_b_na ? CLAY_STRING("N/A") : app->settings.capture_b ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(cap_b_toggle_fg) }));
                             }
-                            Color rf_b_label_fg = settings_b_disabled ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
+                            Color rf_b_label_fg = b_off_ui ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
                             CLAY_TEXT(CLAY_STRING("RF B"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(rf_b_label_fg) }));
+#ifdef ENABLE_MWADC
+                            if (mw_b_na) gui_ui_mwadc_render_settings_link(0, "Enable this in ", " first");
+#endif
 
                             CLAY(CLAY_ID("CaptureRowSpacerB"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
                             snprintf(settings_rf_bits_b_display, sizeof(settings_rf_bits_b_display), "%s-bit", rf_bits_label(app->settings.rf_bits_b));
@@ -5112,6 +5432,15 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                             CLAY(CLAY_ID("ResampleRateABox"), { .layout = { .sizing = { CLAY_SIZING_FIXED(110), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(rate_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
                                 CLAY_TEXT(make_string(settings_resample_a_display), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(rate_fg) }));
                             }
+#ifdef ENABLE_MWADC
+                            // Magewell: resampling goes below the card's rate, set in the dialog.
+                            if (settings_mwadc_mode && app->settings.enable_resample_a) {
+                                char mw_from[48], mw_rate[24];
+                                format_msps_label(mw_rate, sizeof(mw_rate), gui_ui_mwadc_rate_khz(app));
+                                snprintf(mw_from, sizeof(mw_from), "from %s in ", mw_rate);
+                                gui_ui_mwadc_render_settings_link(1, mw_from, NULL);
+                            }
+#endif
                         }
                     }
 
@@ -5181,6 +5510,14 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                             CLAY(CLAY_ID("ResampleRateBBox"), { .layout = { .sizing = { CLAY_SIZING_FIXED(110), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(rate_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
                                 CLAY_TEXT(make_string(settings_resample_b_display), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(rate_fg) }));
                             }
+#ifdef ENABLE_MWADC
+                            if (settings_mwadc_mode && !settings_b_controls_disabled && app->settings.enable_resample_b) {
+                                char mw_from[48], mw_rate[24];
+                                format_msps_label(mw_rate, sizeof(mw_rate), gui_ui_mwadc_rate_khz(app));
+                                snprintf(mw_from, sizeof(mw_from), "from %s in ", mw_rate);
+                                gui_ui_mwadc_render_settings_link(2, mw_from, NULL);
+                            }
+#endif
                         }
                     }
 
@@ -5217,10 +5554,10 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                         CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
 
                     CLAY(CLAY_ID("ToggleRowAudio4ch"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                        CLAY(CLAY_ID("ToggleAudio4ch"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.enable_audio_4ch ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(app->settings.enable_audio_4ch ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                        CLAY(CLAY_ID("ToggleAudio4ch"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(audio_output_toggle_bg(app, 0, app->settings.enable_audio_4ch)), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                            CLAY_TEXT(audio_output_toggle_text(app, 0, app->settings.enable_audio_4ch), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 0)) }));
                         }
-                        CLAY_TEXT(CLAY_STRING("Quad Ch1-4"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                        CLAY_TEXT(CLAY_STRING("Quad Ch1-4"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 0)) }));
                         Color audio_tag_4ch_bg = app->settings.auto_names_enabled ? (Color){25,25,30,255} : ui_disabled_color((Color){25,25,30,255});
                         Color audio_tag_4ch_fg = app->settings.auto_names_enabled ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
                         CLAY(CLAY_ID("AudioTag4chField"), { .layout = { .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 6, 0, 0 } }, .backgroundColor = to_clay_color(audio_tag_4ch_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
@@ -5234,10 +5571,10 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                     }
 
                     CLAY(CLAY_ID("ToggleRowAudio2ch12"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                        CLAY(CLAY_ID("ToggleAudio2ch12"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.enable_audio_2ch_12 ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(app->settings.enable_audio_2ch_12 ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                        CLAY(CLAY_ID("ToggleAudio2ch12"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(audio_output_toggle_bg(app, 1, app->settings.enable_audio_2ch_12)), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                            CLAY_TEXT(audio_output_toggle_text(app, 1, app->settings.enable_audio_2ch_12), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 1)) }));
                         }
-                        CLAY_TEXT(CLAY_STRING("Stereo Ch1/Ch2"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                        CLAY_TEXT(CLAY_STRING("Stereo Ch1/Ch2"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 1)) }));
                         Color audio_tag_12_bg = app->settings.auto_names_enabled ? (Color){25,25,30,255} : ui_disabled_color((Color){25,25,30,255});
                         Color audio_tag_12_fg = app->settings.auto_names_enabled ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
                         CLAY(CLAY_ID("AudioTag2ch12Field"), { .layout = { .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 6, 0, 0 } }, .backgroundColor = to_clay_color(audio_tag_12_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
@@ -5251,10 +5588,10 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                     }
 
                     CLAY(CLAY_ID("ToggleRowAudio2ch34"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                        CLAY(CLAY_ID("ToggleAudio2ch34"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.enable_audio_2ch_34 ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                            CLAY_TEXT(app->settings.enable_audio_2ch_34 ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                        CLAY(CLAY_ID("ToggleAudio2ch34"), { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(audio_output_toggle_bg(app, 2, app->settings.enable_audio_2ch_34)), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                            CLAY_TEXT(audio_output_toggle_text(app, 2, app->settings.enable_audio_2ch_34), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 2)) }));
                         }
-                        CLAY_TEXT(CLAY_STRING("Stereo Ch3/Ch4"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                        CLAY_TEXT(CLAY_STRING("Stereo Ch3/Ch4"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 2)) }));
                         Color audio_tag_34_bg = app->settings.auto_names_enabled ? (Color){25,25,30,255} : ui_disabled_color((Color){25,25,30,255});
                         Color audio_tag_34_fg = app->settings.auto_names_enabled ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
                         CLAY(CLAY_ID("AudioTag2ch34Field"), { .layout = { .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 6, 0, 0 } }, .backgroundColor = to_clay_color(audio_tag_34_bg), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
@@ -5277,14 +5614,14 @@ CLAY(CLAY_ID("SettingsOutputPath"), {
                         Clay_ElementId label_id = CLAY_IDI("Audio1chLabelField", i);
 
                         CLAY(row_id, { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 10 } }) {
-                            CLAY(toggle_id, { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(app->settings.enable_audio_1ch[i] ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                                CLAY_TEXT(app->settings.enable_audio_1ch[i] ? CLAY_STRING("ON") : CLAY_STRING("OFF"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                            CLAY(toggle_id, { .layout = { .sizing = { CLAY_SIZING_FIXED(80), CLAY_SIZING_FIXED(28) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }, .backgroundColor = to_clay_color(audio_output_toggle_bg(app, 3 + i, app->settings.enable_audio_1ch[i])), .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                                CLAY_TEXT(audio_output_toggle_text(app, 3 + i, app->settings.enable_audio_1ch[i]), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 3 + i)) }));
                             }
 
-                            if (i == 0) CLAY_TEXT(CLAY_STRING("CH1"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
-                            else if (i == 1) CLAY_TEXT(CLAY_STRING("CH2"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
-                            else if (i == 2) CLAY_TEXT(CLAY_STRING("CH3"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
-                            else CLAY_TEXT(CLAY_STRING("CH4"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+                            if (i == 0) CLAY_TEXT(CLAY_STRING("CH1"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 3 + i)) }));
+                            else if (i == 1) CLAY_TEXT(CLAY_STRING("CH2"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 3 + i)) }));
+                            else if (i == 2) CLAY_TEXT(CLAY_STRING("CH3"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 3 + i)) }));
+                            else CLAY_TEXT(CLAY_STRING("CH4"), CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(audio_output_fg(app, 3 + i)) }));
 
                             // Per-channel audio tag (used in auto naming)
                             Color tag_bg = app->settings.auto_names_enabled ? (Color){25,25,30,255} : ui_disabled_color((Color){25,25,30,255});
@@ -5364,7 +5701,7 @@ static void render_record_limit_window(gui_app_t *app)
 
     // Fixed narrow width: window stays compact and can't scroll sideways.
     int record_limit_width = gui_ui_modal_max_extent(gui_ui_get_layout_width(), 340);
-    int record_limit_max_height = gui_ui_modal_max_extent(gui_ui_get_layout_height(), 420);
+    int record_limit_max_height = gui_ui_modal_max_extent(gui_ui_get_layout_height(), 520);
     int record_limit_min_height = gui_ui_clamp_int(record_limit_max_height, 1, 200);
 
     uint32_t parsed_seconds = 0;
@@ -5485,6 +5822,29 @@ static void render_record_limit_window(gui_app_t *app)
 
             CLAY_TEXT(make_string(record_limit_state_display),
                 CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_NORMAL, .textColor = to_clay_color(COLOR_TEXT) }));
+
+            // Follow external stop (stop callout, net/gui_stop_callout.h):
+            // MISRC GUI always tells the other capture apps on this machine
+            // when its recording stops, and why; this button (lit = ON) makes
+            // it follow theirs, e.g. vrecord-qt6's Stop. Icon only, at the
+            // right end of the top row (harrypm 2026-12-22); the link's state
+            // lines are at the bottom of the window.
+            CLAY(CLAY_ID("RecordLimitArmRowSpacer"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
+            s_stop_link_icon_element.type = CUSTOM_LAYOUT_ELEMENT_TYPE_LINK_ICON;
+            s_stop_link_icon_element.customData.link_icon.color = COLOR_TEXT;
+            CLAY(CLAY_ID("StopLinkToggle"), {
+                .layout = {
+                    .sizing = { CLAY_SIZING_FIXED(34), CLAY_SIZING_FIXED(34) },
+                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                },
+                .backgroundColor = to_clay_color(app->settings.stop_callout_follow ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON),
+                .cornerRadius = CLAY_CORNER_RADIUS(4)
+            }) {
+                CLAY(CLAY_ID("StopLinkIcon"), {
+                    .layout = { .sizing = { CLAY_SIZING_FIXED(20), CLAY_SIZING_FIXED(20) } },
+                    .custom = { .customData = &s_stop_link_icon_element }
+                }) {}
+            }
         }
 
         CLAY_TEXT(CLAY_STRING("Timecode (HH:MM:SS):"),
@@ -5724,6 +6084,49 @@ static void render_record_limit_window(gui_app_t *app)
                 }
             }
             CLAY(CLAY_ID("LevelAutostopBoxesPadRight"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) { }
+        }
+
+        // Stop callout (net/gui_stop_callout.h) state lines; the Follow
+        // external stop button itself is at the right end of the top row.
+        int sc_peers = 0;
+        gui_stop_callout_role_t sc_role = gui_stop_callout_app_role(&sc_peers);
+        char sc_names[96];
+        gui_stop_callout_app_peer_names(sc_names, sizeof(sc_names));
+        switch (sc_role) {
+            case GUI_STOP_CALLOUT_OFF:
+                snprintf(s_stop_link_status, sizeof(s_stop_link_status), "Stop link off on this system");
+                break;
+            case GUI_STOP_CALLOUT_SEARCHING:
+                snprintf(s_stop_link_status, sizeof(s_stop_link_status), "Stop link starting...");
+                break;
+            case GUI_STOP_CALLOUT_PORT_BUSY:
+                snprintf(s_stop_link_status, sizeof(s_stop_link_status), "Port %u is used by another program",
+                         (unsigned)gui_stop_callout_app_port());
+                break;
+            case GUI_STOP_CALLOUT_CLIENT:
+                snprintf(s_stop_link_status, sizeof(s_stop_link_status), "Linked through another MISRC GUI");
+                break;
+            case GUI_STOP_CALLOUT_HUB:
+            default:
+                if (sc_peers <= 0) snprintf(s_stop_link_status, sizeof(s_stop_link_status), "No other app linked");
+                else snprintf(s_stop_link_status, sizeof(s_stop_link_status), "Linked: %s",
+                              sc_names[0] ? sc_names : "1 app");
+                break;
+        }
+        char last_app[GUI_STOP_CALLOUT_WORD], last_reason[GUI_STOP_CALLOUT_WORD];
+        bool last_followed = false;
+        bool have_last = gui_stop_callout_app_last(last_app, last_reason, &last_followed);
+        if (have_last) {
+            snprintf(s_stop_link_last, sizeof(s_stop_link_last), "Last: %s stopped (%s)%s",
+                     last_app, last_reason, last_followed ? ", followed" : "");
+        }
+
+        CLAY_TEXT(make_string(s_stop_link_status),
+            CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(
+                sc_role == GUI_STOP_CALLOUT_PORT_BUSY ? COLOR_METER_YELLOW : COLOR_TEXT_DIM) }));
+        if (have_last) {
+            CLAY_TEXT(make_string(s_stop_link_last),
+                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
         }
     }
 }
@@ -6762,6 +7165,7 @@ static int gui_ui_toolbar_connection_width(const gui_app_t *app, bool compact,
 
 static void render_toolbar_connection_group(bool control_capturing,
                                             bool control_starting,
+                                            bool connecting,
                                             int toolbar_text_size,
                                             int toolbar_gap,
                                             int connect_button_width,
@@ -6781,8 +7185,8 @@ static void render_toolbar_connection_group(bool control_capturing,
             .childGap = toolbar_gap
         }
     }) {
-        Color connect_color = (control_capturing || control_starting) ? COLOR_CLIP_RED : COLOR_SYNC_GREEN;
-        const char *connect_label = control_starting ? "Cancel" : control_capturing ? "Disconnect" : "Connect";
+        Color connect_color = connecting ? COLOR_BUTTON : (control_capturing || control_starting) ? COLOR_CLIP_RED : COLOR_SYNC_GREEN;
+        const char *connect_label = connecting ? "Connecting" : control_starting ? "Cancel" : control_capturing ? "Disconnect" : "Connect";
         CLAY(CLAY_ID("ConnectButton"), {
             .layout = {
                 .sizing = { CLAY_SIZING_FIXED(connect_button_width), CLAY_SIZING_FIXED(32) },
@@ -7095,11 +7499,16 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
      * upstream v1.2.7, the M-Client's MISRC-M/2 state. */
     bool control_capturing = gui_app_control_capturing(app);
     bool playback_starting = gui_playback_is_starting(app);
+    // Magewell: opening and arming the card takes a while (worker thread).
+    bool card_connecting = false;
+#ifdef ENABLE_MWADC
+    card_connecting = gui_mwadc_is_starting();
+#endif
     const device_info_t *selected_device =
         app->selected_device >= 0 && app->selected_device < app->device_count
             ? &app->devices[app->selected_device] : NULL;
     gui_ui_format_device_label(selected_device,
-        selected_device && selected_device->type == DEVICE_TYPE_DDD ? ddd_compact_labels : toolbar_compact,
+        selected_device && GUI_UI_TYPE_IS_DDD(selected_device->type) ? ddd_compact_labels : toolbar_compact,
                                device_dropdown_buf, sizeof(device_dropdown_buf));
     bool cxadc_clockgen_mode = false;
     bool cxadc_mode = gui_ui_selected_device_is_cxadc(app, &cxadc_clockgen_mode);
@@ -7120,7 +7529,13 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
     bool mode_misrc = mode_source_runtime ? app->capture_mode_runtime_misrc
                                           : app->user_capture_mode_misrc;
     const bool sdr_mode = gui_ui_selected_device_is_sdr(app);
-    if (cxadc_mode || fx3_mode || ddd_mode || sdr_mode) {
+#ifdef ENABLE_MWADC
+    // Magewell: A/B come straight from the chosen ADCs; the hsdaoh MISRC/HSDAOH swap does not apply.
+    bool mwadc_mode = gui_ui_selected_device_is_mwadc(app);
+#else
+    bool mwadc_mode = false;
+#endif
+    if (cxadc_mode || fx3_mode || ddd_mode || sdr_mode || mwadc_mode) {
         mode_misrc = false;
     }
     gui_ui_trace_capture_mode_render(app, mode_misrc, mode_source_runtime);
@@ -7134,13 +7549,16 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
                                !fx3_mode &&
                                !ddd_mode &&
                                !sdr_mode &&
+                               !mwadc_mode &&
                                (!gui_net_is_client(app) ||
                                 (gui_ui_legacy_client(app) && gui_net_client_peer_settings_valid(app)));
     Color mode_bg = mode_misrc ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON;
-    if (!mode_change_allowed) {
+    // Magewell: the button opens the settings dialog (usable while capturing and recording).
+    const bool mode_button_enabled = mode_change_allowed || (mwadc_mode && !gui_net_is_client(app));
+    if (!mode_button_enabled) {
         mode_bg = ui_disabled_color(mode_bg);
     }
-    Color mode_fg = mode_change_allowed ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
+    Color mode_fg = mode_button_enabled ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
 
     // Choose the most spacious toolbar profile whose minimum single-row
     // requirement fits the current width. The device dropdown is the row's
@@ -7310,6 +7728,10 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
             gui_ui_selected_device_is_playback(app),
             gui_ui_selected_device_is_sdr(app),
             gui_ui_selected_device_is_test_gen(app));
+    if (mwadc_mode) {
+        mode_label = chosen_tier >= GUI_UI_TOOLBAR_TIER_TINY ? "MW..."
+                   : chosen_tier > GUI_UI_TOOLBAR_TIER_FULL ? "Magewell..." : "Magewell settings...";
+    }
     int mode_toggle_width = gui_ui_measure_button_width(app,
                                                         mode_label,
                                                         toolbar_text_size,
@@ -7450,6 +7872,7 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
         if (!toolbar_two_rows) {
             render_toolbar_connection_group(control_capturing,
                                             playback_starting,
+                                            card_connecting,
                                             toolbar_text_size,
                                             toolbar_gap,
                                             connect_button_width,
@@ -7614,6 +8037,7 @@ static void render_toolbar(gui_app_t *app, bool ddd_compact_labels) {
             }) {
                 render_toolbar_connection_group(control_capturing,
                                                 playback_starting,
+                                                card_connecting,
                                                 toolbar_text_size,
                                                 toolbar_gap,
                                                 connect_button_width,
@@ -7929,76 +8353,102 @@ static void render_channel_stats(gui_app_t *app, int channel,
             Color dc_btn_bg = dc_card_available ? COLOR_BUTTON : ui_disabled_color(COLOR_BUTTON);
             Color dc_btn_fg = dc_card_available ? COLOR_TEXT : ui_disabled_color(COLOR_TEXT);
 
-            CLAY(CLAY_IDI("DcOffsetRow", channel), { .layout = STAT_ROW_LAYOUT }) {
-                CLAY(CLAY_IDI("LblDcOffset", channel), { .layout = { .sizing = { CLAY_SIZING_FIXED(label_width), CLAY_SIZING_FIT(0) } } }) {
-                    CLAY_TEXT(CLAY_STRING("DC:"),
-                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
-                }
-                CLAY(CLAY_IDI("DcOffsetDown", channel), {
-                    .layout = { .sizing = { CLAY_SIZING_FIXED(22), CLAY_SIZING_FIXED(18) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
-                    .backgroundColor = to_clay_color(dc_btn_bg),
-                    .cornerRadius = CLAY_CORNER_RADIUS(3)
-                }) {
-                    CLAY_TEXT(CLAY_STRING("\\/"),
-                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_DROPDOWN_OPT, .textColor = to_clay_color(dc_btn_fg) }));
-                }
-                CLAY(CLAY_IDI("DcOffsetUp", channel), {
-                    .layout = { .sizing = { CLAY_SIZING_FIXED(22), CLAY_SIZING_FIXED(18) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
-                    .backgroundColor = to_clay_color(dc_btn_bg),
-                    .cornerRadius = CLAY_CORNER_RADIUS(3)
-                }) {
-                    CLAY_TEXT(CLAY_STRING("/\\"),
-                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_DROPDOWN_OPT, .textColor = to_clay_color(dc_btn_fg) }));
-                }
-            }
-#if !defined(_WIN32)
-            // Capture gain. cxadc-win exposes no equivalent, so this row is
-            // Linux-only; the DC row above works on both. Unlike DC, the value
-            // is shown, because gain past CX_LEVEL_NOISE_WARN starts adding the
-            // front end's own noise and the operator needs to see where it sits.
-            int cx_level = dc_card_available ? gui_ui_cxadc_level_cached(card_idx, false) : -1;
-            // Clay does not copy strings: CLAY_TEXT keeps the char* and
-            // dereferences it during the render pass, after this function has
-            // returned. A stack buffer here dangles by then, and because
-            // render_channel_stats is called once per channel at the same stack
-            // depth, both calls share the slot -- so CH A's row drew CH B's
-            // value and A's gain appeared stuck. Per-channel static storage,
-            // matching every other stat row above.
-            char *buf_cx_level = stat_cx_level[(channel == 1) ? 1 : 0];
-            if (cx_level >= 0) {
-                snprintf(buf_cx_level, sizeof(stat_cx_level[0]), "%d", cx_level);
-            } else {
-                snprintf(buf_cx_level, sizeof(stat_cx_level[0]), "--");
-            }
-            Color cx_level_fg = (cx_level > CX_LEVEL_NOISE_WARN) ? COLOR_CLIP_RED
-                              : (cx_level >= 0)                  ? COLOR_TEXT
-                                                                 : COLOR_TEXT_DIM;
+            // DC: [v][^] 128 and Gain: [v][^] 16: drawn step arrows in the
+            // 60 px button column, the value right after them (harrypm
+            // sign-off 2026-12-15: "Cleanup the arrow icons, move DC value
+            // and Gain values to the right side", then "center the buttons
+            // make them a bit bigger move the text next to them"; DC: had
+            // no value before).
+            // Gain:/6dB: rows under DC: (harrypm sign-off 2026-12-10).
+            int gain_level = -1, gain_sixdb = -1;
+            if (dc_card_available) gui_ui_cxadc_gain_values(app, channel, &gain_level, &gain_sixdb);
+            if (gain_level >= 0) snprintf(s_cxadc_gain_text[channel], sizeof(s_cxadc_gain_text[channel]), "%d", gain_level);
+            else snprintf(s_cxadc_gain_text[channel], sizeof(s_cxadc_gain_text[channel]), "--");
+            int dc_raw = (dc_card_available && card_idx >= 0 && card_idx < 2) ? s_cxadc_dc_raw[card_idx] : -1;
+            if (dc_raw >= 0) snprintf(s_cxadc_dc_text[channel], sizeof(s_cxadc_dc_text[channel]), "%d", dc_raw);
+            else snprintf(s_cxadc_dc_text[channel], sizeof(s_cxadc_dc_text[channel]), "--");
 
-            CLAY(CLAY_IDI("CxLevelRow", channel), { .layout = STAT_ROW_LAYOUT }) {
-                CLAY(CLAY_IDI("LblCxLevel", channel), { .layout = { .sizing = { CLAY_SIZING_FIXED(LABEL_WIDTH), CLAY_SIZING_FIT(0) } } }) {
-                    CLAY_TEXT(CLAY_STRING("Gain:"),
+            static CustomLayoutElement s_step_icon[2][4]; // DC down/up, Gain down/up
+            for (int k = 0; k < 4; k++) {
+                s_step_icon[channel][k].type = CUSTOM_LAYOUT_ELEMENT_TYPE_STEP_ARROW_ICON;
+                s_step_icon[channel][k].customData.step_arrow_icon.up = (k & 1) != 0;
+                s_step_icon[channel][k].customData.step_arrow_icon.color = dc_btn_fg;
+            }
+            static const char *const row_ids[2] = { "DcOffsetRow", "GainRow" };
+            static const char *const lbl_ids[2] = { "LblDcOffset", "LblGain" };
+            static const char *const down_ids[2] = { "DcOffsetDown", "GainDown" };
+            static const char *const up_ids[2] = { "DcOffsetUp", "GainUp" };
+            static const char *const val_ids[2] = { "DcOffsetValue", "GainValue" };
+            for (int r = 0; r < 2; r++) {
+                Clay_String lbl = r == 0 ? CLAY_STRING("DC:") : CLAY_STRING("Gain:");
+                const char *val = r == 0 ? s_cxadc_dc_text[channel] : s_cxadc_gain_text[channel];
+                CLAY(CLAY_SIDI(make_string(row_ids[r]), (uint32_t)channel), { .layout = STAT_ROW_LAYOUT }) {
+                    CLAY(CLAY_SIDI(make_string(lbl_ids[r]), (uint32_t)channel), { .layout = { .sizing = { CLAY_SIZING_FIXED(label_width), CLAY_SIZING_FIT(0) } } }) {
+                        CLAY_TEXT(lbl,
+                            CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
+                    }
+                    // The pair fills the 60 px column the RST / 6dB buttons use, so the
+                    // step buttons sit centred over them; the value follows on the right.
+                    CLAY(CLAY_SIDI(make_string(r == 0 ? "DcOffsetBtns" : "GainBtns"), (uint32_t)channel), {
+                        .layout = { .sizing = { CLAY_SIZING_FIXED(60), CLAY_SIZING_FIXED(20) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4,
+                                    .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } }
+                    }) {
+                        for (int dir = 0; dir < 2; dir++) {
+                            CLAY(CLAY_SIDI(make_string(dir ? up_ids[r] : down_ids[r]), (uint32_t)channel), {
+                                .layout = { .sizing = { CLAY_SIZING_FIXED(28), CLAY_SIZING_FIXED(20) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
+                                .backgroundColor = to_clay_color(dc_btn_bg),
+                                .cornerRadius = CLAY_CORNER_RADIUS(3)
+                            }) {
+                                CLAY(CLAY_IDI_LOCAL("StepIcon", (uint32_t)(r * 2 + dir)), {
+                                    .layout = { .sizing = { CLAY_SIZING_FIXED(11), CLAY_SIZING_FIXED(11) } },
+                                    .custom = { .customData = &s_step_icon[channel][r * 2 + dir] }
+                                }) {}
+                            }
+                        }
+                    }
+                    // The value is a field: click to type (Enter / click off applies,
+                    // Esc cancels); the wheel over the row steps it.
+                    const ui_text_field_t vfield = (ui_text_field_t)((r == 0 ? UI_TEXT_FIELD_CXADC_DC_A : UI_TEXT_FIELD_CXADC_GAIN_A) + channel);
+                    const bool vediting = gui_ui_is_text_field_active(vfield);
+                    /* GDH: past this level the CX front end adds its own noise. */
+                    const bool vnoisy = r == 1 && gain_level > CX_LEVEL_NOISE_WARN;
+                    const Color vfg = !dc_card_available ? ui_disabled_color(COLOR_TEXT)
+                                    : vnoisy ? COLOR_CLIP_RED : COLOR_TEXT;
+                    Color vbg = vediting ? COLOR_BUTTON_ACTIVE : (Color){25, 25, 30, 255};
+                    if (!dc_card_available) vbg = ui_disabled_color(vbg);
+                    CLAY(CLAY_SIDI(make_string(val_ids[r]), (uint32_t)channel), {
+                        .layout = { .sizing = { CLAY_SIZING_FIXED(36), CLAY_SIZING_FIXED(20) },
+                                    .padding = { CXADC_VALUE_PAD, CXADC_VALUE_PAD, 0, 0 },
+                                    .childAlignment = { .x = CLAY_ALIGN_X_LEFT, .y = CLAY_ALIGN_Y_CENTER } },
+                        .backgroundColor = to_clay_color(vbg),
+                        .cornerRadius = CLAY_CORNER_RADIUS(3)
+                    }) {
+                        if (vediting) {
+                            gui_ui_render_active_text(vfield, s_cxadc_draft, FONT_SIZE_STATS, 0, vfg);
+                        } else {
+                            CLAY_TEXT(make_string(val),
+                                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(vfg), .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                        }
+                    }
+                }
+            }
+
+            CLAY(CLAY_IDI("SixdbRow", channel), { .layout = STAT_ROW_LAYOUT }) {
+                CLAY(CLAY_IDI("LblSixdb", channel), { .layout = { .sizing = { CLAY_SIZING_FIXED(label_width), CLAY_SIZING_FIT(0) } } }) {
+                    CLAY_TEXT(CLAY_STRING("6dB:"),
                         CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
                 }
-                CLAY(CLAY_IDI("CxLevelDown", channel), {
-                    .layout = { .sizing = { CLAY_SIZING_FIXED(22), CLAY_SIZING_FIXED(18) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
-                    .backgroundColor = to_clay_color(dc_btn_bg),
+                Color sixdb_bg = !dc_card_available ? ui_disabled_color(COLOR_BUTTON)
+                               : (gain_sixdb == 1 ? COLOR_BUTTON_ACTIVE : COLOR_BUTTON);
+                CLAY(CLAY_IDI("SixdbBtn", channel), {
+                    .layout = { .sizing = { CLAY_SIZING_FIXED(60), CLAY_SIZING_FIXED(18) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
+                    .backgroundColor = to_clay_color(sixdb_bg),
                     .cornerRadius = CLAY_CORNER_RADIUS(3)
                 }) {
-                    CLAY_TEXT(CLAY_STRING("\\/"),
+                    CLAY_TEXT(gain_sixdb == 1 ? CLAY_STRING("ON") : CLAY_STRING("OFF"),
                         CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_DROPDOWN_OPT, .textColor = to_clay_color(dc_btn_fg) }));
                 }
-                CLAY(CLAY_IDI("CxLevelUp", channel), {
-                    .layout = { .sizing = { CLAY_SIZING_FIXED(22), CLAY_SIZING_FIXED(18) }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
-                    .backgroundColor = to_clay_color(dc_btn_bg),
-                    .cornerRadius = CLAY_CORNER_RADIUS(3)
-                }) {
-                    CLAY_TEXT(CLAY_STRING("/\\"),
-                        CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_DROPDOWN_OPT, .textColor = to_clay_color(dc_btn_fg) }));
-                }
-                CLAY_TEXT(make_string(buf_cx_level),
-                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATS, .textColor = to_clay_color(cx_level_fg) }));
             }
-#endif
         }
 
 
@@ -8380,7 +8830,7 @@ bool gui_ui_cut_marker_action(gui_app_t *app, int channel, gui_cut_action_t acti
             break;
         }
         const uint64_t pos = out ? m.out : m.in;
-        gui_playback_seek_sample_channel(app, ch, pos);
+        gui_playback_seek_linked_channel(app, ch, pos);
         gui_ui_format_cut_time(tb, sizeof(tb), pos, rate);
         snprintf(msg, sizeof(msg), "%s at %s %s", cn, out ? "OUT" : "IN", tb);
         break;
@@ -8395,15 +8845,48 @@ bool gui_ui_cut_marker_action(gui_app_t *app, int channel, gui_cut_action_t acti
         snprintf(msg, sizeof(msg), "%s cut marks cleared", cn);
         break;
     case GUI_CUT_ACTION_COPY_COMMAND: {
-        char cmd[1200];
-        if (!gui_cut_marks_flac_chop_command(&m, path, cmd, sizeof(cmd))) {
+        // The command carries FLAC-Chop's own path: its releases do not put
+        // it on PATH, so a bare flac-chop failed in a terminal.
+        static char exe[FILE_PATH_MAX + 64];
+        static char cmd[2 * FILE_PATH_MAX + 256];
+        const bool found = gui_cut_flac_chop_locate(app->settings.flac_chop_path, exe, sizeof(exe));
+        // With no IN / OUT set the playhead goes in as IN: the command used
+        // to carry no position at all then.
+        bool from_playhead = false;
+        const gui_cut_marks_t send = gui_cut_marks_for_command(
+            &m, gui_playback_get_cue_samples_channel(app, ch), &from_playhead);
+        if (!gui_cut_marks_flac_chop_command(&send, exe, path, cmd, sizeof(cmd))) {
             snprintf(msg, sizeof(msg), "%s: FLAC-Chop command too long for the clipboard buffer", cn);
             ok = false;
             break;
         }
         SetClipboardText(cmd);
-        snprintf(msg, sizeof(msg), "Copied: %s", cmd);
+        // The status bar shows only the start of a normal message, so the
+        // samples go first (the whole command made them fall off the end).
+        // Not found carries "failed": the bar then shows it in full as an
+        // error (the status_is_error keywords in render_main_panels), else
+        // the hint was cut off.
+        char what[96];
+        if (from_playhead) {
+            snprintf(what, sizeof(what), "IN %" PRIu64 " samples (playhead, no IN / OUT set)", send.in);
+        } else if (m.has_in && m.has_out) {
+            snprintf(what, sizeof(what), "IN %" PRIu64 " - OUT %" PRIu64 " samples", m.in, m.out);
+        } else if (m.has_in) {
+            snprintf(what, sizeof(what), "IN %" PRIu64 " samples, no OUT", m.in);
+        } else {
+            snprintf(what, sizeof(what), "OUT %" PRIu64 " samples, no IN", m.out);
+        }
+        if (found) {
+            snprintf(msg, sizeof(msg), "%s: FLAC-Chop command copied (%s)", what, cn);
+        } else {
+            snprintf(msg, sizeof(msg), "%s: command copied (%s), but finding FLAC-Chop failed - "
+                     "install it, or set flac_chop_path in the settings", what, cn);
+        }
         fprintf(stderr, "[CUT] %s FLAC-Chop command: %s\n", cn, cmd);
+        if (!found) {
+            fprintf(stderr, "[CUT] FLAC-Chop not found in its install locations or on PATH; "
+                            "the command says flac-chop (settings key flac_chop_path)\n");
+        }
         break;
     }
     default:
@@ -8703,20 +9186,25 @@ static void gui_ui_format_playback_index_progress(char *text, size_t size,
     text[0] = '\0';
     if (!progress || !progress->active) return;
     if (progress->queued) {
-        snprintf(text, size, "%s", verifying ? "Verification queued" : "Length scan queued");
+        snprintf(text, size, "%s", verifying ? (compact ? "Verify queued" : "Verification queued")
+                                             : "Length scan queued");
         return;
     }
     if (progress->total_bytes == 0) {
-        snprintf(text, size, "%s", verifying ? "Starting verification..." : "Starting length scan...");
+        snprintf(text, size, "%s", verifying ? (compact ? "Verifying dur..." : "Starting verification...")
+                                             : "Starting length scan...");
         return;
     }
     uint64_t scanned = progress->bytes_scanned;
     if (scanned > progress->total_bytes) scanned = progress->total_bytes;
     unsigned percent = (unsigned)((long double)scanned * 100.0L / progress->total_bytes);
     const char *state = verifying
-        ? (progress->waiting ? "Verification waiting" : (compact ? "Verifying" : "Verifying length"))
+        ? (progress->waiting ? (compact ? "Verify waiting" : "Verification waiting")
+                             : (compact ? "Verifying dur" : "Verifying length"))
         : (progress->waiting ? "Scan waiting" : "Scanning length");
-    if (compact) {
+    if (compact && verifying) {
+        snprintf(text, size, "%s %u%%", state, percent);   // right-side slot: "Verifying dur 42%"
+    } else if (compact) {
         snprintf(text, size, "%s: %u%%", state, percent);
     } else {
         snprintf(text, size, "%s: %u%% (%.1f/%.1f GB)", state, percent,
@@ -8761,17 +9249,34 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
             playback_index_progress_t progress = {0};
             gui_playback_get_index_progress(app, channel_index, &progress);
             gui_ui_format_playback_index_progress(index_text, sizeof(playback_index_display[0]),
-                                                  &progress, layout->track_width < 220, true);
+                                                  &progress, true, true);
             if (!index_text[0]) snprintf(index_text, sizeof(playback_index_display[0]), "Length unconfirmed");
         }
+    }
+    // Duration-verification status ("Verifying dur 42%") sits at the row's
+    // right side at status-bar size (user request 2026-12-15; it was 9px text
+    // squeezed above the scrub track). Wide rows put it in the fixed right
+    // pad, so the track never reflows; rows without a right pad borrow the
+    // fileinfo (else readout) slot while the status is up.
+    const int status_pad_w = layout->right_padding > 8 ? layout->right_padding - 8 : 0;
+    const bool status_in_pad = show_length_status && status_pad_w >= 96;
+    const bool status_in_fileinfo = show_length_status && !status_in_pad && layout->fileinfo_width > 0;
+    const bool status_in_readout = show_length_status && !status_in_pad && !status_in_fileinfo &&
+                                   layout->readout_width > 0;
+    const Color status_color = verification_failed ? COLOR_SYNC_RED : COLOR_METER_YELLOW;
+    if (status_in_pad) {
         gui_ui_ellipsize_text(app, index_text, sizeof(playback_index_display[0]),
-                              9, 1, layout->track_width);
+                              FONT_SIZE_STATUS, 1, status_pad_w);
+    } else if (status_in_fileinfo && fileinfo_text) {
+        snprintf(fileinfo_text, sizeof(playback_fileinfo_display_a), "%s", index_text);
+    } else if (status_in_readout && readout_text) {
+        snprintf(readout_text, sizeof(playback_readout_display_a), "%s", index_text);
     }
     gui_ui_ellipsize_text(app, timeline_text, sizeof(playback_timeline_display_a),
                           FONT_SIZE_STATUS, 1, layout->label_width);
     CLAY(CLAY_IDI("PlaybackTimelineRow", channel_index), {
         .layout = {
-            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((layout->stacked ? 56 : 24) + (show_length_status ? 14 : 0)) },
+            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(layout->stacked ? 56 : 24) },
             .layoutDirection = CLAY_LEFT_TO_RIGHT,
             .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
             .childGap = spacing.horizontal_gap
@@ -8783,7 +9288,7 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
 
         CLAY(CLAY_IDI("PlaybackTimeline", channel_index), {
             .layout = {
-                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((layout->stacked ? 54 : 22) + (show_length_status ? 14 : 0)) },
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(layout->stacked ? 54 : 22) },
                 .layoutDirection = layout->stacked ? CLAY_TOP_TO_BOTTOM : CLAY_LEFT_TO_RIGHT,
                 .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
                 .childGap = layout->stacked ? 4 : 8
@@ -8798,17 +9303,10 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
 
             CLAY(CLAY_IDI("PlaybackTimelineTrackColumn", channel_index), {
                 .layout = {
-                    .sizing = { CLAY_SIZING_FIXED(layout->track_width), CLAY_SIZING_FIXED(show_length_status ? 24 : 10) },
-                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                    .childGap = show_length_status ? 4 : 0
+                    .sizing = { CLAY_SIZING_FIXED(layout->track_width), CLAY_SIZING_FIXED(10) },
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM
                 }
             }) {
-                if (show_length_status) {
-                    CLAY_TEXT(make_string(index_text),
-                        CLAY_TEXT_CONFIG({ .fontSize = 9, .fontId = 1,
-                            .textColor = to_clay_color(verification_failed ? COLOR_SYNC_RED : COLOR_METER_YELLOW),
-                            .wrapMode = CLAY_TEXT_WRAP_NONE }));
-                }
                 CLAY(CLAY_IDI("PlaybackTimelineTrack", channel_index), {
                     .layout = {
                         .sizing = { CLAY_SIZING_FIXED(layout->track_width), CLAY_SIZING_FIXED(10) },
@@ -8908,7 +9406,7 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
                             }
                         }) {
                             CLAY_TEXT(make_string(readout_text),
-                                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATUS, .fontId = 1, .textColor = to_clay_color(readout_color), .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATUS, .fontId = 1, .textColor = to_clay_color(status_in_readout ? status_color : readout_color), .wrapMode = CLAY_TEXT_WRAP_NONE }));
                         }
                     }
 
@@ -8922,7 +9420,7 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
                             }
                         }) {
                             CLAY_TEXT(make_string(fileinfo_text),
-                                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATUS, .fontId = 1, .textColor = to_clay_color(readout_color), .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                                CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATUS, .fontId = 1, .textColor = to_clay_color(status_in_fileinfo ? status_color : readout_color), .wrapMode = CLAY_TEXT_WRAP_NONE }));
                         }
                     }
                 }
@@ -8937,42 +9435,17 @@ static void render_playback_timeline_row(gui_app_t *app, int channel_index, char
         }
 
         CLAY(CLAY_IDI("PlaybackTimelineRightPad", channel_index), {
-            .layout = { .sizing = { CLAY_SIZING_FIXED(layout->right_padding), CLAY_SIZING_GROW(0) } }
-        }) {}
+            .layout = { .sizing = { CLAY_SIZING_FIXED(layout->right_padding), CLAY_SIZING_GROW(0) },
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } }
+        }) {
+            if (status_in_pad) {
+                CLAY_TEXT(make_string(index_text),
+                    CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_STATUS, .fontId = 1,
+                        .textColor = to_clay_color(status_color),
+                        .wrapMode = CLAY_TEXT_WRAP_NONE }));
+            }
+        }
     }
-}
-
-// Click-and-hold repeat for the stepper buttons. The codebase's steppers are
-// all single-shot, which is fine for a 0-9 FLAC level but not for a 0-255
-// center offset. Timings match the existing backspace repeat.
-static uint32_t s_gear_repeat_id = 0;
-static double   s_gear_repeat_at = 0.0;
-static int      s_gear_repeat_count = 0;
-
-static bool gui_ui_repeat_button(Clay_ElementId id, int *out_step) {
-    if (out_step) *out_step = 1;
-    if (!Clay_PointerOver(id)) {
-        if (s_gear_repeat_id == id.id) s_gear_repeat_id = 0;
-        return false;
-    }
-    double now = GetTime();
-    if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-        s_gear_repeat_id = id.id;
-        s_gear_repeat_at = now + 0.25;
-        s_gear_repeat_count = 0;
-        return true;
-    }
-    if (IsMouseButtonDown(MOUSE_LEFT_BUTTON) && s_gear_repeat_id == id.id && now >= s_gear_repeat_at) {
-        s_gear_repeat_at = now + 0.05;
-        s_gear_repeat_count++;
-        // Accelerate, or walking center_offset across its range takes ~12s.
-        if (out_step) *out_step = (s_gear_repeat_count > 10) ? 5 : 1;
-        return true;
-    }
-    if (!IsMouseButtonDown(MOUSE_LEFT_BUTTON) && s_gear_repeat_id == id.id) {
-        s_gear_repeat_id = 0;
-    }
-    return false;
 }
 
 // Per-channel gear button and its popover.
@@ -8994,7 +9467,7 @@ static void render_channel_gear(gui_app_t *app, int channel) {
                                               : CLAY_ID("OscilloscopeCanvasB");
     channel_panel_config_t *config = (channel == 0) ? &app->panel_config_a
                                                     : &app->panel_config_b;
-    while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+    gui_panel_config_lock(app);
     panel_view_type_t top_left_view = config->left_view;
     atomic_flag_clear(&app->panel_config_lock);
     float gear_x = panel_gear_offset_x(top_left_view);
@@ -9304,7 +9777,7 @@ static void render_pane_menu(gui_app_t *app)
     bool right = (index % 2) != 0;
 
     channel_panel_config_t *config = (row == 0) ? &app->panel_config_a : &app->panel_config_b;
-    while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+    gui_panel_config_lock(app);
     bool split = config->split;
     panel_view_type_t view = right ? config->right_view : config->left_view;
     int source = panel_config_source(config, right);
@@ -9671,6 +10144,24 @@ static bool render_main_panels(gui_app_t *app) {
         }
     }
     int device_buffer_level = GUI_DEVICE_BUFFER_LAYOUT_FULL;
+    /* Magewell: FPGA core temperature while the card is open (idle ~80 C).
+     * Yellow from 90 C, red from 100 C (Magewell: up to 100 C is normal). */
+    status_card_temp_display[0] = '\0';
+    Color card_temp_color = COLOR_TEXT;
+    bool show_card_temp = false;
+#ifdef ENABLE_MWADC
+    {
+        double card_temp_c;
+        if (!gui_net_is_client(app) && gui_ui_selected_device_is_mwadc(app) &&
+            gui_mwadc_temperature(&card_temp_c)) {
+            show_card_temp = true;
+            snprintf(status_card_temp_display, sizeof(status_card_temp_display),
+                     "%.0f\xC2\xB0" "C", card_temp_c);
+            if (card_temp_c >= 100.0) card_temp_color = COLOR_CLIP_RED;
+            else if (card_temp_c >= 90.0) card_temp_color = COLOR_METER_YELLOW;
+        }
+    }
+#endif
     // Detect an error/denied/failed or critical capture-stop status so the bar can
     // yield space to it: when an error is being shown, hide the free-space
     // readout (and widen the message budget) so the actual error text isn't
@@ -10073,6 +10564,10 @@ static bool render_main_panels(gui_app_t *app) {
     int errors_text_width = frames_text_width;
     int rf_text_width = gui_ui_measure_text_width(app, "100%", status_font_size, status_readout_font_id);
     int aud_text_width = rf_text_width;
+    int card_temp_label_width = show_card_temp
+        ? gui_ui_measure_text_width(app, "FPGA:", status_font_size, 0) : 0;
+    int card_temp_value_width = show_card_temp
+        ? gui_ui_measure_text_width(app, "100\xC2\xB0" "C", status_font_size, status_readout_font_id) : 0;
     int free_space_text_width = status_free_space_tier_width[status_free_space_tier];
     int free_space_width_budget = free_space_text_width;
     int free_space_min_width = status_tiny ? 22 : 48;
@@ -10166,6 +10661,10 @@ static bool render_main_panels(gui_app_t *app) {
         }
         if (show_device_buffer_status) {
             right_required_width += device_buffer_tier_width[device_buffer_level];
+            right_group_count++;
+        }
+        if (show_card_temp) {
+            right_required_width += card_temp_label_width + status_counter_inner_gap + card_temp_value_width;
             right_group_count++;
         }
         right_required_width += rf_group_width + audio_group_width;
@@ -10311,6 +10810,10 @@ static bool render_main_panels(gui_app_t *app) {
         }
 
         /* Last-resort fallback only after all dynamic contraction paths. */
+        if (show_card_temp) {
+            show_card_temp = false;
+            continue;
+        }
         if (show_sample_rate) {
             show_sample_rate = false;
             continue;
@@ -10705,6 +11208,25 @@ static bool render_main_panels(gui_app_t *app) {
                     }
                 }
 
+                if (show_card_temp) {
+                    CLAY(CLAY_ID("CardTempStatus"), {
+                        .layout = {
+                            .sizing = { CLAY_SIZING_FIT(0), CLAY_SIZING_FIT(0) },
+                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                            .childGap = status_counter_inner_gap
+                        }
+                    }) {
+                        CLAY_TEXT(CLAY_STRING("FPGA:"),
+                            CLAY_TEXT_CONFIG({ .fontSize = status_font_size, .textColor = to_clay_color(COLOR_TEXT_DIM), .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                        CLAY(CLAY_ID("CardTempValue"), {
+                            .layout = { .sizing = { CLAY_SIZING_FIXED(card_temp_value_width), CLAY_SIZING_FIT(0) } }
+                        }) {
+                            CLAY_TEXT(make_string(status_card_temp_display),
+                                CLAY_TEXT_CONFIG({ .fontSize = status_font_size, .fontId = status_readout_font_id, .textColor = to_clay_color(card_temp_color), .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                        }
+                    }
+                }
+
                 /* RF buffer readout formatted before the budget loop. */
                 int rf_pct = status_rf_pct;
                 CLAY(CLAY_ID("RFBufStatus"), {
@@ -10793,7 +11315,7 @@ static void render_ui_scale_hud(void)
         .backgroundColor = to_clay_color(hud_background),
         .cornerRadius = CLAY_CORNER_RADIUS(8),
         .border = {
-            .width = { 1, 1, 1, 1 },
+            .width = CLAY_BORDER_OUTSIDE(1),
             .color = to_clay_color(hud_border)
         }
     }) {
@@ -11345,6 +11867,10 @@ void gui_render_layout(gui_app_t *app) {
     // Settings panel overlay (if open)
     render_settings_panel(app);
     render_monitor_folder_picker(app);
+#ifdef ENABLE_MWADC
+    // Magewell settings dialog (if open), over the settings panel.
+    gui_ui_mwadc_render_dialog(app);
+#endif
 
     // Record-limit popup overlay (if open)
     if (!gui_ui_selected_device_is_playback(app)) {
@@ -11382,7 +11908,7 @@ void gui_render_layout(gui_app_t *app) {
                                                              overlay_max_width);
         }
         for (int i = 0; i < app->device_count; i++) {
-            bool ddd_option = app->devices[i].type == DEVICE_TYPE_DDD;
+            bool ddd_option = GUI_UI_TYPE_IS_DDD(app->devices[i].type);
             int option_max_width = overlay_max_width;
             if (ddd_option && !ddd_compact_labels) {
                 int left = device_dropdown_data.found
@@ -11567,7 +12093,7 @@ static void gui_ui_close_channel_panel_overlays(gui_app_t *app, int channel) {
     if (!app) return;
     channel_panel_config_t *config = (channel == 0) ? &app->panel_config_a
                                                     : &app->panel_config_b;
-    while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+    gui_panel_config_lock(app);
     if (config->left_view == PANEL_VIEW_WAVEFORM) {
         gui_waveform_close_overlays(config->left_state);
     } else if (config->left_view == PANEL_VIEW_PREVIEW) {
@@ -11605,8 +12131,8 @@ static void gui_ui_handle_channel_gear_controls(gui_app_t *app, int channel) {
     // CXADC in tenbit mode captures at 20 MSps, not 40. Falling back to the
     // literal here left the gear writing a rate the panel would re-clamp on
     // the next frame, taking a settings.json write with it.
-    float base_rate_a_khz = cxadc_mode ? gui_ui_cxadc_base_rate_khz(app, 0) : 40000.0f;
-    float base_rate_b_khz = cxadc_mode ? gui_ui_cxadc_base_rate_khz(app, cxadc_has_b ? 1 : 0)
+    float base_rate_a_khz = cxadc_mode ? gui_ui_cxadc_hw_rate_khz(app, 0) : 40000.0f;
+    float base_rate_b_khz = cxadc_mode ? gui_ui_cxadc_hw_rate_khz(app, cxadc_has_b ? 1 : 0)
                                        : 40000.0f;
 
     if (Clay_PointerOver(CLAY_IDI("ChannelGearRecordToggle", channel))) {
@@ -11686,64 +12212,6 @@ static void gui_ui_handle_channel_gear_controls(gui_app_t *app, int channel) {
     }
 }
 
-// The gain steppers need IsMouseButtonDown for hold-repeat, so unlike every
-// other control in the stats panel they cannot live inside the
-// IsMouseButtonPressed block. Returns true if a stepper is being held, so the
-// caller can consume the click.
-//
-// Deliberately NOT gated on is_recording: gain is analogue, the driver
-// re-applies it on every read(), and it touches no filename, header or buffer
-// geometry. A gain change mid-recording is archivally significant though, so
-// it goes in the capture log as well as the status line.
-static bool gui_ui_handle_cxadc_level_steppers(gui_app_t *app) {
-#if defined(_WIN32)
-    (void)app;
-    return false;
-#else
-    if (!gui_ui_selected_device_is_cxadc(app, NULL)) return false;
-
-    bool active = false;
-    for (int ch = 0; ch < 2; ch++) {
-        int card_idx = -1;
-        if (!gui_ui_map_cxadc_channel_to_card(app, ch, &card_idx)) continue;
-
-        int step = 1;
-        int delta = 0;
-        if (gui_ui_repeat_button(CLAY_IDI("CxLevelDown", ch), &step)) {
-            delta = -step;
-        } else if (gui_ui_repeat_button(CLAY_IDI("CxLevelUp", ch), &step)) {
-            delta = step;
-        } else {
-            continue;
-        }
-        active = true;
-
-        int applied = 0;
-        if (gui_cxadc_adjust_level(card_idx, delta, &applied) == 0) {
-            (void)gui_ui_cxadc_level_cached(card_idx, true);
-            char msg[128];
-            snprintf(msg, sizeof(msg), "CH %c cxadc%d gain = %d%s",
-                     (ch == 0) ? 'A' : 'B', card_idx, applied,
-                     (applied > CX_LEVEL_NOISE_WARN) ? " (front-end noise)" : "");
-            gui_app_set_status(app, msg);
-            if (app->is_recording) {
-                gui_record_log_capture_event(app, "INFO", msg, GUI_ERROR_CLASS_NONE, 0);
-            }
-        } else if (errno == EACCES || errno == EPERM) {
-            gui_app_set_status(app, "CXADC permission denied: run sudo chgrp video /sys/class/cxadc/cxadc*/device/parameters/*");
-        } else if (errno == ERANGE) {
-            // The driver's store handler accepted the write but the register
-            // did not take the value; re-read so the row stops lying.
-            (void)gui_ui_cxadc_level_cached(card_idx, true);
-            gui_app_set_status(app, "cxadc rejected the gain value");
-        } else {
-            gui_app_set_status(app, "Failed to update CXADC gain");
-        }
-    }
-    return active;
-#endif
-}
-
 // Returns true when the click was consumed.
 //
 // Ordering matters here and is not cosmetic. waveform_panel_handle_click treats
@@ -11805,7 +12273,7 @@ static bool gui_ui_handle_pane_menu_click(gui_app_t *app) {
     int row = (int)(index / 2);
     bool right = (index % 2) != 0;
     channel_panel_config_t *config = (row == 0) ? &app->panel_config_a : &app->panel_config_b;
-    while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+    gui_panel_config_lock(app);
     panel_view_type_t view = right ? config->right_view : config->left_view;
     atomic_flag_clear(&app->panel_config_lock);
     bool b_missing = gui_ui_pane_menu_b_missing(app);
@@ -11856,7 +12324,7 @@ static bool gui_ui_handle_pane_right_click(gui_app_t *app) {
         if (row == 1 && !s_pane_row_b_visible) continue;
         if (panel_channel_hidden(app, row)) continue;   /* the other row's Quad Full covers it */
         channel_panel_config_t *config = (row == 0) ? &app->panel_config_a : &app->panel_config_b;
-        while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+        gui_panel_config_lock(app);
         bool split = config->split;
         Rectangle left = config->left_bounds;
         Rectangle right = config->right_bounds;
@@ -11879,6 +12347,32 @@ static bool gui_ui_handle_pane_right_click(gui_app_t *app) {
         gui_dropdown_close_all();
     }
     return false;
+}
+
+// The CXADC DC:/Gain: row under the pointer, for the wheel. Not with
+// Ctrl/Cmd held (UI zoom) or while a window covers the sidebar.
+static bool gui_ui_cxadc_wheel_row(const gui_app_t *app, int *channel, bool *is_dc)
+{
+    bool mod = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+#if defined(__APPLE__)
+    mod = mod || IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
+#endif
+    if (mod || s_record_limit_window_open || s_version_info_window_open || s_metadata_window_open ||
+        app->settings_panel_open || !gui_ui_selected_device_is_cxadc(app, NULL))
+        return false;
+    for (int ch = 0; ch < 2; ch++) {
+        if (!gui_ui_map_cxadc_channel_to_card(app, ch, NULL)) continue;
+        if (Clay_PointerOver(CLAY_IDI("DcOffsetRow", ch))) { *channel = ch; *is_dc = true; return true; }
+        if (Clay_PointerOver(CLAY_IDI("GainRow", ch))) { *channel = ch; *is_dc = false; return true; }
+    }
+    return false;
+}
+
+bool gui_ui_cxadc_wheel_hover(const gui_app_t *app)
+{
+    int ch = 0;
+    bool dc = false;
+    return app && gui_ui_cxadc_wheel_row(app, &ch, &dc);
 }
 
 void gui_handle_interactions(gui_app_t *app) {
@@ -11912,6 +12406,9 @@ void gui_handle_interactions(gui_app_t *app) {
         s_record_limit_window_open = false;
         s_record_limit_timecode_edit = false;
     }
+#ifdef ENABLE_MWADC
+    gui_ui_mwadc_tick(app);
+#endif
     if (!IsMouseButtonDown(MOUSE_LEFT_BUTTON)) {
         s_playback_scrub_active = false;
     } else if (s_playback_scrub_active &&
@@ -11973,9 +12470,44 @@ void gui_handle_interactions(gui_app_t *app) {
                         } else {
                             target = (total - 1 > pos + step) ? (pos + step) : (total - 1);
                         }
-                        gui_playback_seek_sample_channel(app, wheel_channel, target);
+                        gui_playback_seek_linked_channel(app, wheel_channel, target);
                     }
                 }
+            }
+        }
+    }
+
+    // CXADC sidebar DC:/Gain: rows: the wheel steps the value under the
+    // pointer (up = +1 per notch), a middle click resets it. gui_ui_cxadc_wheel_hover() keeps the
+    // sidebar from also scrolling; Ctrl/Cmd + wheel stays UI zoom.
+    {
+        float wheel = GetMouseWheelMove();
+        int row_ch = -1;
+        bool row_dc = false;
+        if (wheel != 0.0f && gui_ui_cxadc_wheel_row(app, &row_ch, &row_dc)) {
+            int steps = (int)lroundf(wheel);
+            if (steps == 0) steps = wheel > 0.0f ? 1 : -1;
+            const ui_text_field_t field = (ui_text_field_t)((row_dc ? UI_TEXT_FIELD_CXADC_DC_A : UI_TEXT_FIELD_CXADC_GAIN_A) + row_ch);
+            if (gui_ui_is_text_field_active(field)) gui_ui_clear_text_edit();   // the wheel wins over a half-typed value
+            if (row_dc) gui_ui_cxadc_dc_change(app, row_ch, steps, -1);
+            else gui_ui_cxadc_gain_click(app, row_ch, steps, false);
+        }
+        // Middle click on the row resets it: Gain to the driver default
+        // (16), DC to the card's value before this session's first change.
+        if (gui_ui_mouse_button_pressed(MOUSE_MIDDLE_BUTTON) && gui_ui_cxadc_wheel_row(app, &row_ch, &row_dc)) {
+            const ui_text_field_t field = (ui_text_field_t)((row_dc ? UI_TEXT_FIELD_CXADC_DC_A : UI_TEXT_FIELD_CXADC_GAIN_A) + row_ch);
+            if (gui_ui_is_text_field_active(field)) gui_ui_clear_text_edit();
+            if (row_dc) {
+                gui_ui_cxadc_dc_reset(app, row_ch);
+            } else {
+                int level = -1, sixdb = -1;
+                gui_ui_cxadc_gain_values(app, row_ch, &level, &sixdb);
+                if (level < 0) level = CXADC_LEVEL_DEFAULT;
+                if (level != CXADC_LEVEL_DEFAULT)
+                    gui_ui_cxadc_gain_click(app, row_ch, CXADC_LEVEL_DEFAULT - level, false);
+                else
+                    gui_app_set_status(app, row_ch ? "CH B CXADC gain already at the default (16)"
+                                                   : "CH A CXADC gain already at the default (16)");
             }
         }
     }
@@ -12060,6 +12592,10 @@ void gui_handle_interactions(gui_app_t *app) {
                !s_record_limit_window_open && !s_version_info_window_open &&
                !gui_capture_meta_panel_is_open()) {
         gui_ui_handle_active_text_edit(app);
+    } else if (gui_ui_cxadc_field(s_active_text_field, NULL, NULL) &&
+               !s_record_limit_window_open && !s_version_info_window_open && !s_metadata_window_open &&
+               !gui_capture_meta_panel_is_open() && !gui_usbref_settings_is_open()) {
+        gui_ui_handle_active_text_edit(app);   // sidebar DC:/Gain: value, panel open or not
     } else if ((!app->settings_panel_open && !gui_capture_meta_panel_is_open()) ||
                s_record_limit_window_open || s_version_info_window_open) {
         gui_ui_clear_text_edit();
@@ -12230,13 +12766,6 @@ void gui_handle_interactions(gui_app_t *app) {
         return;
     }
 
-    // Steppers use hold-repeat, so they need IsMouseButtonDown and cannot sit
-    // inside the press-only block below.
-    if (gui_ui_handle_cxadc_level_steppers(app)) {
-        gui_ui_set_click_consumed();
-        return;
-    }
-
     // Handle clicks
     // Title-bar buttons: arm on press, act on release over the same button
     // (gui_caption_logic.h; acting on the press was dropped by Windows while
@@ -12264,6 +12793,23 @@ void gui_handle_interactions(gui_app_t *app) {
         }
     }
     if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+        // A click off a CXADC DC:/Gain: value being typed applies it.
+        if (gui_ui_cxadc_field(s_active_text_field, NULL, NULL) &&
+            !Clay_PointerOver(s_active_text_element_id)) {
+            char *draft = NULL;
+            size_t draft_cap = 0;
+            if (gui_ui_text_field_get_buffer(app, s_active_text_field, &draft, &draft_cap))
+                gui_ui_commit_cxadc_value(app, s_active_text_field, draft);
+            gui_ui_clear_text_edit();
+        }
+#ifdef ENABLE_MWADC
+        // Magewell settings dialog (modal while open) and its links in the capture settings.
+        if (gui_ui_mwadc_handle_click(app)) {
+            gui_ui_clear_text_edit();
+            gui_ui_set_click_consumed();
+            return;
+        }
+#endif
         // Both run before every panel hit test -- see the notes on the handlers.
         if (gui_ui_handle_pane_menu_click(app)) {
             gui_ui_set_click_consumed();
@@ -12906,6 +13452,15 @@ void gui_handle_interactions(gui_app_t *app) {
                 gui_ui_set_click_consumed();
                 return;
             }
+            if (Clay_PointerOver(CLAY_ID("StopLinkToggle"))) {
+                app->settings.stop_callout_follow = !app->settings.stop_callout_follow;
+                gui_settings_save(&app->settings);
+                gui_app_set_status(app, app->settings.stop_callout_follow
+                    ? "Follow external stop: on (other apps' stops end this recording)"
+                    : "Follow external stop: off");
+                gui_ui_set_click_consumed();
+                return;
+            }
             if (Clay_PointerOver(CLAY_ID("LevelAutostopLevelField"))) {
                 s_record_limit_timecode_edit = false;
                 gui_ui_begin_text_edit(app, UI_TEXT_FIELD_LEVEL_AUTOSTOP_LEVEL, CLAY_ID("LevelAutostopLevelField"), 6.0f, 6.0f);
@@ -13228,6 +13783,12 @@ void gui_handle_interactions(gui_app_t *app) {
                         ? "Requested MISRC mode on the server"
                         : "Requested HSDAOH mode on the server");
                 }
+#ifdef ENABLE_MWADC
+            } else if (gui_ui_selected_device_is_mwadc(app)) {
+                // Magewell: the button opens the card's settings dialog.
+                gui_ui_clear_text_edit();
+                gui_ui_mwadc_open_dialog();
+#endif
             } else if (gui_net_is_client(app)) {
                 gui_app_set_status(app, "Client mode mirrors server capture mode; change mode on server");
             } else if (app->is_recording || gui_record_is_finalizing()) {
@@ -13420,75 +13981,43 @@ void gui_handle_interactions(gui_app_t *app) {
             }
         }
         if (gui_ui_selected_device_is_cxadc(app, NULL)) {
-            const int dc_step = 1;
-            if (app->selected_device != s_cxadc_dc_anchor_device_index) {
-                s_cxadc_dc_anchor_device_index = app->selected_device;
-                memset(s_cxadc_dc_anchor_valid, 0, sizeof(s_cxadc_dc_anchor_valid));
-                memset(s_cxadc_dc_anchor_raw, 0, sizeof(s_cxadc_dc_anchor_raw));
-                memset(s_cxadc_dc_relative, 0, sizeof(s_cxadc_dc_relative));
-            }
             for (int ch = 0; ch < 2; ch++) {
+                bool gain_down = Clay_PointerOver(CLAY_IDI("GainDown", ch));
+                bool gain_up = Clay_PointerOver(CLAY_IDI("GainUp", ch));
+                bool sixdb_btn = Clay_PointerOver(CLAY_IDI("SixdbBtn", ch));
+                if (gain_down || gain_up || sixdb_btn) {
+                    gui_ui_cxadc_gain_click(app, ch, gain_down ? -1 : (gain_up ? 1 : 0), sixdb_btn);
+                    gui_ui_set_click_consumed();
+                    return;
+                }
                 bool dc_down = Clay_PointerOver(CLAY_IDI("DcOffsetDown", ch));
                 bool dc_up = Clay_PointerOver(CLAY_IDI("DcOffsetUp", ch));
-                if (!dc_down && !dc_up) continue;
-                int card_idx = -1;
-                if (!gui_ui_map_cxadc_channel_to_card(app, ch, &card_idx)) {
-                    gui_app_set_status(app, "CXADC card not available for this channel");
+                if (dc_down || dc_up) {
+                    gui_ui_cxadc_dc_change(app, ch, dc_down ? -1 : 1, -1);
                     gui_ui_set_click_consumed();
                     return;
                 }
-                if (card_idx < 0 || card_idx > 1) {
-                    gui_app_set_status(app, "Invalid CXADC card index");
-                    gui_ui_set_click_consumed();
-                    return;
-                }
-
-                int current_raw = 0;
-                if (gui_cxadc_get_center_offset(card_idx, &current_raw) != 0) {
-                    if (errno == EACCES || errno == EPERM) {
-#if defined(_WIN32)
-                        gui_app_set_status(app, "CXADC DC-offset write denied - re-run as administrator");
-#else
-                        gui_app_set_status(app, "CXADC permission denied: run sudo chgrp video /sys/class/cxadc/cxadc*/device/parameters/*");
-#endif
+                // Click the value to type one (the click places the cursor
+                // once editing; the first click selects the whole value).
+                for (int dc = 0; dc < 2; dc++) {
+                    const Clay_ElementId vid = dc ? CLAY_IDI("DcOffsetValue", ch) : CLAY_IDI("GainValue", ch);
+                    if (!Clay_PointerOver(vid)) continue;
+                    const ui_text_field_t field = (ui_text_field_t)((dc ? UI_TEXT_FIELD_CXADC_DC_A : UI_TEXT_FIELD_CXADC_GAIN_A) + ch);
+                    if (gui_ui_is_text_field_active(field)) {
+                        gui_ui_begin_text_edit(app, field, vid, CXADC_VALUE_PAD, CXADC_VALUE_PAD);
                     } else {
-                        gui_app_set_status(app, "Failed to read CXADC DC offset");
+                        const char *cur = dc ? s_cxadc_dc_text[ch] : s_cxadc_gain_text[ch];
+                        snprintf(s_cxadc_draft, sizeof(s_cxadc_draft), "%s", strcmp(cur, "--") ? cur : "");
+                        gui_ui_begin_text_edit(app, field, vid, CXADC_VALUE_PAD, CXADC_VALUE_PAD);
+                        if (gui_ui_is_text_field_active(field)) {
+                            s_active_text_selection_anchor = 0;
+                            s_active_text_cursor = (int)strlen(s_cxadc_draft);
+                            s_active_text_drag_selecting = false;
+                        }
                     }
                     gui_ui_set_click_consumed();
                     return;
                 }
-
-                if (!s_cxadc_dc_anchor_valid[card_idx]) {
-                    s_cxadc_dc_anchor_raw[card_idx] = current_raw;
-                    s_cxadc_dc_relative[card_idx] = 0;
-                    s_cxadc_dc_anchor_valid[card_idx] = true;
-                }
-                int delta = dc_down ? -dc_step : dc_step;
-                int target_relative = s_cxadc_dc_relative[card_idx] + delta;
-                int target_raw = s_cxadc_dc_anchor_raw[card_idx] + target_relative;
-                const int cxadc_dc_raw_max = gui_cxadc_center_offset_max();
-                if (target_raw < 0) target_raw = 0;
-                if (target_raw > cxadc_dc_raw_max) target_raw = cxadc_dc_raw_max;
-                target_relative = target_raw - s_cxadc_dc_anchor_raw[card_idx];
-
-                if (gui_cxadc_set_center_offset(card_idx, target_raw) == 0) {
-                    s_cxadc_dc_relative[card_idx] = target_relative;
-                    char msg[128];
-                    snprintf(msg, sizeof(msg), "CH %c CXADC%d DC: %+d (raw %d)", (ch == 0) ? 'A' : 'B', card_idx, target_relative, target_raw);
-                    gui_app_set_status(app, msg);
-                } else {
-                    if (errno == EACCES || errno == EPERM) {
-#if defined(_WIN32)
-                        gui_app_set_status(app, "CXADC DC-offset write denied - re-run as administrator");
-#else
-                        gui_app_set_status(app, "CXADC permission denied: run sudo chgrp video /sys/class/cxadc/cxadc*/device/parameters/*");
-#endif
-                    } else {
-                        gui_app_set_status(app, "Failed to update CXADC DC offset");
-                    }
-                }
-                gui_ui_set_click_consumed();
-                return;
             }
         }
 
@@ -13552,8 +14081,24 @@ void gui_handle_interactions(gui_app_t *app) {
             bool settings_fx3_mode = false;
 #endif
             bool settings_b_disabled = settings_ddd_mode || settings_fx3_mode || (settings_cxadc_mode && !settings_cxadc_has_channel_b);
+#ifdef ENABLE_MWADC
+            const bool settings_mwadc_mode = gui_ui_selected_device_is_mwadc(app);
+            const bool settings_mwadc_b_off = settings_mwadc_mode && !gui_ui_mwadc_channel_b_on(app);
+            settings_b_disabled = settings_b_disabled || settings_mwadc_b_off;
+#else
+            // No settings_mwadc_mode here: every use is under ENABLE_MWADC.
+            const bool settings_mwadc_b_off = false;
+#endif
             bool settings_b_controls_disabled = settings_b_disabled || !app->settings.capture_b;
             float settings_non_cxadc_base_rate_a_khz = 40000.0f;
+            float settings_non_cxadc_base_rate_b_khz = 40000.0f;
+#ifdef ENABLE_MWADC
+            // Magewell: the card's sample rate (resampling only goes below it).
+            if (settings_mwadc_mode) {
+                settings_non_cxadc_base_rate_a_khz = gui_ui_mwadc_rate_khz(app);
+                settings_non_cxadc_base_rate_b_khz = settings_non_cxadc_base_rate_a_khz;
+            }
+#endif
 #ifdef ENABLE_DDD
             if (settings_ddd_v1_mode) {
                 settings_non_cxadc_base_rate_a_khz =
@@ -13563,7 +14108,7 @@ void gui_handle_interactions(gui_app_t *app) {
             float settings_base_rate_a_khz = settings_cxadc_mode
                 ? gui_ui_cxadc_hw_rate_khz(app, 0)
                 : settings_non_cxadc_base_rate_a_khz;
-            float settings_base_rate_b_khz = settings_cxadc_mode ? gui_ui_cxadc_hw_rate_khz(app, settings_cxadc_has_channel_b ? 1 : 0) : 40000.0f;
+            float settings_base_rate_b_khz = settings_cxadc_mode ? gui_ui_cxadc_hw_rate_khz(app, settings_cxadc_has_channel_b ? 1 : 0) : settings_non_cxadc_base_rate_b_khz;
             if (Clay_PointerOver(CLAY_ID("SettingsBackdrop")) || Clay_PointerOver(CLAY_ID("SettingsCloseButton"))) {
                 app->settings_panel_open = false;
                 gui_ui_clear_text_edit();
@@ -13594,7 +14139,9 @@ void gui_handle_interactions(gui_app_t *app) {
                 }
             }
             if (!hifi_rf_record && Clay_PointerOver(CLAY_ID("ToggleCaptureB"))) {
-                if (settings_b_disabled) {
+                if (settings_mwadc_b_off) {
+                    gui_app_set_status(app, "Enable channel B in the Magewell settings first");
+                } else if (settings_b_disabled) {
                     if (settings_ddd_mode) {
                         gui_app_set_status(app, "DdD is single-channel; channel B has no signal source");
                     } else if (settings_fx3_mode) {
@@ -13768,6 +14315,13 @@ void gui_handle_interactions(gui_app_t *app) {
                 {
                     if (settings_cxadc_mode) {
                         gui_ui_cxadc_cycle_rate(app, 0);
+#ifdef ENABLE_MWADC
+                    } else if (settings_mwadc_mode) {
+                        // Magewell: only rates below the card's sample rate.
+                        app->settings.resample_rate_a = gui_ui_mwadc_next_resample_khz(app, app->settings.resample_rate_a);
+                        gui_settings_save(&app->settings);
+                        gui_ui_warn_low_rate(app, app->settings.resample_rate_a);
+#endif
                     } else {
                         app->settings.resample_rate_a = cycle_resample_khz(app->settings.resample_rate_a, settings_base_rate_a_khz);
                         gui_settings_save(&app->settings);
@@ -13783,6 +14337,8 @@ void gui_handle_interactions(gui_app_t *app) {
                         gui_app_set_status(app, "FX3ADC is single-channel; channel B resample not applicable");
                     } else if (settings_cxadc_mode) {
                         gui_app_set_status(app, "Single-card CXADC has no RF channel B source");
+                    } else if (settings_mwadc_b_off) {
+                        gui_app_set_status(app, "Enable channel B in the Magewell settings first");
                     } else if (!app->settings.capture_b) {
                         gui_app_set_status(app, "Enable RF channel B to edit CH B resample settings");
                     }
@@ -13803,6 +14359,8 @@ void gui_handle_interactions(gui_app_t *app) {
                         gui_app_set_status(app, "FX3ADC is single-channel; channel B resample not applicable");
                     } else if (settings_cxadc_mode) {
                         gui_app_set_status(app, "Single-card CXADC has no RF channel B source");
+                    } else if (settings_mwadc_b_off) {
+                        gui_app_set_status(app, "Enable channel B in the Magewell settings first");
                     } else if (!app->settings.capture_b) {
                         gui_app_set_status(app, "Enable RF channel B to edit CH B resample settings");
                     }
@@ -13810,6 +14368,12 @@ void gui_handle_interactions(gui_app_t *app) {
                     if (settings_cxadc_mode) {
                         int bcard = settings_cxadc_has_channel_b ? 1 : 0;
                         gui_ui_cxadc_cycle_rate(app, bcard);
+#ifdef ENABLE_MWADC
+                    } else if (settings_mwadc_mode) {
+                        app->settings.resample_rate_b = gui_ui_mwadc_next_resample_khz(app, app->settings.resample_rate_b);
+                        gui_settings_save(&app->settings);
+                        gui_ui_warn_low_rate(app, app->settings.resample_rate_b);
+#endif
                     } else {
                         app->settings.resample_rate_b = cycle_resample_khz(app->settings.resample_rate_b, settings_base_rate_b_khz);
                         gui_settings_save(&app->settings);
@@ -13991,7 +14555,7 @@ void gui_handle_interactions(gui_app_t *app) {
                 gui_ui_set_click_consumed();
             }
 
-            if (Clay_PointerOver(CLAY_ID("ToggleAudio2ch12"))) {
+            if (Clay_PointerOver(CLAY_ID("ToggleAudio2ch12")) && gui_audio_output_available(app, 1)) {
                 app->settings.enable_audio_2ch_12 = !app->settings.enable_audio_2ch_12;
                 gui_settings_save(&app->settings);
             }
@@ -14014,17 +14578,17 @@ void gui_handle_interactions(gui_app_t *app) {
             if (gui_usbref_settings_handle_captions_click(app)) {
                 gui_ui_set_click_consumed();
             }
-            if (Clay_PointerOver(CLAY_ID("ToggleAudio4ch"))) {
+            if (Clay_PointerOver(CLAY_ID("ToggleAudio4ch")) && gui_audio_output_available(app, 0)) {
                 app->settings.enable_audio_4ch = !app->settings.enable_audio_4ch;
                 gui_settings_save(&app->settings);
             }
-            if (Clay_PointerOver(CLAY_ID("ToggleAudio2ch34"))) {
+            if (Clay_PointerOver(CLAY_ID("ToggleAudio2ch34")) && gui_audio_output_available(app, 2)) {
                 app->settings.enable_audio_2ch_34 = !app->settings.enable_audio_2ch_34;
                 gui_settings_save(&app->settings);
             }
 
             for (int i = 0; i < 4; i++) {
-                if (Clay_PointerOver(CLAY_IDI("ToggleAudio1ch", i))) {
+                if (Clay_PointerOver(CLAY_IDI("ToggleAudio1ch", i)) && gui_audio_output_available(app, 3 + i)) {
                     app->settings.enable_audio_1ch[i] = !app->settings.enable_audio_1ch[i];
                     gui_settings_save(&app->settings);
                 }

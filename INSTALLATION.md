@@ -22,6 +22,8 @@ display, not the UTF-8 paths used to read and write files.
 ### macOS (Homebrew)
 `cmake fftw flac libusb libuvc libsoxr meson nasm ninja pkgconf`
 
+> Intel Mac: Homebrew no longer has Intel bottles for every formula, and a formula built from source first upgrades its outdated build dependencies from source as well (cmake took 20 min on a CI runner). `fftw` pulls `libomp`, which builds from source; `libuvc` builds from source; `ffmpeg` builds its whole dependency tree from source. The CI's macOS Intel job builds these itself instead, static: `bash scripts/build-fftw-static.sh` (single-precision FFTW into `.deps/fftw-macos-x86_64`), `bash scripts/build-monitor-ffmpeg-minimal.sh macos` (FFmpeg into `.deps/ffmpeg-macos-x86_64`), and libuvc v0.0.9 into `.deps/install` before hsdaoh (the macOS build step in `.github/workflows/build.yml` shows the cmake flags). Put their `lib/pkgconfig` directories first in `PKG_CONFIG_PATH` and configure with `-Dffmpeg_static=true`. The Apple Silicon job (macOS 15) installs all three from Homebrew bottles; `libomp` and `libuvc` have arm64 bottles only from macOS 15 on, so on an older Apple Silicon Mac they build from source too.
+
 > libFLAC >= 1.5.0 is required for multithreaded FLAC encode. On Ubuntu 22.04 the apt `libflac-dev` is stuck at 1.3.3, so use the prebuilt cache flow or build 1.5.0 from source (CI does this — see `.github/workflows/build.yml`).
 
 ## Local build quick start
@@ -81,3 +83,23 @@ still looks wrong, `Ctrl` + mouse wheel (`Cmd` on macOS) or `Ctrl` `+`/`-`/`0`
 adjusts it between 75% and 300%, and Settings → UI scale exposes the same
 control. `misrc_gui --debug-view` logs what was detected. See
 [UI Scale (HiDPI displays)](README.md#ui-scale-hidpi-displays) in the README.
+
+## Native macOS CXADC app
+
+macOS builds include the pinned optional client library. The DriverKit
+driver-access entitlement is opt-in (`MISRC_CXADC_ENTITLEMENT=1`), because
+macOS kills an ad-hoc signed app that claims it unless SIP is off. With the
+cxadc-macos DriverKit extension separately installed and approved, build a
+standalone app with:
+
+```sh
+MISRC_CXADC_ENTITLEMENT=1 scripts/build-local.sh --all
+MISRC_CXADC_ENTITLEMENT=1 scripts/package-macos-app.sh build-local dist/MISRC.app
+open dist/MISRC.app
+```
+
+The release workflow uses the same packager, without the entitlement. No separate library-copying or
+launcher script is required by this app. See
+[macOS CXADC recording](docs/MACOS-CXADC-RECORDING.md) for signing limitations,
+requirements, RF rates and file interpretation. These instructions describe this
+source revision; they do not retrofit older downloaded releases.

@@ -337,7 +337,7 @@ typedef struct {
     bool ddd_libusb_raw_io;             // Windows DdD v1 libusb RAW_IO preference
     // Hi-Fi decode on CH3/4 (processing/gui_hifi34.c). Source: 0 = Auto,
     // 1 = RF A, 2 = RF B. Format: 0 = Auto, 1 = VHS PAL, 2 = VHS NTSC,
-    // 3 = Beta NTSC. Decodes only when picked by hand (hifi34_enabled).
+    // 3 = Beta NTSC, 4 / 5 = 8mm PAL / NTSC. Decodes only when picked by hand (hifi34_enabled).
     int  hifi34_source;
     int  hifi34_format;
     bool hifi34_enabled;
@@ -353,6 +353,33 @@ typedef struct {
     char panel_view_b[64];
     char video_decoder_a[192];   // one decoder spec per panel, comma-separated
     char video_decoder_b[192];
+
+    // Upstream v1.3.1 fields (rows appended in gui_settings_table.c).
+    // CXADC gain per card, written to the card at capture start and live from
+    // the sidebar Gain:/6dB: rows. -1 = never picked by the user: the driver's
+    // current value is left alone (shown, not overwritten). level 0..31
+    // (driver `level`), sixdb 0/1 (driver `sixdb`). Client-local: the rows act
+    // on this machine's cards.
+    int cxadc_level_card[2];
+    int cxadc_sixdb_card[2];
+    // Stop callout (net/gui_stop_callout.h): stop this recording when another
+    // capture app on this machine announces its stop. Our own stops are always
+    // announced. Machine-local.
+    bool stop_callout_follow;
+    // Magewell Pro Capture raw-ADC backend (mwadc). Kept on all platforms so
+    // settings files stay portable; only used when ENABLE_MWADC is built.
+    // gui_mwadc.c clamps every value where it uses it.
+    int      mwadc_input_a;       // index into gui_mwadc_inputs[] for CH A
+    int      mwadc_input_b;       // index for CH B, -1 = off
+    int      mwadc_aa_mhz;        // anti-alias corner (MHz), 0 = filter off
+    int      mwadc_input_offset;  // analog input offset before the ADCs, ADC codes: 120, 60, 0, -60
+    int      mwadc_afe_gain;      // AFE 0x0C[4:0] analog gain 0..31 (31 = normal, 0 = widest range)
+    int      mwadc_gain[3];       // CP gain per ADC, 2.8 fixed point (0x100 = 1.0)
+    int      mwadc_offset[3];     // offset per ADC before the gain, quarter ADC codes -2047..+2048
+    uint32_t mwadc_rate_hz;       // sample rate
+    int      mwadc_bits;          // 10, or 8: two channels as RGB24
+    char flac_chop_path[FILE_PATH_MAX]; // FLAC-Chop executable (or .app) for the copied
+                                        // cut command; empty = look in its install locations
 } gui_settings_t;
 
 /* ----------------------------------------------------------------------------
@@ -378,6 +405,8 @@ void gui_settings_set_override_path(const char *path);
 // True when a --config override path is active (so startup logic can
 // respect the config instead of forcing defaults like Local mode).
 bool gui_settings_override_active(void);
+// The settings file in use: the --config path, else the platform default.
+const char *gui_settings_file_path(void);
 // A hook gui_settings_save() runs on a COPY of the struct just before writing
 // it, so values that must not persist stay out of the file while the struct
 // in memory keeps them (gui_session.c: the --session overlay). NULL = none.

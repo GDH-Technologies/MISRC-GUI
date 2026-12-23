@@ -29,8 +29,24 @@
 #include <sys/wait.h>          // waitpid (GPU rescue supervisor)
 #include <time.h>              // nanosleep (GPU rescue supervisor)
 #include <unistd.h>            // fork, execv (GPU rescue supervisor)
+#include <errno.h>             // EINTR (GPU rescue supervisor)
+#include <signal.h>            // signal forwarding (GPU rescue supervisor)
+
+/* libX11 is linked on Linux; declared here because <X11/Xlib.h> clashes
+ * with raylib's names (Font, Rectangle, ...). */
+extern void *XOpenDisplay(const char *display_name);
+extern int XCloseDisplay(void *display);
+
+/* The supervisor's running child, for forwarding termination signals. */
+static volatile pid_t s_rescue_child = 0;
+
+static void rescue_forward_signal(int sig)
+{
+    if (s_rescue_child > 0) kill(s_rescue_child, sig);
+}
 #endif
 #include "gui_app.h"
+#include "gui_debug.h"     // --debug, --debug-log
 #include "gui_updater.h"
 #if !defined(__ANDROID__)
 #include "../../misrc_capture/misrc_capture_cli.h"
@@ -56,6 +72,15 @@
 #include "../input/gui_cut_markers.h"   // --markers preset
 #include "../visualization/gui_oscilloscope.h"   // --wave
 #include "../input/gui_capture.h"
+#include "../input/gui_device_sim.h"   // --simulate-device
+#include "../input/gui_simulated.h"    // gui_simulated_bind_app
+#if defined(_WIN32) && defined(ENABLE_MWADC)
+#include "../input/gui_mwadc_bundle.h"  // mwadc_ffi.dll inside MISRC.exe
+#endif
+#ifdef ENABLE_MWADC
+#include "../input/gui_mwadc.h"
+#include "../ui/gui_ui_mwadc.h"
+#endif
 #include "../input/gui_preview_v4l2.h"
 #include "../output/gui_video_record.h"
 #include "../output/gui_cc_record.h"
@@ -86,6 +111,26 @@
 #include <math.h>
 #include <ctype.h>
 #include <limits.h>
+
+/* Stop callout: another capture app on this machine stopped its recording.
+ * With "Follow external stop" on, this recording stops too (reason
+ * external). A stop while not recording is only noted for the timer window. */
+void misrc_poll_stop_callout(gui_app_t *app) {
+    char who[GUI_STOP_CALLOUT_WORD], why[GUI_STOP_CALLOUT_WORD];
+    if (!gui_stop_callout_app_take_stop(who, why)) return;
+    bool follow = app->settings.stop_callout_follow && app->is_recording;
+    gui_stop_callout_app_set_last(who, why, follow);
+    fprintf(stderr, "[STOP-CALLOUT] %s stopped (reason %s)%s\n", who, why,
+            follow ? ": stopping recording" : (app->is_recording ? ": not followed (Follow external stop is off)" : ""));
+    if (!follow) return;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "Stop callout: %s stopped (reason %s); stopping recording", who, why);
+    gui_record_log_capture_event(app, "INFO", msg, GUI_ERROR_CLASS_NONE, 0);
+    gui_app_stop_recording_for(app, GUI_STOP_REASON_EXTERNAL);
+    snprintf(msg, sizeof(msg), "Recording stopped with %s (%s)", who, why);
+    gui_app_set_status(app, msg);
+}
+
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <signal.h>
 #endif
@@ -123,6 +168,9 @@ volatile atomic_int do_exit = 0;
 #define UI_FONT_ATLAS_SIZE 128
 static Font fonts[FONT_COUNT];
 
+// --debug / --debug-log (core/gui_debug.h): set once at the top of main().
+static bool s_debug_mode = false;
+
 // Clay error handler
 void clay_error_handler(Clay_ErrorData error) {
     fprintf(stderr, "Clay Error: %s\n", error.errorText.chars);
@@ -131,9 +179,11 @@ static void print_usage(const char *program_name) {
     fprintf(stdout,
             "MISRC GUI %s\n"
             "Usage:\n"
-            "  %s [--help] [--version] [--smoke-test] [--debug-view] [--config <path>] [--auto-connect]\n"
+            "  %s [--help] [--version] [--smoke-test] [--debug] [--debug-log <file>] [--debug-view]\n"
+            "      [--config <path>] [--auto-connect]\n"
             "      [--session <path.json>]\n"
-            "      [--select-device <index-or-name>] [--auto-capture] [--auto-record <seconds>]\n"
+            "      [--select-device <index-or-name>] [--simulate-device <kind>]\n"
+            "      [--auto-capture] [--auto-record <seconds>]\n"
             "      [--gen-system <system>] [--gen-format <format>]\n"
             "      [--check-update] [--update-dry-run] [--install-update [--yes]]\n"
             "      [--update-manifest <url-or-path>]\n"
@@ -180,7 +230,15 @@ static void print_usage(const char *program_name) {
             "--yes           explicit confirmation for --install-update.\n"
             "\n"
             "No arguments launch the GUI.\n"
-            "--debug-view enables verbose runtime logs.\n"
+            "--debug    debug mode: every verbose log and trace of the program, raylib's\n"
+            "           log and, on Windows, a console window to show them. Starts with\n"
+            "           the version, the system and the settings file in use.\n"
+            "           Guide: docs/DEBUGGING.md\n"
+            "--debug-log <file>  debug mode with all of that written to <file> instead\n"
+            "           (started empty on each run). The way to keep the output on\n"
+            "           macOS, where the program restarts itself with administrator\n"
+            "           rights, and from a Windows shortcut.\n"
+            "--debug-view  raylib's log and the Windows console only (older, narrower).\n"
             "--config <path> loads settings from <path> instead of the default\n"
             "           location (useful for automated GUI testing).\n"
             "--session <path.json> pre-fills this run for one capture from a\n"
@@ -190,11 +248,26 @@ static void print_usage(const char *program_name) {
             "           <base>_<date>_capture_meta.json sidecar and the RF FLAC\n"
             "           tags). Session values are never saved: the settings file\n"
             "           keeps the operator's own.\n"
-            "--select-device <sel> pick the capture device at launch: a device-list\n"
-            "           index, or a case-insensitive name substring (first match,\n"
-            "           e.g. \"CXADC\"). Exits 1 if nothing matches. Needed for\n"
-            "           automated runs because startup otherwise prefers\n"
-            "           hsdaoh > MISRC Clockgen > CXADC.\n"
+            "--select-device <sel> pick the capture device at launch: a\n"
+            "           device-list index, or a case-insensitive name substring\n"
+            "           (first match). Exits 1 if nothing matches. Needed for\n"
+            "           automated runs: startup otherwise prefers hsdaoh > MISRC\n"
+            "           Clockgen > CXADC.\n"
+            "--simulate-device <kind>[+drops][+armfail] list a device that is not\n"
+            "           attached, to check its UX without the hardware. It runs the\n"
+            "           device's real backend on synthetic samples. Repeatable.\n"
+            "           Linux and macOS builds. Kinds: magewell (= magewell-hdmi),\n"
+            "           magewell-dvi, magewell-aio, magewell-dual-dvi, magewell-nosdk.\n"
+            "           +drops loses a frame about every 10 s; +armfail fails arming.\n"
+            "           cxadc (Linux): a CX2388x card on /dev/cxadcN carrying Test Gen\n"
+            "           tape RF; +pal|+ntsc, +vhs|+svhs|+betamax|+video8|+hi8, +40m\n"
+            "           (40 MHz crystal mod). Default NTSC VHS, 28.6 MHz crystal.\n"
+            "           cxadc-clockgen (Linux): two cxadc cards + simulated CXADC ADC\n"
+            "           ClockGen audio (cxadc modifiers apply).\n"
+            "           Stand-ins, listed under the real type and Mode but fed by Test\n"
+            "           Gen, not the USB backend: misrc (= hsdaoh), fx3, ddd, rtlsdr;\n"
+            "           misrc-clockgen and ddd-clockgen (Linux) add the clockgen audio\n"
+            "           through the real ALSA backend code on a simulated card.\n"
             "--gen-system <system> preload the Test Gen system: pal|ntsc|secam|\n"
             "           mesecam (or 0-3). Mirrors the waveform Gen button; the\n"
             "           decoders follow at startup (MESECAM: composite decodes\n"
@@ -222,9 +295,11 @@ static void print_usage(const char *program_name) {
             "           panels in pop-out windows (bottom-* = the Quad bottom row)\n"
             "           (own window per panel, any screen, F11 = fullscreen).\n"
             "--hifi <key=value,...> Hi-Fi audio decode on CH3/4 + HiFi panels:\n"
-            "           decode=off|auto|pal|ntsc|beta (the Decoder button; off default),\n"
+            "           decode=off|auto|pal|ntsc|beta|8mm-pal|8mm-ntsc (the Decoder\n"
+            "           button; off default),\n"
             "           src=auto|a|b (RF channel; auto = carrier probe),\n"
-            "           fmt=auto|pal|ntsc|beta (auto = VHS PAL / NTSC carrier pair),\n"
+            "           fmt=auto|pal|ntsc|beta|8mm-pal|8mm-ntsc (auto = VHS PAL / NTSC\n"
+            "           carrier pair; 8mm = Video8 / Hi8 AFM in the video RF),\n"
             "           span=10|20|50|100|250|500|1000|2000 (HiFi panel ms).\n"
             "--vector <key=value,...> launch state of Vector (vectorscope) panels:\n"
             "           mode=standard|advanced, lines=active|whole|burst|porch\n"
@@ -260,11 +335,13 @@ static void print_usage(const char *program_name) {
             "--rtl-layout on|off  first capture on an RTL-SDR sets CH1 to a single\n"
             "           Radio panel (default on)\n"
             "--name-hints on|off  player mode: a playback file's name picks its\n"
-            "           channel's Video decoder (cvbs / rf, fm, vhs, beta, ld) and\n"
+            "           channel's Video decoder (cvbs / rf, fm, vhs, beta, ld,\n"
+            "           video8 / 8mm, hi8) and\n"
             "           TV system (pal / ntsc / secam / mesecam) on open (default on)\n"
             "--video <key=value,...> decoder mode of Video panels: decoder=cvbs|rf,\n"
-            "           system=pal|ntsc|secam|mesecam, format=vhs|betamax|laserdisc\n"
-            "           (RF Preview); overrides the saved panel setup\n"
+            "           system=pal|ntsc|secam|mesecam, format=vhs|betamax|laserdisc|\n"
+            "           video8|hi8|8mm (RF Preview; 8mm keeps its preset); overrides\n"
+            "           the saved panel setup\n"
             "--video-fields frame|split|field  launch field view of Video panels\n"
             "           (Frame = woven frame, Split = the two fields stacked,\n"
             "           Field = the newest field stretched; the View button).\n"
@@ -281,7 +358,10 @@ static void print_usage(const char *program_name) {
             "           cut markers (FLAC-Chop IN / OUT) for the first file that\n"
             "           channel plays, in real RF samples, and / or open its\n"
             "           marker menu (any subset). In the GUI: the [ | ] button\n"
-            "           beside Play / Loop, or I / O at the playhead.\n"
+            "           beside Play / Loop, or I / O at the playhead. Its Copy\n"
+            "           FLAC-Chop command starts with FLAC-Chop's own path, found\n"
+            "           where its releases install it (settings key flac_chop_path\n"
+            "           overrides that).\n"
             "--auto-capture starts capture unattended ~1 s after launch (Local mode;\n"
             "           no --config required).\n"
             "--auto-record <seconds> runs a full unattended record cycle: start\n"
@@ -291,6 +371,10 @@ static void print_usage(const char *program_name) {
             "           auto-names) in the config so the overwrite confirmation\n"
             "           popup cannot stall the run. Progress is logged with\n"
             "           [AUTO] prefixes on stderr.\n"
+#ifdef ENABLE_MWADC
+            "mwadc_* config keys preload the Magewell settings dialog (levels:\n"
+            "           mwadc_afe_gain, mwadc_offset0..2, mwadc_gain0..2).\n"
+#endif
             "\n"
             "Positional playback files (no flag needed):\n"
             "  %s <rf-file> [<file2> ...]   loads playback files at launch through\n"
@@ -318,11 +402,11 @@ static void print_usage(const char *program_name) {
             program_name ? program_name : "misrc_gui",
             program_name ? program_name : "misrc_gui",
             program_name ? program_name : "misrc_gui");
-#if !defined(__ANDROID__)
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
     /* Append the full misrc_capture CLI option list (single source of truth). */
     misrc_capture_print_usage();
 #else
-    fprintf(stdout, "(Headless CLI capture mode is not available in the Android build.)\n");
+    fprintf(stdout, "(Headless CLI capture mode is not available in the Android or browser build.)\n");
 #endif
 }
 // Headless update CLI (--check-update / --update-dry-run / --install-update):
@@ -424,6 +508,7 @@ static int gui_run_update_cli(gui_update_cli_mode_t mode, const char *manifest_s
     return install_ok ? 0 : 1;
 }
 
+#if !defined(__ANDROID__)   // only the desktop reconnect path asks
 static bool gui_status_is_permission_denied(const gui_app_t *app) {
     if (!app) return false;
     return strstr(app->status_message, "Permission denied") != NULL ||
@@ -431,6 +516,7 @@ static bool gui_status_is_permission_denied(const gui_app_t *app) {
            strstr(app->status_message, "device not granted") != NULL ||
            strstr(app->status_message, "USB open failed") != NULL;
 }
+#endif
 
 static bool gui_primary_modifier_down(void)
 {
@@ -455,7 +541,8 @@ static const char *gui_dropout_reason_status(gui_dropout_reason_t reason) {
         case GUI_DROPOUT_BACKPRESSURE:
             return "Capture stopped: dropout (backpressure drops)";
         case GUI_DROPOUT_DISK_SPACE:
-            return "Capture stopped: low disk space (dynamic guard)";
+            return gui_record_disk_guard_note() ? gui_record_disk_guard_note()
+                                                : "Capture stopped: low disk space (dynamic guard)";
         case GUI_DROPOUT_LOW_SIGNAL:
             return "Recording stopped: sustained low/no signal (tape end)";
         case GUI_DROPOUT_RECORD_OUTPUT:
@@ -669,6 +756,17 @@ static int gui_find_reconnect_device(const gui_app_t *app, const gui_reconnect_t
             }
         }
 #endif
+#ifdef ENABLE_MWADC
+        else if (target->type == DEVICE_TYPE_MWADC) {
+            // Magewell entries are distinct cards (and a Dual DVI's two
+            // channels are two entries): gui_mwadc_enumerate gives each a
+            // unique serial (MWADC_<serial>, _CH1 for channel 1). The generic
+            // first-of-type fallback below switched channel 1 to channel 0.
+            if (target->serial[0] && strcmp(dev->serial, target->serial) == 0) {
+                return i;
+            }
+        }
+#endif
         else {
             return i;
         }
@@ -682,10 +780,18 @@ static int gui_find_reconnect_device(const gui_app_t *app, const gui_reconnect_t
     if (target->type == DEVICE_TYPE_CXADC &&
         strncmp(target->serial, "CXADC_MACOS_", 12) == 0) return -1;
 #endif
+#ifdef ENABLE_MWADC
+    // Never capture from a different Magewell card than the one selected.
+    if (target->type == DEVICE_TYPE_MWADC) return -1;
+#endif
     return fallback_same_type;
 }
 
 #if defined(__APPLE__)
+// Debug mode: printed just before the administrator restart, which gives the
+// restarted program no terminal.
+static const char *s_macos_relaunch_note = NULL;
+
 static bool gui_append_text(char *dst, size_t dst_cap, size_t *len, const char *src)
 {
     if (!dst || !len || !src || dst_cap == 0) return false;
@@ -761,9 +867,25 @@ static bool gui_build_elevated_command(int argc, char **argv, char *out, size_t 
     return true;
 }
 
+/* Preserve legacy USB-device elevation when explicitly selecting that backend. */
+static bool gui_macos_native_driver_launch(int argc, char **argv)
+{
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--select-device") == 0 && i + 1 < argc) {
+            const char *selector = argv[i + 1];
+            bool cxadc = false;
+            for (const char *p = selector; *p; ++p)
+                if (strncasecmp(p, "CXADC", 5) == 0) { cxadc = true; break; }
+            if (!cxadc) return false;
+        }
+    }
+    return gui_cxadc_macos_driver_available();
+}
+
 static int gui_macos_relaunch_as_admin_if_needed(int argc, char **argv)
 {
-    if (getenv("MISRC_GUI_NO_ADMIN") || geteuid() == 0) {
+    if (getenv("MISRC_GUI_NO_ADMIN") || geteuid() == 0 ||
+        gui_macos_native_driver_launch(argc, argv)) {
         return 0;
     }
 
@@ -786,6 +908,7 @@ static int gui_macos_relaunch_as_admin_if_needed(int argc, char **argv)
         NULL
     };
 
+    if (s_macos_relaunch_note) fputs(s_macos_relaunch_note, stderr);
     pid_t pid = 0;
     int spawn_rc = posix_spawn(&pid, "/usr/bin/osascript", NULL, NULL, osascript_argv, environ);
     if (spawn_rc != 0) {
@@ -797,11 +920,26 @@ static int gui_macos_relaunch_as_admin_if_needed(int argc, char **argv)
 }
 #endif
 #if defined(_WIN32)
+// True when the stream was given a file or a pipe at launch: a shell
+// redirection, a terminal that works through pipes (MSYS2), a test harness.
+static bool gui_std_stream_redirected(DWORD which) {
+    const HANDLE handle = GetStdHandle(which);
+    if (handle == NULL || handle == INVALID_HANDLE_VALUE) return false;
+    const DWORD type = GetFileType(handle);
+    return type == FILE_TYPE_DISK || type == FILE_TYPE_PIPE;
+}
+
+// A stream that already has a file or a pipe keeps it: a console taking its
+// place left "MISRC.exe --debug-view > log.txt" with an empty file, and
+// showed nothing in terminals that work through pipes.
 static void gui_enable_debug_console(void) {
+    const bool out_redirected = gui_std_stream_redirected(STD_OUTPUT_HANDLE);
+    const bool err_redirected = gui_std_stream_redirected(STD_ERROR_HANDLE);
+    if (out_redirected && err_redirected) return;
     if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
-        FILE *stream = freopen("CONOUT$", "w", stdout);
+        FILE *stream = out_redirected ? stdout : freopen("CONOUT$", "w", stdout);
         (void)stream;
-        stream = freopen("CONOUT$", "w", stderr);
+        stream = err_redirected ? stderr : freopen("CONOUT$", "w", stderr);
         (void)stream;
         stream = freopen("CONIN$", "r", stdin);
         (void)stream;
@@ -936,6 +1074,7 @@ static volatile sig_atomic_t s_headless_stop = 0;
 static void gui_headless_signal(int signo) { (void)signo; s_headless_stop = 1; }
 
 /* One headless listener serves both RF and MISRC-M/2 monitor clients. */
+
 static int gui_run_role_headless_server(const char *config_path,
                                         const char *selector, bool debug_view) {
     s_headless_stop = 0;
@@ -954,6 +1093,7 @@ static int gui_run_role_headless_server(const char *config_path,
     app.headless_server = true;
     gui_settings_set_override_path(config_path);
     gui_settings_load(&app.settings);
+    if (s_debug_mode) fprintf(stderr, "[DEBUG] settings file: %s\n", gui_settings_file_path());
     app.settings.net_mode = GUI_NET_MODE_SERVER;
     app.settings.capture_limit_seconds = 0;
     gui_app_init(&app);
@@ -976,6 +1116,7 @@ static int gui_run_role_headless_server(const char *config_path,
     while (!s_headless_stop && !atomic_load(&do_exit)) {
         gui_record_check_popup(&app);
         gui_net_poll_commands(&app);
+        misrc_poll_stop_callout(&app);
         if (app.is_capturing) started_once = true;
         gui_app_poll_capture_start(&app);
         gui_capture_poll_hsdaoh_status(&app);
@@ -1015,7 +1156,7 @@ static int gui_run_role_headless_server(const char *config_path,
         thrd_sleep_ms(50);
     }
     fprintf(stderr, "[HEADLESS] Stopping unified server\n");
-    if (app.is_recording) gui_app_stop_recording(&app);
+    if (app.is_recording) gui_app_stop_recording_for(&app, GUI_STOP_REASON_EXIT);
     if (app.is_capturing) gui_app_stop_capture(&app);
     gui_app_cleanup(&app);
     gui_runtime_set_headless(false);
@@ -1217,9 +1358,6 @@ static void gui_field_step_pump(gui_app_t *app) {
     }
 }
 
-// Cut markers from the keyboard: I / O set IN / OUT at the playhead of every
-// channel with a running playback file (the marker menu's Set IN / Set OUT).
-// Same gate as the field-step arrows; Ctrl / Cmd chords are left alone.
 // Player mode: the first time a channel opens a playback file, its Video
 // panels take the decoder / TV system the file name implies (harrypm
 // 2026-11-26; gui_video_name_hint). A changed path counts as a new open;
@@ -1254,14 +1392,40 @@ static void gui_rtl_default_layout(gui_app_t *app) {
     const bool rtl = app->selected_device >= 0 && app->selected_device < app->device_count &&
                      app->devices[app->selected_device].type == DEVICE_TYPE_RTLSDR;
     if (rtl && !was_rtl && s_rtl_layout_enabled && panel_view_type_available(PANEL_VIEW_DEMOD)) {
-        while (atomic_flag_test_and_set(&app->panel_config_lock)) {
-        }
+        gui_panel_config_lock(app);
         panel_config_set_split(&app->panel_config_a, false);
         panel_config_set_left_view(&app->panel_config_a, PANEL_VIEW_DEMOD);
         atomic_flag_clear(&app->panel_config_lock);
         fprintf(stderr, "[AUTO] RTL-SDR layout: CH1 single Radio\n");
     }
     was_rtl = rtl;
+}
+
+// Test Gen feed (the Test Signal device and the MISRC / MISRC Clockgen
+// stand-ins): CH1 carries CVBS and CH2 tape FM RF, so every capture start
+// from such a source puts CH1's Video panels on the CVBS decoder and CH2's
+// on RF Preview, in the Gen system and tape format (harrypm 2026-12-21:
+// "it should not start both channels CVBS in test mode as we know RF A is
+// CVBS and RF B is FM RF"). A channel with no Video panel yet gets it when
+// one appears during that capture. --video decoder= beats it.
+static void gui_testgen_default_decoders(gui_app_t *app) {
+    static bool was_capturing = false, pending[2] = { false, false };
+    const bool capturing = app->is_capturing;
+    const bool started = capturing && !was_capturing;
+    was_capturing = capturing;
+    if (!capturing) { pending[0] = pending[1] = false; return; }
+    const device_info_t *dev = app->selected_device >= 0 && app->selected_device < app->device_count
+                                   ? &app->devices[app->selected_device] : NULL;
+    const bool tg = dev && (dev->type == DEVICE_TYPE_SIMULATED ||
+                            (dev->sim_standin && (dev->type == DEVICE_TYPE_HSDAOH ||
+                                                  dev->type == DEVICE_TYPE_MISRC_CLOCKGEN)));
+    if (!tg) { pending[0] = pending[1] = false; return; }
+    if (started && !gui_video_launch_decoder_given()) pending[0] = pending[1] = true;
+    for (int ch = 0; ch < 2; ch++) {
+        if (pending[ch] && gui_video_testgen_rf(app, ch, app->settings.video_system,
+                                                app->settings.gen_tape_format, false) > 0)
+            pending[ch] = false;
+    }
 }
 
 static bool gui_apply_panel_view_spec(gui_app_t *app, const char *arg, const char *source);
@@ -1285,8 +1449,7 @@ static void gui_debug_view_switch(gui_app_t *app) {
     }
     if (GetTime() < at) return;
     state = 2;
-    while (atomic_flag_test_and_set(&app->panel_config_lock)) {
-    }
+    gui_panel_config_lock(app);
     (void)gui_apply_panel_view_spec(app, spec, "MISRC_DEBUG_VIEW_SWITCH");
     atomic_flag_clear(&app->panel_config_lock);
 }
@@ -1341,6 +1504,9 @@ static void gui_debug_field_step(gui_app_t *app) {
     if (--left <= 0) state = 2;
 }
 
+// Cut markers from the keyboard: I / O set IN / OUT at the playhead of every
+// channel with a running playback file (the marker menu's Set IN / Set OUT).
+// Same gate as the field-step arrows; Ctrl / Cmd chords are left alone.
 static void gui_cut_marker_keys(gui_app_t *app) {
     const bool playback_dev = app->selected_device >= 0 && app->selected_device < app->device_count &&
                               app->devices[app->selected_device].type == DEVICE_TYPE_PLAYBACK;
@@ -1581,7 +1747,7 @@ static void gui_panel_settings_capture(gui_app_t *app) {
         char *views = ch ? app->settings.panel_view_b : app->settings.panel_view_a;
         char *decs = ch ? app->settings.video_decoder_b : app->settings.video_decoder_a;
         const size_t vsz = sizeof(app->settings.panel_view_a), dsz = sizeof(app->settings.video_decoder_a);
-        while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+        gui_panel_config_lock(app);
         const int n = panel_slot_count(cfg);   /* 1 / 2 / 4: Single / Split / Quad */
         panel_view_type_t v[PANEL_SLOT_MAX];
         char d[PANEL_SLOT_MAX][48];
@@ -1636,6 +1802,43 @@ static void gui_panel_settings_apply(gui_app_t *app) {
 
 int main(int argc, char **argv) {
     if (!file_init_utf8_argv(&argc, &argv)) return 1;
+    /* --debug / --debug-log <file>, wherever they stand on the command line:
+     * set up before anything else runs. Each source file keeps its first
+     * misrc_debug_enabled() answer, and the log file has to be in place
+     * before the first line is printed. */
+    gui_debug_args_t debug_args;
+    bool debug_log_open = false;
+    static char debug_log_path[FILE_PATH_MAX];
+    gui_debug_scan_args(argc, argv, &debug_args);
+    if (debug_args.enabled) {
+        char debug_log_error[FILE_PATH_MAX + 128] = "";
+        const bool debug_continues = gui_debug_run_continues();
+        s_debug_mode = true;
+        gui_debug_enable_env();
+        if (debug_args.log_path) {
+            if (gui_debug_log_absolute(debug_args.log_path, debug_log_path, sizeof(debug_log_path))) {
+#if !defined(_WIN32)
+                /* The absolute path takes the argument's place: an instance
+                 * the program restarts (macOS administrator rights) begins
+                 * in another folder. Not on Windows: nothing restarts there,
+                 * and utf8_argv.c frees every argument at exit. */
+                argv[debug_args.log_arg_index] = debug_log_path;
+#endif
+                debug_log_open = gui_debug_log_open(debug_log_path, debug_continues,
+                                                    debug_log_error, sizeof(debug_log_error));
+            } else {
+                snprintf(debug_log_error, sizeof(debug_log_error), "the file name is too long");
+            }
+        }
+#if defined(_WIN32)
+        if (!debug_log_open) gui_enable_debug_console();
+#endif
+        if (debug_args.log_path && !debug_log_open) {
+            fprintf(stderr, "misrc_gui: --debug-log: %s; the debug output stays here\n", debug_log_error);
+        }
+        gui_debug_print_header(MIRSC_TOOLS_VERSION, argc, argv,
+                               debug_log_open ? debug_log_path : NULL, debug_continues);
+    }
 #if MISRC_THRD_CORE_SET_AFFINITY
     {
         /* MISRC's own cores (common/threading.h): set before any thread
@@ -1705,6 +1908,23 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(argv[i], "--debug-view") == 0) {
+            debug_view = true;
+            continue;
+        }
+        if (strcmp(a, "--debug") == 0) {
+            // Full debug mode, set up at the top of main(). A GUI flag: it
+            // must not route into the capture CLI. Includes --debug-view.
+            debug_view = true;
+            continue;
+        }
+        if (strcmp(a, "--debug-log") == 0) {
+            // --debug-log <file>: debug mode with the output in <file>.
+            // Consumes the next arg (same test as the scan at the top).
+            if (i + 1 >= argc || !gui_debug_log_value_ok(argv[i + 1])) {
+                fprintf(stderr, "--debug-log requires a <file> value\n");
+                return 1;
+            }
+            i++;
             debug_view = true;
             continue;
         }
@@ -1900,6 +2120,23 @@ int main(int argc, char **argv) {
             if (i + 1 < argc) {
                 select_device_arg = argv[++i];
             }
+            continue;
+        }
+        if (strcmp(a, "--simulate-device") == 0) {
+            // --simulate-device <kind>[+mod...]: list a device that is not
+            // attached, to check its UX without the hardware
+            // (input/gui_device_sim.h). Repeatable. Must run before the first
+            // device enumeration, which this loop does. Fail fast on a bad kind.
+            char sim_err[640];
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--simulate-device needs a kind:\n%s", gui_device_sim_kinds_help());
+                return 1;
+            }
+            if (!gui_device_sim_add(argv[++i], sim_err, sizeof(sim_err))) {
+                fprintf(stderr, "%s\n", sim_err);
+                return 1;
+            }
+            fprintf(stderr, "[SIM] simulated device: %s\n", argv[i]);
             continue;
         }
         if (strcmp(a, "--gen-system") == 0) {
@@ -2168,11 +2405,22 @@ int main(int argc, char **argv) {
         }
         has_capture_arg = true;
     }
-#if !defined(__ANDROID__)
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
     // Headless CLI capture mode: run as the full misrc_capture CLI (no window).
     // misrc_capture_main handles --device-list/--devices, -a/-b/-r/-x, -f, -n/-t,
     // resample/audio opts, and prints full CLI usage on an incomplete combo.
     if (has_capture_arg && !headless_server) {
+        if (s_debug_mode) {
+            // The debug mode is already set up; the capture CLI does not
+            // know its two flags, so it gets the command line without them.
+            int capture_argc = 0;
+            char **capture_argv = gui_debug_strip_args(argc, argv, &capture_argc);
+            if (capture_argv) {
+                const int capture_rc = misrc_capture_main(capture_argc, capture_argv);
+                free(capture_argv);
+                return capture_rc;
+            }
+        }
         return misrc_capture_main(argc, argv);
     }
 #endif
@@ -2185,7 +2433,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (smoke_test) {
+#if defined(_WIN32) && defined(ENABLE_MWADC)
+        // The bundled Magewell driver DLL extracts, loads and has the
+        // expected API (CI sets MISRC_SMOKE_REQUIRE_MWADC=1).
+        return gui_mwadc_bundle_smoke_test();
+#else
         return 0;
+#endif
     }
     if (update_cli_mode != GUI_UPDATE_CLI_NONE || update_cli_mode_error) {
         // Headless update mode: fully windowless, before settings/elevation.
@@ -2220,6 +2474,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 #if defined(__APPLE__)
+    if (s_debug_mode) {
+        s_macos_relaunch_note = debug_log_open
+            ? "[DEBUG] restarting with administrator rights; the log continues in the same file\n"
+            : "[DEBUG] restarting with administrator rights. macOS gives the restarted program no "
+              "terminal, so its output is lost: add --debug-log <file> to keep it\n";
+    }
     int elevate_rc = gui_macos_relaunch_as_admin_if_needed(argc, argv);
     if (elevate_rc > 0) {
         return 0;
@@ -2239,7 +2499,9 @@ int main(int argc, char **argv) {
 #endif
 
 #if defined(_WIN32)
-    if (debug_view) {
+    // --debug-view alone. The debug mode chose its output at the top of
+    // main(): a console here would take it back from the log file.
+    if (debug_view && !s_debug_mode) {
         gui_enable_debug_console();
     }
 #endif
@@ -2256,6 +2518,7 @@ int main(int argc, char **argv) {
     // so automated tests can launch the GUI with a pre-written config.
     gui_settings_set_override_path(config_path);
     gui_settings_load(&app.settings);
+    if (s_debug_mode) fprintf(stderr, "[DEBUG] settings file: %s\n", gui_settings_file_path());
 
     // Capture metadata starts unlinked, operator = the OS login. It lives
     // outside the settings: never saved, never sent to a net peer.
@@ -2351,6 +2614,22 @@ int main(int argc, char **argv) {
     app.settings.capture_limit_seconds = 0;
 
 #if defined(__linux__) && !defined(__ANDROID__)
+    /* raylib 5.5 carries on after GLFW fails to reach the X server and
+     * crashes in GL setup, so check the display first and say why. */
+    /* GDH: only when the window will be an X11 one; native Wayland needs none. */
+    if (gui_ui_launch_needs_x11()) {
+        void *probe_display = XOpenDisplay(NULL);
+        if (!probe_display) {
+            const char *display_env = getenv("DISPLAY");
+            fprintf(stderr, "misrc_gui: cannot open the X display %s%s%s: the GUI needs an X server "
+                            "or Xwayland\n",
+                    display_env ? "\"" : "(DISPLAY is not set)",
+                    display_env ? display_env : "", display_env ? "\"" : "");
+            return 1;
+        }
+        XCloseDisplay(probe_display);
+    }
+
     /* GPU rescue: several ARM SBC GPU drivers (Panfrost/Mali, Pi-class V3D)
      * cannot provide the desktop OpenGL context raylib requests, and raylib
      * 5.5 dies inside InitWindow() on GLFW error 65543 (GLXBadFBConfig)
@@ -2358,9 +2637,11 @@ int main(int argc, char **argv) {
      * call. Supervise the first attempt in a forked child instead: if it
      * exits nonzero within the grace window, re-exec once with llvmpipe
      * software rendering and MSAA disabled (see window_flags below). The
-     * MISRC_GL_RESCUE_ACTIVE env guard prevents retry loops, and the
-     * supervisor exits 0 once the child survives early init, so healthy
-     * systems only lose this short-lived parent process. */
+     * MISRC_GL_RESCUE_ACTIVE env guard prevents retry loops. Once the child
+     * survives early init, the supervisor stays as an idle parent until the
+     * child ends and exits with its status, so whatever started the program
+     * (a terminal, a script, a launcher, a test harness) still sees it run
+     * for its whole life and gets its real exit code. */
     if (getenv("DISPLAY") != NULL && getenv("MISRC_GL_RESCUE_ACTIVE") == NULL)
     {
         pid_t rescue_child = fork();
@@ -2387,11 +2668,33 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "misrc_gui: GPU rescue re-exec failed\n");
                 _exit(127);
             }
-            _exit(0);
+            if (!rescue_dead)
+            {
+                /* Termination requests sent to this pid reach the window
+                 * process. Ctrl+C in a terminal already signals the whole
+                 * process group, so the child gets SIGINT/SIGQUIT directly. */
+                s_rescue_child = rescue_child;
+                signal(SIGTERM, rescue_forward_signal);
+                signal(SIGHUP, rescue_forward_signal);
+                signal(SIGINT, SIG_IGN);
+                signal(SIGQUIT, SIG_IGN);
+                for (;;)
+                {
+                    pid_t got = waitpid(rescue_child, &rescue_status, 0);
+                    if (got == rescue_child) break;
+                    if (got < 0 && errno != EINTR) _exit(1);
+                }
+            }
+            if (WIFSIGNALED(rescue_status)) _exit(128 + WTERMSIG(rescue_status));
+            _exit(WIFEXITED(rescue_status) ? WEXITSTATUS(rescue_status) : 1);
         }
         /* Child (or failed fork) falls through to the real init below. */
     }
 #endif
+    // --simulate-device feeder threads: after the fork above, which keeps
+    // only the calling thread.
+    gui_device_sim_start();
+    gui_simulated_bind_app(&app);   // the simulated devices' lossless pacing reads its pipeline
 
     // Initialize raylib window
     unsigned int window_flags = FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT;
@@ -2688,6 +2991,11 @@ int main(int argc, char **argv) {
 #endif
 
     // Enumerate available devices
+#if defined(_WIN32) && defined(ENABLE_MWADC)
+    // Load the mwadc_ffi.dll carried inside MISRC.exe before the first
+    // enumeration asks for it by name (input/gui_mwadc_bundle.h).
+    (void)gui_mwadc_bundle_preload();
+#endif
     gui_app_enumerate_devices(&app);
     {
         int hs_idx = gui_find_first_device_of_type(&app, DEVICE_TYPE_HSDAOH);
@@ -3261,6 +3569,7 @@ int main(int argc, char **argv) {
             gui_cut_marker_keys(&app);
             gui_playback_name_hints(&app);
             gui_rtl_default_layout(&app);
+            gui_testgen_default_decoders(&app);
             gui_debug_view_switch(&app);
             gui_debug_channel_pause(&app);
 
@@ -3356,11 +3665,15 @@ int main(int argc, char **argv) {
                 }
             } else if (auto_rec_phase == AUTO_REC_RECORDING) {
                 if (!app.is_recording) {
-                    fprintf(stderr, "[AUTO] ERROR: recording stopped before the requested duration\n");
+                    // say why: an unattended run has no status bar to read it from
+                    const char *why = gui_record_disk_guard_note();
+                    fprintf(stderr, "[AUTO] ERROR: recording stopped before the requested duration (%s%s)\n",
+                            why ? "" : "last status: ",
+                            why ? why : (app.status_message[0] ? app.status_message : "none"));
                     auto_rec_failed = true;
                     auto_rec_phase = AUTO_REC_FINALIZING;
                 } else if (auto_now >= auto_rec_deadline) {
-                    gui_app_stop_recording(&app);
+                    gui_app_stop_recording_for(&app, GUI_STOP_REASON_TIMER);
                     fprintf(stderr, "[AUTO] recording stopped after %d s\n", auto_record_seconds);
                     auto_rec_phase = AUTO_REC_FINALIZING;
                 }
@@ -3399,9 +3712,17 @@ int main(int argc, char **argv) {
 #else
                              IsMouseButtonDown(MOUSE_LEFT_BUTTON));
 #endif
-        Clay_UpdateScrollContainers(true, (Clay_Vector2){
-            ui_zoom_result.passthrough_x * 20.0f,
-            ui_zoom_result.passthrough_y * 20.0f
+        bool drag_scroll = true;
+#ifdef ENABLE_MWADC
+        // Dragging a Magewell level slider must not also drag-scroll the settings panel.
+        if (gui_ui_mwadc_blocks_drag_scroll(&app)) drag_scroll = false;
+#endif
+        // The wheel over a CXADC DC:/Gain: row steps the value
+        // (gui_handle_interactions), it does not scroll the sidebar.
+        const bool wheel_to_cxadc = gui_ui_cxadc_wheel_hover(&app);
+        Clay_UpdateScrollContainers(drag_scroll, (Clay_Vector2){
+            wheel_to_cxadc ? 0.0f : ui_zoom_result.passthrough_x * 20.0f,
+            wheel_to_cxadc ? 0.0f : ui_zoom_result.passthrough_y * 20.0f
         }, dt);
 
         // Server/Client networking: execute queued control commands on the
@@ -3409,6 +3730,7 @@ int main(int argc, char **argv) {
         // are no-ops when net_mode == Local.
         gui_net_poll_commands(&app);
         gui_net_poll_mirror(&app);
+        misrc_poll_stop_callout(&app);
         // A queued remote Record Off can cancel an unconsumed overwrite result.
         gui_record_check_popup(&app);
 #ifndef __ANDROID__
@@ -3430,6 +3752,9 @@ int main(int argc, char **argv) {
             app.is_capturing && atomic_exchange(&app.dropout_stop_requested, false)) {
             gui_dropout_reason_t reason =
                 (gui_dropout_reason_t)atomic_exchange(&app.dropout_stop_reason, GUI_DROPOUT_NONE);
+            // The recording stops inside the capture stop: say why there.
+            gui_record_set_next_stop_reason(reason == GUI_DROPOUT_DISK_SPACE ? GUI_STOP_REASON_DISK
+                                                                             : GUI_STOP_REASON_DROPOUT);
 #ifdef __ANDROID__
             gui_app_stop_capture_on_dropout_async(&app, gui_dropout_reason_status(reason));
 #else
@@ -3498,7 +3823,7 @@ int main(int argc, char **argv) {
                             trig_b ? "Level autostop: sustained low signal on CH B (tape end); stopping recording"
                                    : "Level autostop: sustained low signal on CH A (tape end); stopping recording",
                             GUI_ERROR_CLASS_NONE, 0);
-                        gui_app_stop_recording(&app);
+                        gui_app_stop_recording_for(&app, GUI_STOP_REASON_LEVEL);
                         app.low_signal_time = 0.0f;
                         app.low_signal_armed = false;
                         gui_app_set_status(&app, gui_dropout_reason_status(GUI_DROPOUT_LOW_SIGNAL));
@@ -3778,7 +4103,7 @@ int main(int argc, char **argv) {
     gui_app_finish_capture_transitions(&app);
 #endif
     if (app.is_recording) {
-        gui_app_stop_recording(&app);
+        gui_app_stop_recording_for(&app, GUI_STOP_REASON_EXIT);
         gui_app_service_local_record_request(&app);  /* a client's local stop is queued */
     }
     if (app.is_capturing

@@ -10,6 +10,7 @@
 #ifndef GUI_RECORD_H
 #define GUI_RECORD_H
 
+#include "../net/gui_stop_callout.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -70,13 +71,23 @@ void gui_record_cancel_capture_confirmation(gui_app_t *app);
 // Check if waiting for popup confirmation
 bool gui_record_is_pending(void);
 
-// Stop recording
+// Stop recording (reason: manual)
 void gui_record_stop(gui_app_t *app);
+// Stop recording, saying why: the reason goes to the capture log and, through
+// the stop callout, to the other capture apps on this machine. A reason set
+// with gui_record_set_next_stop_reason() takes precedence (once).
+void gui_record_stop_for(gui_app_t *app, gui_stop_reason_t reason);
+// The reason the next stop reports, for a stop that happens further down a
+// path that cannot pass it (dropout -> stop capture -> stop recording).
+// Cleared by that stop and by the next recording start.
+void gui_record_set_next_stop_reason(gui_stop_reason_t reason);
 
 // Returns true while record-stop finalization is running in background.
 bool gui_record_is_finalizing(void);
 /* The last completed stop lost data or failed to close/commit an output. */
 bool gui_record_last_stop_failed(void);
+/* Why the disk-space guard stopped the last recording (status text), or NULL. */
+const char *gui_record_disk_guard_note(void);
 
 // Check if recording is active
 bool gui_record_is_active(void);

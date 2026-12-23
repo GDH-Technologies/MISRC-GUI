@@ -1,4 +1,5 @@
 #include "gui_cxadc.h"
+#include "gui_device_sim.h"
 #include "gui_cxadc_macos.h"
 
 #include "../core/gui_app.h"
@@ -562,6 +563,102 @@ static int cxadc_win_set_center_offset(int card_idx, int value)
     cxadc_win_wmi_close(&w);
     return rc;
 }
+
+// Generic CxadcWin_Config property read/write for the gain controls
+// (Level = sint32 0..31, EnableSixDB = boolean). Same open / find /
+// PutInstance / fresh-GetObject readback shape as CenterOffset above. The
+// driver applies both to the card's AGC gain register immediately
+// (cx_ctrl_set_level / cx_ctrl_set_sixdb -> cx_set_level), so a write
+// during capture takes effect live, and stores them in the registry.
+static int cxadc_win_get_config_value(int card_idx, const wchar_t *prop,
+                                      bool is_bool, long *value_out)
+{
+    if (!value_out) return -1;
+    cxadc_win_wmi_t w;
+    if (cxadc_win_wmi_open(&w) != 0) return -1;
+
+    int rc = -1;
+    wchar_t instance[256];
+    wchar_t obj_path[512];
+    do {
+        if (cxadc_win_wmi_find_card_instance(&w, card_idx, instance,
+                                             sizeof(instance) / sizeof(instance[0])) != 0) break;
+        if (cxadc_win_wmi_config_object_path(instance, obj_path,
+                                             sizeof(obj_path) / sizeof(obj_path[0])) != 0) {
+            errno = EIO;
+            break;
+        }
+        IWbemClassObject *cfg = NULL;
+        if (cxadc_win_wmi_get_config(&w, obj_path, &cfg) != 0) break;
+        if (is_bool) {
+            bool b = false;
+            rc = cxadc_win_wmi_read_bool(cfg, prop, &b);
+            if (rc == 0) *value_out = b ? 1 : 0;
+        } else {
+            rc = cxadc_win_wmi_read_long(cfg, prop, value_out);
+        }
+        cfg->lpVtbl->Release(cfg);
+    } while (0);
+
+    cxadc_win_wmi_close(&w);
+    return rc;
+}
+
+static int cxadc_win_set_config_value(int card_idx, const wchar_t *prop,
+                                      bool is_bool, long value)
+{
+    cxadc_win_wmi_t w;
+    if (cxadc_win_wmi_open(&w) != 0) return -1;
+
+    int rc = -1;
+    wchar_t instance[256];
+    wchar_t obj_path[512];
+    do {
+        if (cxadc_win_wmi_find_card_instance(&w, card_idx, instance,
+                                             sizeof(instance) / sizeof(instance[0])) != 0) break;
+        if (cxadc_win_wmi_config_object_path(instance, obj_path,
+                                             sizeof(obj_path) / sizeof(obj_path[0])) != 0) {
+            errno = EIO;
+            break;
+        }
+        IWbemClassObject *cfg = NULL;
+        if (cxadc_win_wmi_get_config(&w, obj_path, &cfg) != 0) break;
+        int put_rc = is_bool ? cxadc_win_wmi_put_bool(cfg, prop, value != 0)
+                             : cxadc_win_wmi_put_long(cfg, prop, value);
+        if (put_rc != 0 ||
+            cxadc_win_wmi_put_instance(&w, cfg, "PutInstance(CxadcWin_Config)") != 0) {
+            cfg->lpVtbl->Release(cfg);
+            break;
+        }
+        cfg->lpVtbl->Release(cfg);
+
+        // Readback via a fresh GetObject to confirm the applied value.
+        IWbemClassObject *chk = NULL;
+        if (cxadc_win_wmi_get_config(&w, obj_path, &chk) != 0) break;
+        long readback = 0;
+        if (is_bool) {
+            bool b = false;
+            rc = cxadc_win_wmi_read_bool(chk, prop, &b);
+            readback = b ? 1 : 0;
+        } else {
+            rc = cxadc_win_wmi_read_long(chk, prop, &readback);
+        }
+        chk->lpVtbl->Release(chk);
+        if (rc != 0) break;
+        long expected = is_bool ? (value != 0 ? 1 : 0) : value;
+        if (readback != expected) {
+            fprintf(stderr,
+                    "[CXADC] WMI: %ls readback mismatch on card %d "
+                    "(expected %ld got %ld)\n",
+                    prop, card_idx, expected, readback);
+            errno = EIO;
+            rc = -1;
+        }
+    } while (0);
+
+    cxadc_win_wmi_close(&w);
+    return rc;
+}
 #endif
 
 extern volatile atomic_int do_exit;
@@ -637,6 +734,7 @@ typedef struct {
     int card_fds[CXADC_MAX_CARDS];
 #if LIBASOUND_ENABLED
     snd_pcm_t *audio_pcm;
+    gui_sim_audio_t *audio_sim;  // --simulate-device clockgen: reads come from here (audio_pcm is ALSA's null PCM)
 #endif
 #endif
 } cxadc_ctx_t;
@@ -644,6 +742,21 @@ typedef struct {
 static cxadc_ctx_t s_cxadc = {0};
 
 #if !defined(_WIN32)
+// --simulate-device cxadc points the backend at a scratch tree that holds
+// dev/cxadcN (a FIFO fed by gui_device_sim.c) and the sysfs parameter files
+// under sys/class/cxadc/; empty means the real /dev and /sys.
+static char s_cxadc_path_root[256];
+#if !defined(_WIN32)
+// Per-fd stream position of simulated cards (see cxadc_sim_read_card).
+#define CXADC_SIM_READ_FD_MAX 1024
+static uint64_t s_cxadc_sim_read_pos[CXADC_SIM_READ_FD_MAX];
+#endif
+
+void gui_cxadc_set_path_root(const char *root)
+{
+    snprintf(s_cxadc_path_root, sizeof(s_cxadc_path_root), "%s", root ? root : "");
+}
+
 #define CXADC_SYSFS_CARD_MAX 255
 #define CXADC_SYSFS_CENTER_OFFSET_MIN 0
 #define CXADC_SYSFS_CENTER_OFFSET_MAX 255
@@ -660,8 +773,8 @@ static int cxadc_sysfs_build_param_path(int card_idx,
         return -1;
     }
     int n = snprintf(path_out, path_out_len,
-                     "/sys/class/cxadc/cxadc%d/device/parameters/%s",
-                     card_idx, param_name);
+                     "%s/sys/class/cxadc/cxadc%d/device/parameters/%s",
+                     s_cxadc_path_root, card_idx, param_name);
     if (n <= 0 || (size_t)n >= path_out_len) {
         return -1;
     }
@@ -674,7 +787,7 @@ static int cxadc_sysfs_read_int_param(int card_idx,
 {
     if (!value_out) return -1;
 
-    char path[160];
+    char path[384];
     if (cxadc_sysfs_build_param_path(card_idx, param_name, path, sizeof(path)) != 0) {
         return -1;
     }
@@ -715,7 +828,7 @@ static int cxadc_sysfs_write_int_param(int card_idx,
                                        const char *param_name,
                                        int value)
 {
-    char path[160];
+    char path[384];
     if (cxadc_sysfs_build_param_path(card_idx, param_name, path, sizeof(path)) != 0) {
         return -1;
     }
@@ -821,50 +934,6 @@ int gui_cxadc_adjust_center_offset(int card_idx, int delta, int *new_value_out)
     return 0;
 }
 
-int gui_cxadc_get_level(int card_idx, int *value_out)
-{
-    if (!value_out) return -1;
-#if defined(_WIN32)
-    (void)card_idx;
-    errno = ENOTSUP;
-    return -1;
-#else
-    return cxadc_sysfs_read_int_param(card_idx, "level", value_out);
-#endif
-}
-
-int gui_cxadc_set_level(int card_idx, int value)
-{
-#if defined(_WIN32)
-    (void)card_idx;
-    (void)value;
-    errno = ENOTSUP;
-    return -1;
-#else
-    if (value < CXADC_SYSFS_LEVEL_MIN) value = CXADC_SYSFS_LEVEL_MIN;
-    if (value > CXADC_SYSFS_LEVEL_MAX) value = CXADC_SYSFS_LEVEL_MAX;
-    return cxadc_sysfs_write_int_param_verified(card_idx, "level", value);
-#endif
-}
-
-int gui_cxadc_adjust_level(int card_idx, int delta, int *new_value_out)
-{
-    int current = 0;
-    if (gui_cxadc_get_level(card_idx, &current) != 0) {
-        return -1;
-    }
-    int next = current + delta;
-    if (next < CXADC_SYSFS_LEVEL_MIN) next = CXADC_SYSFS_LEVEL_MIN;
-    if (next > CXADC_SYSFS_LEVEL_MAX) next = CXADC_SYSFS_LEVEL_MAX;
-    if (gui_cxadc_set_level(card_idx, next) != 0) {
-        return -1;
-    }
-    if (new_value_out) {
-        *new_value_out = next;
-    }
-    return 0;
-}
-
 int gui_cxadc_get_tenbit(int card_idx, int *value_out)
 {
     if (!value_out) return -1;
@@ -896,6 +965,111 @@ int gui_cxadc_set_tenbit(int card_idx, bool enabled)
     #endif
     return cxadc_sysfs_write_int_param(card_idx, "tenbit", enabled ? 1 : 0);
 #endif
+}
+
+// --- Gain: ADC level (0..31) + 6 dB boost ---
+// All three drivers apply these to the CX2388x AGC gain register
+// (MO_AGC_GAIN_ADJ4) while the card streams: Linux re-writes the register
+// from the sysfs values on every read, cxadc-win writes it in the WMI set
+// handler. macOS refuses configure() while its capture runs (the caller
+// gets -1 with gui_cxadc_macos_error() set).
+int gui_cxadc_get_level(int card_idx, int *value_out)
+{
+    if (!value_out) return -1;
+#if defined(_WIN32)
+    long v = 0;
+    if (cxadc_win_get_config_value(card_idx, L"Level", false, &v) != 0) return -1;
+    *value_out = (int)v;
+    return 0;
+#elif defined(__APPLE__)
+    return gui_cxadc_macos_get_card(card_idx, "level", value_out);
+#else
+    return cxadc_sysfs_read_int_param(card_idx, "level", value_out);
+#endif
+}
+
+int gui_cxadc_set_level(int card_idx, int value)
+{
+    if (value < CXADC_LEVEL_MIN) value = CXADC_LEVEL_MIN;
+    if (value > CXADC_LEVEL_MAX) value = CXADC_LEVEL_MAX;
+#if defined(_WIN32)
+    return cxadc_win_set_config_value(card_idx, L"Level", false, value);
+#elif defined(__APPLE__)
+    return gui_cxadc_macos_set_card(card_idx, "level", value);
+#else
+    return cxadc_sysfs_write_int_param_verified(card_idx, "level", value);
+#endif
+}
+
+int gui_cxadc_get_sixdb(int card_idx, bool *enabled_out)
+{
+    if (!enabled_out) return -1;
+    int raw = 0;
+#if defined(_WIN32)
+    long v = 0;
+    if (cxadc_win_get_config_value(card_idx, L"EnableSixDB", true, &v) != 0) return -1;
+    raw = (int)v;
+#elif defined(__APPLE__)
+    if (gui_cxadc_macos_get_card(card_idx, "sixdb", &raw) != 0) return -1;
+#else
+    if (cxadc_sysfs_read_int_param(card_idx, "sixdb", &raw) != 0) return -1;
+#endif
+    *enabled_out = (raw != 0);
+    return 0;
+}
+
+int gui_cxadc_set_sixdb(int card_idx, bool enabled)
+{
+#if defined(_WIN32)
+    return cxadc_win_set_config_value(card_idx, L"EnableSixDB", true, enabled ? 1 : 0);
+#elif defined(__APPLE__)
+    return gui_cxadc_macos_set_card(card_idx, "sixdb", enabled ? 1 : 0);
+#else
+    return cxadc_sysfs_write_int_param(card_idx, "sixdb", enabled ? 1 : 0);
+#endif
+}
+
+// Capture-start hook: write the user's saved gain picks (settings keys
+// cxadc_level_a/b, cxadc_sixdb_a/b; -1 = never picked, the driver's value
+// stays). Like the tenbit path, a card already at the saved value gets no
+// write, so a rig whose sysfs parameters are root-only still starts. A
+// failed write only warns: capture continues at the card's current gain.
+static void cxadc_apply_gain_settings(gui_app_t *app, int card_count)
+{
+    for (int i = 0; i < card_count && i < CXADC_MAX_CARDS; i++) {
+        int want_level = app->settings.cxadc_level_card[i];
+        int want_sixdb = app->settings.cxadc_sixdb_card[i];
+        if (want_level >= CXADC_LEVEL_MIN && want_level <= CXADC_LEVEL_MAX) {
+            int cur = -1;
+            if (gui_cxadc_get_level(i, &cur) != 0 || cur != want_level) {
+                if (gui_cxadc_set_level(i, want_level) == 0) {
+                    fprintf(stderr, "[CXADC] card %d: level %d applied (saved setting)\n", i, want_level);
+                } else {
+                    fprintf(stderr, "[CXADC] card %d: could not apply saved level %d: %s (errno %d)\n",
+                            i, want_level, strerror(errno), errno);
+                    gui_app_set_status(app, "CXADC: could not apply saved gain level (permission?)");
+                }
+            }
+        }
+        if (want_sixdb == 0 || want_sixdb == 1) {
+            bool cur = false;
+            if (gui_cxadc_get_sixdb(i, &cur) != 0 || (cur ? 1 : 0) != want_sixdb) {
+                if (gui_cxadc_set_sixdb(i, want_sixdb == 1) == 0) {
+                    fprintf(stderr, "[CXADC] card %d: 6 dB boost %s applied (saved setting)\n",
+                            i, want_sixdb ? "on" : "off");
+                } else {
+                    fprintf(stderr, "[CXADC] card %d: could not apply saved 6 dB boost: %s (errno %d)\n",
+                            i, strerror(errno), errno);
+                    gui_app_set_status(app, "CXADC: could not apply saved 6 dB setting (permission?)");
+                }
+            }
+        }
+        int level = -1;
+        bool sixdb = false;
+        if (gui_cxadc_get_level(i, &level) == 0 && gui_cxadc_get_sixdb(i, &sixdb) == 0) {
+            fprintf(stderr, "[CXADC] card %d gain: level=%d sixdb=%d\n", i, level, sixdb ? 1 : 0);
+        }
+    }
 }
 
 // --- Hardware sample-rate detection ---
@@ -1158,9 +1332,40 @@ static int cxadc_open_card(int card_idx)
 #if defined(__APPLE__)
     return gui_cxadc_macos_open(card_idx);
 #endif
-    char path[32];
-    snprintf(path, sizeof(path), "/dev/cxadc%d", card_idx);
-    return open(path, O_RDONLY);
+    char path[320];
+    snprintf(path, sizeof(path), "%s/dev/cxadc%d", s_cxadc_path_root, card_idx);
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0 && fd < CXADC_SIM_READ_FD_MAX) s_cxadc_sim_read_pos[fd] = 0;
+    return fd;
+}
+
+// --simulate-device cards are FIFOs fed in 2 MiB release bursts. A pipe
+// hands over at most its buffer per read(), while the driver hands over
+// everything released up to the next 512-page (2 MiB) boundary. Rebuild
+// that here so the rate probe and the two-card sync-start see the driver's
+// timing: fill the read up to the next boundary of this fd's stream.
+static int cxadc_sim_read_card(int fd, uint8_t *buf, size_t len)
+{
+    const uint64_t release = 2u * 1024u * 1024u;
+    uint64_t *pos = &s_cxadc_sim_read_pos[fd];
+    const uint64_t to_boundary = release - (*pos % release);
+    if ((uint64_t)len > to_boundary) len = (size_t)to_boundary;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(fd, buf + got, len - got);
+        if (r < 0) {
+            if (errno == EINTR || errno == EAGAIN) {
+                if (got == 0) return 0;
+                continue;
+            }
+            if (got == 0) return -1;
+            break;
+        }
+        if (r == 0) break; // the simulator went away
+        got += (size_t)r;
+    }
+    *pos += got;
+    return (int)got;
 }
 
 static int cxadc_read_card(int fd, uint8_t *buf, size_t len)
@@ -1170,6 +1375,9 @@ static int cxadc_read_card(int fd, uint8_t *buf, size_t len)
 #endif
     if (!buf || len == 0 || fd < 0) {
         return -1;
+    }
+    if (s_cxadc_path_root[0] && fd < CXADC_SIM_READ_FD_MAX) {
+        return cxadc_sim_read_card(fd, buf, len);
     }
 
     ssize_t r = read(fd, buf, len);
@@ -1535,8 +1743,8 @@ int gui_cxadc_detect_cards(void)
             CloseHandle(h);
         }
 #else
-        char path[32];
-        snprintf(path, sizeof(path), "/dev/cxadc%d", i);
+        char path[320];
+        snprintf(path, sizeof(path), "%s/dev/cxadc%d", s_cxadc_path_root, i);
         if (access(path, R_OK) == 0 || access(path, W_OK) == 0) {
             count++;
         }
@@ -1840,6 +2048,32 @@ static int cxadc_open_audio_capture(cxadc_ctx_t *ctx)
     //   alsamixer -D usbstream:CARD=CXADCADCClockGe
     // and make sure "USB Stream Output" is enabled/unmuted.
 
+    // --simulate-device cxadc-clockgen / misrc-clockgen: a simulated clockgen card.
+    // ALSA's null PCM stands in for the device so the drop/close paths are the
+    // usual ones; the read loop takes its frames from the simulated stream.
+    {
+        gui_sim_clockgen_t sk = ctx->misrc_clockgen_mode ? GUI_SIM_CLOCKGEN_MISRC : GUI_SIM_CLOCKGEN_CXADC;
+        if (!gui_device_sim_clockgen_present(sk) && ctx->misrc_clockgen_mode &&
+            gui_device_sim_clockgen_present(GUI_SIM_CLOCKGEN_CXADC))
+            sk = GUI_SIM_CLOCKGEN_CXADC; // MISRC mode accepts a CXADC clockgen, as below
+        if (gui_device_sim_clockgen_present(sk)) {
+            snd_pcm_t *pcm = NULL;
+            if (snd_pcm_open(&pcm, "null", SND_PCM_STREAM_CAPTURE, 0) < 0) return -1;
+            ctx->audio_sim = gui_device_sim_audio_open(sk, CXADC_AUDIO_SAMPLE_RATE_HZ, CXADC_AUDIO_CHANNEL_COUNT, 3);
+            if (!ctx->audio_sim) {
+                snd_pcm_close(pcm);
+                return -1;
+            }
+            ctx->audio_pcm = pcm;
+            ctx->audio_format = CXADC_AUDIO_FMT_S24_3LE;
+            ctx->audio_sample_bytes = 3;
+            ctx->audio_sample_rate_hz = CXADC_AUDIO_SAMPLE_RATE_HZ;
+            snprintf(ctx->audio_device_name, sizeof(ctx->audio_device_name), "%s",
+                     sk == GUI_SIM_CLOCKGEN_MISRC ? "sim:MISRC Clockgen" : "sim:CXADC ADC ClockGen");
+            return 0;
+        }
+    }
+
     const char *env_device = ctx->misrc_clockgen_mode
         ? getenv("MISRC_CLOCKGEN_ALSA_DEVICE")
         : getenv("MISRC_CXADC_ALSA_DEVICE");
@@ -1929,6 +2163,8 @@ static void cxadc_close_audio_capture(cxadc_ctx_t *ctx)
     (void)snd_pcm_drop(ctx->audio_pcm);
     snd_pcm_close(ctx->audio_pcm);
     ctx->audio_pcm = NULL;
+    gui_device_sim_audio_close(ctx->audio_sim);
+    ctx->audio_sim = NULL;
     ctx->audio_format = CXADC_AUDIO_FMT_NONE;
     ctx->audio_sample_bytes = 0;
     ctx->audio_sample_rate_hz = 0;
@@ -2493,7 +2729,9 @@ static int cxadc_run_audio_capture(cxadc_ctx_t *ctx)
 #endif
 
     while (atomic_load(&ctx->running) && app->is_capturing && !atomic_load(&do_exit)) {
-        snd_pcm_sframes_t frames = snd_pcm_readi(ctx->audio_pcm, input_buf, CXADC_AUDIO_READ_FRAMES);
+        snd_pcm_sframes_t frames = ctx->audio_sim
+            ? (snd_pcm_sframes_t)gui_device_sim_audio_read(ctx->audio_sim, input_buf, CXADC_AUDIO_READ_FRAMES)
+            : snd_pcm_readi(ctx->audio_pcm, input_buf, CXADC_AUDIO_READ_FRAMES);
         if (frames == -EAGAIN || frames == 0) {
             thrd_sleep_ms(1);
             continue;
@@ -2879,6 +3117,7 @@ bool gui_cxadc_detect_misrc_clockgen_audio(void)
     if (com_initialized) CoUninitialize();
     return found;
 #elif !defined(_WIN32) && LIBASOUND_ENABLED
+    if (gui_device_sim_clockgen_present(GUI_SIM_CLOCKGEN_MISRC)) return true; // --simulate-device misrc-clockgen
     int card = -1;
     if (snd_card_next(&card) < 0) return false;
     while (card >= 0) {
@@ -3139,7 +3378,8 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
     }
     for(int i=0;i<2;i++)app->settings.cxadc_tenbit_mode_card[i]=false;
     app->settings.rf_bits_a=8;app->settings.rf_bits_b=8;
-    app->settings.enable_resample_a=false;app->settings.enable_resample_b=false;
+    // Native unsigned8 is exactly representable in the existing signed12
+    // extraction pipeline; preserve the operator's per-channel writer rates.
     if(card_count==1) {
         app->settings.capture_a=true;app->settings.capture_b=false;
         app->settings.enable_audio_4ch=false;app->settings.enable_audio_2ch_12=false;app->settings.enable_audio_2ch_34=false;
@@ -3238,6 +3478,7 @@ int gui_cxadc_start(gui_app_t *app, int card_count, bool misrc_clockgen_mode)
 #endif
             return -1;
         }
+        cxadc_apply_gain_settings(app, card_count);
 
         if (cxadc_open_cards(&s_cxadc, open_count) != 0) {
 #if defined(__APPLE__)
