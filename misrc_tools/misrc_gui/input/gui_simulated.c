@@ -53,9 +53,15 @@ static inline uint32_t encode_raw_sample(int a, int b) {
 }
 
 static uint64_t sim_now_ns(void) {
+#ifdef TIME_UTC
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#else
+    // MINGW64's msvcrt has no timespec_get (UCRT64 does). Only elapsed time is
+    // used, so the coarser tick clock is enough there.
+    return get_time_us() * 1000ull;
+#endif
 }
 
 //-----------------------------------------------------------------------------
