@@ -179,7 +179,14 @@ else
 fi
 
 if [[ "$(uname -s)" == Darwin ]]; then
-  "$SCRIPT_DIR/build-cxadc-client-macos.sh" "$BUILD_PATH/libcxadc-client.dylib"
+  # GDH: MISRC_SKIP_CXADC_CLIENT=1 leaves out the native CXADC client library,
+  # which that script downloads and builds. The app loads it at run time and
+  # reports it missing; everything else works without it.
+  if [[ "${MISRC_SKIP_CXADC_CLIENT:-0}" == 1 ]]; then
+    log "Skipping the macOS CXADC client library (MISRC_SKIP_CXADC_CLIENT=1)"
+  else
+    "$SCRIPT_DIR/build-cxadc-client-macos.sh" "$BUILD_PATH/libcxadc-client.dylib"
+  fi
   # CXADC.entitlements (DriverKit) only on request: SIP kills an ad-hoc
   # binary that claims it. See scripts/sign-macos-app.sh.
   entitlements="$REPO_ROOT/assets/macos/MISRC.entitlements"

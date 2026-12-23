@@ -6490,6 +6490,28 @@ def check_flac_streaminfo_total_samples_runtime(repo_root: Path) -> int:
     return 0
 
 
+def check_macos_cxadc_client_opt_out(repo_root: Path) -> int:
+    """GDH: upstream's build-local.sh downloads and builds the macOS CXADC client
+    library. The fork's CI opts out (air0 has no CX card) through
+    MISRC_SKIP_CXADC_CLIENT; the default stays upstream's. A sync that takes
+    upstream's side of either file would silently bring the download back."""
+    script = read_text(repo_root / "scripts/build-local.sh")
+    if not re.search(
+        r'if \[\[ "\$\{MISRC_SKIP_CXADC_CLIENT:-0\}" == 1 \]\]; then\n[^\n]*\n\s*else\n'
+        r'\s*"\$SCRIPT_DIR/build-cxadc-client-macos\.sh"',
+        script,
+    ):
+        return fail("build-local.sh: the CXADC client build is no longer behind MISRC_SKIP_CXADC_CLIENT")
+    if script.count("build-cxadc-client-macos.sh") != 1:
+        return fail("build-local.sh: build-cxadc-client-macos.sh is called outside the opt-out")
+    workflow = read_text(repo_root / ".github/workflows/selfhosted-deploy.yml")
+    if not re.search(
+        r'MISRC_SKIP_CXADC_CLIENT: "1"\n\s*run: bash scripts/build-local\.sh --all', workflow
+    ):
+        return fail("selfhosted-deploy.yml: the POSIX build step no longer sets MISRC_SKIP_CXADC_CLIENT")
+    return 0
+
+
 def check_priority_clamp_runtime(repo_root: Path) -> int:
     """threading.h's realtime and nice requests must degrade to what
     RLIMIT_RTPRIO / RLIMIT_NICE allow instead of failing outright. On hosts
@@ -7827,6 +7849,7 @@ def main() -> int:
         ("USB reference encode options", lambda: check_usbref_encode_options(repo_root)),
         ("text field caret font matches its draw font", lambda: check_text_field_caret_font(repo_root)),
         ("docs folder layout contract", lambda: check_docs_layout_contract(repo_root)),
+        ("macOS CXADC client opt-out", lambda: check_macos_cxadc_client_opt_out(repo_root)),
         ("net capture boundaries", lambda: check_net_capture_boundaries(repo_root)),
         ("exact-size UI text", lambda: check_exact_size_ui_text(repo_root)),
     ]
