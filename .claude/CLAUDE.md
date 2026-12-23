@@ -130,13 +130,13 @@ framebuffer); every `InitWindow` goes after `gui_ui_prepare_window_platform()` (
 
 ## Testing
 
-- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 121
-  checks in a Linux `--post-build` run (93 `--static-only`; v1.2.9 sync, 2026-12-12), several of
-  which compile and run C harnesses in `misrc_tools/test/*_harness.c`. Meson has 80 `test()`
+- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 131
+  checks in a Linux `--post-build` run (103 `--static-only`; v1.3.1 sync, 2026-12-23), several of
+  which compile and run C harnesses in `misrc_tools/test/*_harness.c`. Meson has 84 `test()`
   targets (`thread_rtkit` skips without an rtkit bus) (`meson test -C build-local`; `gui_rf_preview` ~65 s and `gui_cvbs_baseband` ~100 s
   on wm); upstream's `gui_stats_layout` stubs the panel-name table and must keep the fork's
-  `"Preview"` entry (last). `gui_rf_playback_start` aborts on wm in upstream's own v1.2.8 tree
-  (still in v1.2.9) (`start_test_fclose` assertion): not a fork regression, owed to harrypm. The three v1.2.7
+  `"Preview"` entry (last). `gui_rf_playback_start`, which aborted on wm in
+  v1.2.8 and v1.2.9, passes since v1.3.1. The three v1.2.7
   failures (`gui_stats_layout`, `gui_rf_routes`, the old `gui_rf_playback_start` timeout) pass
   since v1.2.8, and `update_cli` accepts a `dev-…` version since upstream's 1e523a9.
 - Two upstream meson tests carry fork adaptations, keep them on every sync:
@@ -469,6 +469,37 @@ Fork-side:
     layout build (`app_build_render_commands`) for both paths
     (`dev/windows_modal_resize_render.md`). The modal frame runs outside the net-client view
     swap, so on a Windows client it draws this machine's settings for the drag.
+- CXADC gain (v1.3.1 sync): upstream's sidebar Gain / 6dB rows (`gui_ui_cxadc_gain_click`)
+  replaced the fork's stepper. Fork hunks kept there: the red tint above level 10, a capture-log
+  line for a change during a recording, and the read-back check in `gui_cxadc_set_level`. The
+  saved picks (`cxadc_level_a/b`, `cxadc_sixdb_a/b`, -1 = leave the driver's value) are
+  client-local: the rows act on THIS machine's cards, on a net client too (Reece, 2026-12-23).
+- Stop callout (upstream v1.3.1, `docs/STOP_CALLOUT.md`): every recording stop is announced with a
+  reason on `127.0.0.1:28092` (`MISRC_STOP_CALLOUT_PORT`; 0 = off, use it in tests), and "Follow
+  external stop" (`stop_callout_follow`, off) obeys other apps. A new stop site passes its reason:
+  `gui_app_stop_recording_for`, or `gui_record_set_next_stop_reason` before a capture stop. In a
+  failure stop keep `gui_net_note_failed_stop()` directly above `gui_app_stop_capture` (guarded).
+  `--net-serve` polls `misrc_poll_stop_callout` as the windowed loop does.
+- Linux launch (v1.3.1 sync): upstream exits 1 without an X server; the fork asks
+  `gui_ui_launch_needs_x11()` first, so native Wayland needs none. After that the GUI runs in a
+  forked child of the GPU-rescue supervisor: a window's `_NET_WM_PID` is the child's pid.
+- `scripts/build-local.sh` on macOS downloads and builds upstream's CXADC client library;
+  `MISRC_SKIP_CXADC_CLIENT=1` (set in the deploy workflow: air0 has no CX card) skips it. Guarded.
+- Upstream v1.3.1 rules (mirrored from `dev/`; read the note before touching the area):
+  - Never spin bare on `panel_config_lock` on the UI thread: use `gui_panel_config_lock()`
+    (`dev/dev_notes_README.md`; the holder can be waiting for a call queued to this thread).
+  - `threading.h` opens sysfs through `common/file_utils.c`: every harness, meson test or guard
+    that includes it links that file.
+  - CVBS decoder: what is kept between lines is keyed on what a field commits, never on the
+    measured rate; "Levels: Fixed" holds what settled fields agree on, never the start of a
+    stream (`dev/cvbs_decoder_realtime_sync_rules.md`, rules 10 and 11).
+  - A kept playback slot's saved file never vetoes a drop (`dev/playback_drag_drop_audio.md`).
+  - Windows: `common/utf8_argv.c` frees argv by index at exit; never replace or move an entry
+    (`dev/dev_notes_README.md`).
+  - The Magewell files (`third_party/mwadc`, `gui_mwadc*`, `gui_ui_mwadc*`) are upstream's: never
+    edit them here. win0 builds without the DLL, Linux gets the simulator only.
+  - `--simulate-device <kind>` runs a device's real backend on synthetic samples (`cxadc`,
+    `cxadc-clockgen`, `magewell`, ...): use it for UI checks without hardware.
 - Upstream v1.2.9 HARD rules (`dev/output_stdio_buffer_and_rf_rate_provisions.md`, 2026-12-04;
   read it before touching ANY capture, record, output, resampler or worker rate/buffer path):
   - FLAC output queue (`flac_writer_config_t.async_output_bytes`): a writer thread of its own

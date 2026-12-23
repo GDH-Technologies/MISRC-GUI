@@ -34,10 +34,19 @@ static int s_launch_span = HP_SPAN_DEFAULT;
 // Launch flag
 //-----------------------------------------------------------------------------
 
+// hifi34_format from a --hifi value; -1 when unknown.
+static int hp_format_arg(const char *v) {
+    static const char *names[] = {"auto", "pal", "ntsc", "beta", "8mm-pal", "8mm-ntsc"};
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++)
+        if (strcmp(v, names[i]) == 0) return i;
+    return -1;
+}
+
 bool gui_hifi_panel_apply_launch_arg(const char *arg, int *source, int *format, int *enabled) {
     static const char *usage = "--hifi: expected key=value[,...] with "
-                               "decode=off|auto|pal|ntsc|beta (the Decoder button), src=auto|a|b, "
-                               "fmt=auto|pal|ntsc|beta, span=10|20|50|100|250|500|1000|2000 (ms)";
+                               "decode=off|auto|pal|ntsc|beta|8mm-pal|8mm-ntsc (the Decoder button), "
+                               "src=auto|a|b, fmt=auto|pal|ntsc|beta|8mm-pal|8mm-ntsc, "
+                               "span=10|20|50|100|250|500|1000|2000 (ms)";
     if (source) *source = -1;
     if (format) *format = -1;
     if (enabled) *enabled = -1;
@@ -58,14 +67,12 @@ bool gui_hifi_panel_apply_launch_arg(const char *arg, int *source, int *format, 
             int s = strcmp(v, "auto") == 0 ? 0 : strcmp(v, "a") == 0 ? 1 : strcmp(v, "b") == 0 ? 2 : -1;
             if (s >= 0) { if (source) *source = s; ok = true; }
         } else if (strcmp(k, "fmt") == 0) {
-            int f = strcmp(v, "auto") == 0 ? 0 : strcmp(v, "pal") == 0 ? 1 :
-                    strcmp(v, "ntsc") == 0 ? 2 : strcmp(v, "beta") == 0 ? 3 : -1;
+            int f = hp_format_arg(v);
             if (f >= 0) { if (format) *format = f; ok = true; }
         } else if (strcmp(k, "decode") == 0) {
             if (strcmp(v, "off") == 0) { if (enabled) *enabled = 0; ok = true; }
             else {
-                int f = strcmp(v, "auto") == 0 ? 0 : strcmp(v, "pal") == 0 ? 1 :
-                        strcmp(v, "ntsc") == 0 ? 2 : strcmp(v, "beta") == 0 ? 3 : -1;
+                int f = hp_format_arg(v);
                 if (f >= 0) { if (format) *format = f; if (enabled) *enabled = 1; ok = true; }
             }
         } else if (strcmp(k, "span") == 0) {
@@ -111,15 +118,22 @@ static void hp_clear(void *state) { (void)state; }
 //-----------------------------------------------------------------------------
 
 static void hp_button_label(const hifi_panel_t *s, const gui_app_t *app, const gui_hifi34_status_t *st,
-                            int b, char *out, size_t n) {
+                            int channel, int b, char *out, size_t n) {
     switch (b) {
         case HP_BTN_SOURCE:
-            if (app->settings.hifi34_source == 0 && st->running)
-                snprintf(out, n, "Source: Auto (%c)", st->channel ? 'B' : 'A');
-            else
+            if (app->settings.hifi34_source == 0 && st->running) {
+                // Auto: the CH3/4 monitor follows the better-scoring decode;
+                // show which one that currently is ('-' while none is). It is
+                // the pick itself, not "this channel unless monitored": with
+                // CH3/4 not being listened to, a lone decode on A read "(B)".
+                const char pick = st->monitor_source == 0 ? 'A' : st->monitor_source == 1 ? 'B' : '-';
+                (void)channel;
+                snprintf(out, n, "Source: Auto (%c)", pick);
+            } else {
                 snprintf(out, n, "Source: %s", gui_hifi34_source_name(app->settings.hifi34_source));
+            }
             break;
-        case HP_BTN_FORMAT:   // the Decoder: Off / Auto / VHS PAL / VHS NTSC / Beta
+        case HP_BTN_FORMAT:   // the Decoder: Off / Auto / VHS PAL / VHS NTSC / Beta / 8mm PAL / 8mm NTSC
             if (!app->settings.hifi34_enabled)
                 snprintf(out, n, "Decoder: Off");
             else if (app->settings.hifi34_format == 0 && st->running)
@@ -189,13 +203,15 @@ static void hp_draw_lane(const float *buf, size_t frames, int ch, Rectangle r, C
 }
 
 static void hp_render(void *state, gui_app_t *app, int channel, Rectangle bounds, Color color) {
-    (void)channel;
     (void)color;
     hifi_panel_t *s = state;
     if (!s || !app) return;
+    // Per-channel decode (harrypm 2026-12-12: "the decoder is not channel
+    // isolated"): this panel renders the RF channel it is opened on.
+    if (channel < 0 || channel > 1) channel = 0;
     DrawRectangleRec(bounds, COLOR_METER_BG);
     gui_hifi34_status_t st;
-    gui_hifi34_get_status(&st);
+    gui_hifi34_get_status_channel(channel, &st);
 
     gui_text_draw("Hi-Fi Audio", bounds.x + 8, bounds.y + 4, FONT_SIZE_OSC_LABEL, COLOR_TEXT);
     char line[160];
@@ -203,7 +219,7 @@ static void hp_render(void *state, gui_app_t *app, int channel, Rectangle bounds
     // Status line room: left of the button stack (widest label + margins).
     const float line_room = bounds.width - 16.0f - 150.0f;
     if (st.running) {
-        const char *where = st.owns_ch34 ? (st.monitored ? "  CH3/4 monitored" : "  on CH3/4") :
+        const char *where = st.owns_ch34 ? (st.monitored ? "  CH3/4 monitored" : "") :
                             st.real_ch34 ? "  (CH3/4 = device audio)" : "";
         // Longest form first; drop the trailing parts while it does not fit.
         for (int form = 0; form < 3; form++) {
@@ -235,6 +251,8 @@ static void hp_render(void *state, gui_app_t *app, int channel, Rectangle bounds
             sc[ch] = f == 1 ? st.score[ch][GUI_HIFI_FMT_VHS_PAL] :
                      f == 2 ? st.score[ch][GUI_HIFI_FMT_VHS_NTSC] :
                      f == 3 ? st.score[ch][GUI_HIFI_FMT_BETA_NTSC] :
+                     f == 4 ? st.score[ch][GUI_HIFI_FMT_8MM_PAL] :
+                     f == 5 ? st.score[ch][GUI_HIFI_FMT_8MM_NTSC] :
                      fmaxf(st.score[ch][GUI_HIFI_FMT_VHS_NTSC], st.score[ch][GUI_HIFI_FMT_VHS_PAL]);
         }
         snprintf(line, sizeof(line), "Searching for %s carriers  (A %.2f / B %.2f)",
@@ -250,7 +268,7 @@ static void hp_render(void *state, gui_app_t *app, int channel, Rectangle bounds
     const Vector2 mouse = gui_ui_get_mouse_position();
     for (int b = 0; b < HP_BTN_COUNT; b++) {
         char label[48];
-        hp_button_label(s, app, &st, b, label, sizeof(label));
+        hp_button_label(s, app, &st, channel, b, label, sizeof(label));
         const float tw = (float)gui_text_measure(label, FONT_SIZE_DROPDOWN_OPT);
         const float w = fmaxf(130.0f, tw + 16.0f);
         Rectangle r = { bounds.x + bounds.width - 8.0f - w, by, w, btn_h };
@@ -273,7 +291,7 @@ static void hp_render(void *state, gui_app_t *app, int channel, Rectangle bounds
     }
     if (plot.height < 40.0f || plot.width < 60.0f) return;
     const size_t want = (size_t)s_span_ms[s->span_idx] * HP_RATE / 1000u;
-    const size_t frames = st.running ? gui_hifi34_copy_recent(s->buf, want) : 0;
+    const size_t frames = st.running ? gui_hifi34_copy_recent_channel(channel, s->buf, want) : 0;
     const float lane_gap = 6.0f, lane_h = (plot.height - lane_gap) * 0.5f;
     hp_draw_lane(s->buf, frames, 0, (Rectangle){ plot.x, plot.y, plot.width, lane_h },
                  (Color){ 90, 200, 255, 255 }, "L");
@@ -296,11 +314,11 @@ static bool hp_click(void *state, gui_app_t *app, int channel, Vector2 click, Re
             app->settings.hifi34_source = (app->settings.hifi34_source + 1) % 3;
             gui_settings_save(&app->settings);
         } else if (b == HP_BTN_FORMAT) {
-            // Off -> Auto -> VHS PAL -> VHS NTSC -> Beta -> Off
+            // Off -> Auto -> VHS PAL -> VHS NTSC -> Beta -> 8mm PAL -> 8mm NTSC -> Off
             if (!app->settings.hifi34_enabled) {
                 app->settings.hifi34_enabled = true;
                 app->settings.hifi34_format = 0;
-            } else if (app->settings.hifi34_format >= 3) {
+            } else if (app->settings.hifi34_format >= 5) {
                 app->settings.hifi34_enabled = false;
             } else {
                 app->settings.hifi34_format++;

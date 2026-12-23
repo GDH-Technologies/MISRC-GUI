@@ -89,6 +89,14 @@ typedef enum {
 
 // Video level mode controls whether black/white/sync levels keep adapting
 // each field (AUTO) or are held fixed after lock (FIXED).
+// "After lock" is literal: Fixed shows the adapting levels until
+// CVBS_FIXED_FIELDS whole fields in a row have measured the same reference
+// with the line timing and the decoder's own levels settled, takes its levels
+// from the last of them, and holds them from then on (through a signal loss
+// too). If no such run comes within CVBS_FIXED_MAX_WAIT whole fields, it
+// holds what Auto shows then. Switching to Fixed while a picture is up holds
+// what is on screen. The rule and what it was measured against: "LEVELS:
+// FIXED LATCHES AFTER LOCK" in gui_cvbs.c.
 typedef enum {
     CVBS_LEVEL_MODE_AUTO  = 0,
     CVBS_LEVEL_MODE_FIXED = 1,
@@ -303,6 +311,17 @@ typedef struct {
 // Histogram-based level detection buffer size
 #define CVBS_LEVEL_SAMPLE_BUFFER_SIZE  16384  // ~0.4ms of samples at 40 MSPS
 
+// Levels: Fixed waiting to latch: what the last whole, settled fields measured
+// (the back porch level on the direct path, the mean sync span on the 50 ohm
+// receiver) and how many whole fields have gone by. One rule for both latches:
+// cvbs_fixed_wait_field in gui_cvbs.c.
+#define CVBS_FIXED_FIELDS 3
+typedef struct {
+    double ref[CVBS_FIXED_FIELDS - 1]; // The fields before this one, oldest first
+    int count;                     // How many of them are there (consecutive)
+    int waited;                    // Whole fields seen since the wait began
+} cvbs_fixed_wait_t;
+
 // Adaptive threshold state (histogram-based)
 typedef struct {
     int16_t sync_tip;              // Estimated sync tip level (lowest ~5%)
@@ -314,9 +333,17 @@ typedef struct {
     // porch is flat, chroma-free and ramp-free, so its mean is the most
     // robust blanking estimate on colour signals (the histogram's
     // second-lowest peak runs below true blank on saturated chroma).
-    // Gated on PLL lock so misaligned acquisition lines never pollute it.
+    // Gated on PLL lock, which keeps acquisition lines out of it. The first
+    // fields after lock can still read high: the line period is converging
+    // and the window sits a few samples late (porch_settled_lines).
     int64_t porch_sum;             // Per-field porch sample sum
     int porch_count;               // Per-field porch sample count
+    int porch_lines;               // Per-field count of the lines behind porch_sum (lines
+                                   // decoded under PLL lock): tells a whole locked field
+                                   // from a partial one for the Levels: Fixed latch
+    int porch_settled_lines;       // Those of them whose porch window was where it belongs
+                                   // (line start within the window's trim of the sync)
+    cvbs_fixed_wait_t fixed_wait;  // Levels: Fixed waiting to latch (commit_adaptive_levels)
     int64_t porch_sum_clean;       // Same, lines within ~4 IRE of the committed
     int porch_count_clean;         // blanking (excludes a post-VBI baseline sag)
     int16_t porch_level;           // Committed porch estimate (EMA-smoothed)
@@ -364,6 +391,7 @@ typedef struct cvbs_decoder {
     cvbs_level_mode_t level_mode;       // Auto-adaptive vs fixed video levels
     cvbs_sync_mode_t sync_mode;         // Auto-adaptive vs fixed H/V sync behavior
     bool fixed_levels_valid;            // Fixed mode has latched levels from signal
+                                        // (false in Fixed = not locked yet: adapting levels shown)
     int16_t fixed_black_level;          // Latched black level used in fixed mode
     int16_t fixed_white_level;          // Latched white level used in fixed mode
     bool fixed_sync_locked;             // FIXED mode has acquired lock and frozen line period
@@ -449,7 +477,19 @@ typedef struct cvbs_decoder {
     // Vector panel's own feed cost 1.1 ms of the 1.64 ms frame budget at
     // 40 MSPS with the picture pass it never displayed.
     bool pixels_wanted;
-    double prev_burst_phase;         // Previous line's burst phase (PAL V-switch)
+    // Display-thread load shedding (gui_cvbs_set_display_backlog). While
+    // the display FIFO backs up, whole frames (both fields) skip the pixel
+    // decode; the resampler, sync, PLL, VBI, levels and the vectorscope /
+    // WFM taps still see every sample, so the decode is never spliced. The
+    // first field decoded after a shed is held until its pair completes:
+    // every published picture stays a woven pair of adjacent fields.
+    // shed_allowed: set per call by the panel plugin (display thread only).
+    bool shed_allowed;
+    bool shed_frame;                // this frame's fields skip the pixel decode
+    bool shed_hold_publish;         // next decoded field waits for its pair
+    uint8_t shed_phase;             // frame counter for the 1-in-N picture pass
+    uint32_t frames_shed;           // frames without a picture pass (diagnostics)
+    double prev_burst_phase;       // Previous line's burst phase (PAL V-switch)
     int prev_burst_valid;           // Previous line had a usable burst
 
     // Optional composite vectorscope sink (Vectorscope panel only; NULL =
@@ -603,6 +643,26 @@ void gui_cvbs_process_buffer(cvbs_decoder_t *decoder,
                               const int16_t *buf, size_t count,
                               uint32_t sample_rate);
 
+// The Video panel's rate conversion in front of gui_cvbs_process_buffer,
+// for a decoder fed outside the panel (the network monitor), so it decodes
+// at the rates the panel does. By decoder->decoder_mode:
+//   CVBS         at the panel's rate just above 4x fsc (14.3 MSPS NTSC,
+//                17.9 MSPS PAL / SECAM), the rate trusted;
+//   Tape Decode  at its tape family's rate (20 MSPS VHS / Betamax / Video8,
+//                24 MSPS S-VHS / Hi8 / U-matic) when the capture is faster,
+//                the rate self-calibrated.
+// One converter per decoder, used on that decoder's thread only. Reset it
+// wherever the decoder is reset (a gap, a mode or settings change), so the
+// filter does not carry samples across the cut.
+typedef struct gui_cvbs_converter gui_cvbs_converter_t;
+gui_cvbs_converter_t *gui_cvbs_converter_create(void);
+void gui_cvbs_converter_destroy(gui_cvbs_converter_t *converter);
+void gui_cvbs_converter_reset(gui_cvbs_converter_t *converter);
+void gui_cvbs_process_converted(cvbs_decoder_t *decoder,
+                                gui_cvbs_converter_t *converter,
+                                const int16_t *buf, size_t count,
+                                uint32_t sample_rate);
+
 // Cumulative throughput profile (microseconds since process start): the
 // panel resampler, the per-sample process_buffer pass, the per-line pixel
 // decode inside it, and the number of decoded lines. Headless harness
@@ -646,6 +706,16 @@ void gui_cvbs_set_default_system(int system_select);
 // settings.video_system. Manual panel selections keep working between
 // generator changes; the next Gen change flips the panels again.
 void gui_video_follow_generator_system(gui_app_t *app, int system);
+// Test Gen decoders: channel 0 (CVBS) gets the CVBS decoder in the given
+// system (0 PAL .. 3 MESECAM, composite MESECAM = SECAM); channel 1 (tape FM
+// RF) gets RF Preview in that system with the family / preset of the Test
+// Gen tape format (0 VHS, 1 S-VHS, 2 Betamax, 3 Video8, 4 Hi8). only_rf:
+// change only panels already on RF Preview (not LaserDisc), for the Gen Fmt
+// button.
+// Returns the number of Video panels changed.
+int gui_video_testgen_rf(gui_app_t *app, int channel, int system, int gen_format, bool only_rf);
+// True when --video named a decoder (it then beats the Test Gen default).
+bool gui_video_launch_decoder_given(void);
 
 //-----------------------------------------------------------------------------
 // Status
@@ -688,6 +758,17 @@ void gui_cvbs_feed_set_system(gui_cvbs_feed_t *feed, int system_select);
 // Display frame sequence, bumped by panel_process_all once per frame: keys
 // the per-frame resample cache shared by the Video and Vector feeds.
 extern uint64_t g_cvbs_display_frame_seq;
+// Display thread, once per frame: frames queued in the display FIFO
+// (including the one about to be processed). Sets the load-shedding level
+// the Video panel decoders apply at their next frame start (see
+// cvbs_decoder_t.shed_frame). Returns the level (0 = full decode).
+int gui_cvbs_set_display_backlog(unsigned frames);
+int gui_cvbs_display_shed_level(void);   // the current level (diagnostics)
+uint64_t gui_cvbs_display_shed_frames(void);   // display frames processed at level > 0
+// Display thread: it discarded `samples` queued input samples per channel
+// in one cut (backlog bound). The Video panel feeds extend the cut to a
+// whole colour sequence so their decode stays phase-continuous.
+void gui_cvbs_note_display_cut(uint64_t samples);
 // false: the feed drives a vectorscope only (no picture decode, see
 // cvbs_decoder_t.pixels_wanted). Default true.
 void gui_cvbs_feed_set_pixels(gui_cvbs_feed_t *feed, bool wanted);
@@ -758,6 +839,9 @@ uint64_t gui_video_rf_step_ahead(int channel, uint64_t cue_sample, uint32_t rate
 // For gui_playback_set_rf_preview_query (any thread): an RF Preview panel
 // showed the channel in the last drawn frame.
 bool gui_video_rf_preview_shown(int channel);
+// Any thread (the simulated sources' backpressure): the largest input backlog
+// of the routed RF Preview workers in signal us, and their lost input blocks.
+void gui_video_rf_queue_status(uint64_t *queued_us, uint64_t *lost_blocks);
 // Continuous RF input from extraction; samples are copied into bounded workers.
 #include "../processing/gui_rf_preview_worker.h"
 void gui_video_reset_rtlsdr(gui_app_t *app);

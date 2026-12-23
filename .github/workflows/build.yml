@@ -131,14 +131,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # raylib_gl: the OpenGL version raylib is built for. It must match
+          # the GUI: misrc_tools/meson.build defines GRAPHICS_API_OPENGL_21 on
+          # Linux aarch64 (rlgl.h and the phosphor shader syntax), as
+          # build-deps-unix.sh and build-appimage-local.sh build raylib.
           - arch: x86_64
             runner: ubuntu-22.04
             linuxdeploy_arch: x86_64
             artifact_suffix: x86
+            raylib_gl: '3.3'
           - arch: arm64
             runner: ubuntu-22.04-arm
             linuxdeploy_arch: aarch64
             artifact_suffix: arm64
+            raylib_gl: '2.1'
     runs-on: ${{ matrix.runner }}
     # Run Linux video/codec packaging after baseline preflight; macOS guards
     # are independent and may queue on scarce macOS runners.
@@ -153,7 +159,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .deps/install
-          key: deps-linux-${{ matrix.arch }}-raylib5.5-libuvc-v0.0.7-flac1.5.0-${{ hashFiles('third_party/hsdaoh/**') }}
+          key: deps-linux-${{ matrix.arch }}-raylib5.5-gl${{ matrix.raylib_gl }}-libuvc-v0.0.7-flac1.5.0-${{ hashFiles('third_party/hsdaoh/**') }}
 
       - name: Resolve build version
         id: version
@@ -171,7 +177,10 @@ jobs:
         run: |
           set -eux
           sudo apt-get update
+          # appstream: appimagetool validates the AppImage's AppStream
+          # metadata with appstreamcli (and warns when the tool is missing).
           sudo apt-get install -y \
+            appstream \
             cmake \
             curl \
             git \
@@ -233,8 +242,11 @@ jobs:
           SRC_NAME="flac-${FLAC_VERSION}.tar.xz"
           FLAC_SRC_SHA256="f2c1c76592a82ffff8413ba3c4a1299b6c7ab06c734dee03fd88630485c2b920"
 
-          if curl -fsSL -o "/tmp/${PREBUILT_NAME}" "${CACHE_BASE}/${PREBUILT_NAME}" \
-             && curl -fsSL -o "/tmp/${PREBUILT_SHA_NAME}" "${CACHE_BASE}/${PREBUILT_SHA_NAME}"; then
+          # Retries: transient errors and refused connections only, so the
+          # 404 of a missing prebuilt (arm64 today) falls through at once.
+          # The source tarball below must arrive: any error is retried.
+          if curl -fsSL --retry 5 --retry-delay 5 --retry-connrefused -o "/tmp/${PREBUILT_NAME}" "${CACHE_BASE}/${PREBUILT_NAME}" \
+             && curl -fsSL --retry 5 --retry-delay 5 --retry-connrefused -o "/tmp/${PREBUILT_SHA_NAME}" "${CACHE_BASE}/${PREBUILT_SHA_NAME}"; then
             expected="$(awk '{print $1}' "/tmp/${PREBUILT_SHA_NAME}")"
             actual="$(sha256sum "/tmp/${PREBUILT_NAME}" | awk '{print $1}')"
             [[ "${actual}" == "${expected}" ]] || { echo "prebuilt libFLAC sha mismatch: expected ${expected} got ${actual}"; exit 1; }
@@ -246,7 +258,7 @@ jobs:
             echo "Using cached prebuilt libFLAC ${FLAC_VERSION} for ${FLAC_ARCH}"
           else
             echo "No prebuilt libFLAC for ${FLAC_ARCH}; building from cached source tarball."
-            curl -fsSL -o "/tmp/${SRC_NAME}" "${CACHE_BASE}/${SRC_NAME}"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "/tmp/${SRC_NAME}" "${CACHE_BASE}/${SRC_NAME}"
             echo "${FLAC_SRC_SHA256}  /tmp/${SRC_NAME}" | sha256sum -c -
             rm -rf .deps/flac-src .deps/flac
             mkdir -p .deps/flac-src
@@ -269,7 +281,7 @@ jobs:
 
           rm -rf .deps/hsdaoh
           cp -R third_party/hsdaoh .deps/hsdaoh
-          git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git .deps/raylib
+          bash scripts/ci-retry.sh git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git .deps/raylib
           # hsdaoh's CMakeLists uses pkg_check_modules(flac), so the vendored
           # flac.pc in DEPS_PREFIX must be on PKG_CONFIG_PATH now -- the apt
           # libflac-dev that used to provide a system flac.pc is no longer
@@ -300,6 +312,7 @@ jobs:
 
           cmake -S .deps/raylib -B .deps/raylib/build \
             -DCMAKE_BUILD_TYPE=Release \
+            -DOPENGL_VERSION="${{ matrix.raylib_gl }}" \
             -DBUILD_EXAMPLES=OFF \
             -DBUILD_GAMES=OFF \
             -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX"
@@ -350,6 +363,22 @@ jobs:
           grep -qi "Usage" /tmp/misrc_capture_help.txt
           grep -qi "Usage" /tmp/misrc_extract_help.txt
 
+      - name: Run regression test suite (loading/playback, watchdog, drop pipeline)
+        # 2026-12-12: CI built binaries but never ran the tests, so three
+        # regressions sat latent from 2026-11-17 (gui_capture_watchdog_test
+        # duplicate-symbol link break, the threading.h sysfs unregistered
+        # fclose abort in gui_rf_playback_start_test, and the stale-file drop
+        # veto) until a local `meson test` run found them all. Run the full
+        # suite in the SAME configured build that packages the artifact, so
+        # a red test blocks the packaging. x86_64 only: one arch covers the
+        # logic regressions; the arm64 leg still compiles and links it all.
+        # Timeout multiplier: CI runners are slower than the desktop the
+        # per-test budgets were measured on.
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -eux
+          meson test -C "$BUILD_DIR" --print-errorlogs --timeout-multiplier 2
+
       - name: Post-build CI guard tests (vendored deps + FX3 enabled)
         run: |
           set -eux
@@ -369,8 +398,20 @@ jobs:
           # AppRun and the desktop entry are real repo files (not inline heredocs:
           # nested EOF / $ inside YAML broke earlier workflows). AppRun installs a
           # launcher in ~/.local/share/applications only; it never writes ~/Desktop.
+          # Inside the AppImage the desktop entry and its AppStream metadata
+          # carry the AppStream id io.github.harrypm.misrc_gui: appimagetool
+          # looks for usr/share/metainfo/<desktop file name>.appdata.xml, and
+          # appstreamcli, which appimagetool runs and which stops the build when
+          # it fails, wants a reverse-DNS id. The launcher AppRun installs keeps
+          # the desktop id misrc_gui.desktop (TECHNICAL.md, window identity).
           install -m 0755 assets/appimage/AppRun AppDir/AppRun
-          install -m 0644 assets/appimage/misrc_gui.desktop AppDir/misrc_gui.desktop
+          install -m 0644 assets/appimage/misrc_gui.desktop AppDir/io.github.harrypm.misrc_gui.desktop
+          install -D -m 0644 assets/appimage/io.github.harrypm.misrc_gui.appdata.xml AppDir/usr/share/metainfo/io.github.harrypm.misrc_gui.appdata.xml
+          appstreamcli validate --no-net AppDir/usr/share/metainfo/io.github.harrypm.misrc_gui.appdata.xml
+          # udev rules for the MS2130/MS2131 sticks, as build-appimage-local.sh
+          # bundles them: AppRun installs them system-wide on the first GUI
+          # launch so libusb can open the devices without root.
+          install -D -m 0644 third_party/hsdaoh/71-hsdaoh.rules AppDir/usr/share/misrc/71-hsdaoh.rules
           ICON_SRC="assets/Icons/MISRC_Icon.png"
           test -f "$ICON_SRC"
           convert "$ICON_SRC" -resize 512x512\! AppDir/misrc.png
@@ -378,8 +419,8 @@ jobs:
           mkdir -p AppDir/usr/share/icons/hicolor/512x512/apps
           cp AppDir/misrc.png AppDir/usr/share/icons/hicolor/512x512/apps/misrc.png
 
-          curl -L -o linuxdeploy "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage"
-          curl -L -o linuxdeploy-plugin-appimage "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-${LINUXDEPLOY_ARCH}.AppImage"
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o linuxdeploy "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage"
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o linuxdeploy-plugin-appimage "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-${LINUXDEPLOY_ARCH}.AppImage"
           chmod +x linuxdeploy linuxdeploy-plugin-appimage
 
           # Fetch the AppImage runtime ourselves and hand it to appimagetool
@@ -394,7 +435,7 @@ jobs:
           ARCH="$LINUXDEPLOY_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy \
             --appdir AppDir \
             -e AppDir/usr/bin/misrc_gui \
-            -d AppDir/misrc_gui.desktop \
+            -d AppDir/io.github.harrypm.misrc_gui.desktop \
             -i AppDir/misrc.png \
             --output appimage
 
@@ -408,6 +449,11 @@ jobs:
             RTLSDR_CHECK="$PWD/scripts/verify-rtlsdr-build.sh"
             cd "$RTLSDR_CHECK_DIR"
             "$APPIMAGE_PATH" --appimage-extract usr/bin/misrc_gui
+            # The udev rules AppRun installs, and the AppStream metadata.
+            "$APPIMAGE_PATH" --appimage-extract usr/share/misrc/71-hsdaoh.rules
+            "$APPIMAGE_PATH" --appimage-extract usr/share/metainfo/io.github.harrypm.misrc_gui.appdata.xml
+            test -s squashfs-root/usr/share/misrc/71-hsdaoh.rules
+            test -s squashfs-root/usr/share/metainfo/io.github.harrypm.misrc_gui.appdata.xml
             GUI=squashfs-root/usr/bin/misrc_gui
             bash "$RTLSDR_CHECK" "$GUI"
             DYNAMIC="$(readelf -d "$GUI")"
@@ -623,6 +669,26 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             make
 
+      # A failed first attempt leaves its msys64 folder behind, and
+      # setup-msys2 will not install over it ("Trying to install MSYS2 to
+      # ...\msys64 but that already exists, cannot continue": Forgejo run #8,
+      # 2026-12-19, after pacman's mirrors stalled). Stop what still runs
+      # from it, remove it, and give the mirrors a moment.
+      - name: Clear the failed MSYS2 attempt
+        if: steps.setup_msys2_cached.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'msys64'
+          Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          for ($i = 1; (Test-Path -LiteralPath $root) -and $i -le 3; $i++) {
+            try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop }
+            catch { Write-Host "Removing $root, attempt ${i}: $($_.Exception.Message)"; Start-Sleep -Seconds 5 }
+          }
+          if (Test-Path -LiteralPath $root) { throw "The failed MSYS2 attempt at $root could not be removed" }
+          Start-Sleep -Seconds 30
+
       - name: Setup MSYS2 (retry no cache)
         if: steps.setup_msys2_cached.outcome == 'failure'
         uses: msys2/setup-msys2@v2
@@ -661,6 +727,52 @@ jobs:
           VERSION="$(misrc_tools/ci-resolve-version.sh)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Fetch prebuilt mwadc_ffi.dll (MISRC-ci-cache)
+        # The Magewell driver DLL is bundled inside MISRC.exe (meson
+        # -Dmwadc_dll). It comes prebuilt from the harrypm/MISRC-ci-cache release
+        # for this third_party/mwadc tree (mwadc-cache.yml publishes it), so
+        # this job needs no Rust toolchain or crates.io fetch. A tree with no
+        # published build yet falls back to building it here (slow; run
+        # mwadc-cache.yml after an mwadc sync).
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tree = (git rev-parse HEAD:third_party/mwadc).Trim()
+          $tag = "mwadc-ffi-$($tree.Substring(0, 12))"
+          $asset = "mwadc_ffi-windows-x86_64.dll"
+          $base = "https://github.com/harrypm/MISRC-ci-cache/releases/download/$tag"
+          New-Item -ItemType Directory -Force .mwadc | Out-Null
+          $dll = ".mwadc/mwadc_ffi.dll"
+          $fetched = $true
+          # A missing prebuilt is a 404 and falls back at once; a network
+          # failure or a server error is tried again (5 attempts, 10 s apart).
+          function Get-Download([string]$Uri, [string]$OutFile) {
+            for ($attempt = 1; ; $attempt++) {
+              try { Invoke-WebRequest $Uri -OutFile $OutFile; return }
+              catch {
+                $status = $_.Exception.Response.StatusCode.value__
+                if ($attempt -ge 5 -or ($status -ge 400 -and $status -lt 500 -and $status -ne 408 -and $status -ne 429)) { throw }
+                Write-Host "Download failed (attempt $attempt of 5, again in 10 s): $($_.Exception.Message)"
+                Start-Sleep -Seconds 10
+              }
+            }
+          }
+          try {
+            Get-Download "$base/$asset" $dll
+            Get-Download "$base/$asset.sha256" "$dll.sha256"
+          } catch {
+            $fetched = $false
+            Write-Host "::warning::No prebuilt $asset in MISRC-ci-cache release $tag; building it with cargo. Run the 'Rebuild mwadc_ffi.dll CI cache' workflow to publish it."
+          }
+          if ($fetched) {
+            $expected = ((Get-Content "$dll.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+            $actual = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLower()
+            if ($expected -ne $actual) { throw "mwadc_ffi.dll sha256 mismatch: expected $expected, got $actual" }
+            Write-Host "Using prebuilt $asset from $tag ($((Get-Item $dll).Length) bytes)"
+          } else {
+            & scripts/build-mwadc-ffi.ps1 -Arch x86_64 -Out $dll
+          }
+
       - name: Build and package EXE
         shell: msys2 {0}
         env:
@@ -678,7 +790,7 @@ jobs:
           # Cache hit guard: skip libuvc/hsdaoh/raylib rebuild if .deps/install
           # was restored from actions/cache (key includes hashFiles(hsdaoh/**)).
           if [[ ! -f "$DEPS_PREFIX/lib/pkgconfig/hsdaoh.pc" ]]; then
-          git clone --depth 1 --branch v0.0.7 https://github.com/libuvc/libuvc.git .deps/libuvc
+          bash scripts/ci-retry.sh git clone --depth 1 --branch v0.0.7 https://github.com/libuvc/libuvc.git .deps/libuvc
           sed -i 's/^if (MSVC OR MINGW)$/if (MSVC)/' .deps/libuvc/cmake/FindLibUSB.cmake
           cmake -S .deps/libuvc -B .deps/libuvc/build -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -694,7 +806,7 @@ jobs:
 
           rm -rf .deps/hsdaoh
           cp -R third_party/hsdaoh .deps/hsdaoh
-          git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git .deps/raylib
+          bash scripts/ci-retry.sh git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git .deps/raylib
           cmake -S .deps/hsdaoh -B .deps/hsdaoh/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=OFF \
@@ -742,9 +854,14 @@ jobs:
           DEPS_PREFIX="$DEPS_PREFIX" bash scripts/build-rtlsdr.sh
           pkg-config --modversion fftw3f
           pkg-config --modversion libavcodec libavutil libswscale
-          meson setup "$BUILD_DIR" misrc_tools --buildtype release -Dmodern_monitor_codecs=enabled -Drtlsdr=enabled -Dwindows_flac_affinity=enabled
-          meson compile -C "$BUILD_DIR" misrc_capture misrc_extract misrc_gui flac_writer_affinity_test
-          meson test -C "$BUILD_DIR" --no-rebuild --print-errorlogs flac_writer_affinity
+          meson setup "$BUILD_DIR" misrc_tools --buildtype release -Dmodern_monitor_codecs=enabled -Drtlsdr=enabled -Dwindows_flac_affinity=enabled -Dmwadc_dll="$(cygpath -m "$PWD/.mwadc/mwadc_ffi.dll")"
+          meson compile -C "$BUILD_DIR" misrc_capture misrc_extract misrc_gui flac_writer_affinity_test gui_debug_test gui_cut_markers_test
+          # gui_debug + debug_cli: the debug log file (--debug-log) takes a
+          # Windows-only path through the C runtime, which only runs here.
+          # gui_cut_markers: the copied FLAC-Chop command has a Windows-only
+          # half (finding flac-chop.exe, 8.3 paths, cmd / PowerShell quoting)
+          # that no other runner executes.
+          meson test -C "$BUILD_DIR" --no-rebuild --print-errorlogs flac_writer_affinity gui_debug debug_cli gui_cut_markers
 
           mkdir -p dist
           cp "$BUILD_DIR/misrc_gui.exe" dist/MISRC.exe
@@ -768,7 +885,16 @@ jobs:
           }
 
           assert_no_nonsystem_dlls "dist/MISRC.exe"
-          ./dist/MISRC.exe --smoke-test
+          # Bundled Magewell driver: exports the C API, and links no VC++
+          # runtime DLL (static CRT; it is loaded from MISRC.exe's extract dir).
+          objdump -p .mwadc/mwadc_ffi.dll > mwadc_ffi.objdump.txt
+          grep -q 'mwadc_api_version' mwadc_ffi.objdump.txt
+          if grep -Eiq 'DLL Name: (VCRUNTIME|MSVCP)' mwadc_ffi.objdump.txt; then
+            echo "mwadc_ffi.dll needs the VC++ runtime (build without +crt-static?)" >&2
+            exit 1
+          fi
+          # The smoke test extracts and loads the bundled DLL and checks its API.
+          MISRC_SMOKE_REQUIRE_MWADC=1 ./dist/MISRC.exe --smoke-test
           set +e
           "$BUILD_DIR/misrc_capture.exe" -h > capture_help.txt 2>&1
           RC_CAPTURE=$?
@@ -863,6 +989,22 @@ jobs:
             mingw-w64-clang-aarch64-pkgconf
             make
 
+      # Same as the x86_64 job: clear the failed attempt's msys64 first.
+      - name: Clear the failed MSYS2 attempt
+        if: steps.setup_msys2_cached.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'msys64'
+          Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          for ($i = 1; (Test-Path -LiteralPath $root) -and $i -le 3; $i++) {
+            try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop }
+            catch { Write-Host "Removing $root, attempt ${i}: $($_.Exception.Message)"; Start-Sleep -Seconds 5 }
+          }
+          if (Test-Path -LiteralPath $root) { throw "The failed MSYS2 attempt at $root could not be removed" }
+          Start-Sleep -Seconds 30
+
       - name: Setup MSYS2 (retry no cache)
         if: steps.setup_msys2_cached.outcome == 'failure'
         uses: msys2/setup-msys2@v2
@@ -902,6 +1044,52 @@ jobs:
           VERSION="$(misrc_tools/ci-resolve-version.sh)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Fetch prebuilt mwadc_ffi.dll (MISRC-ci-cache)
+        # The Magewell driver DLL is bundled inside MISRC.exe (meson
+        # -Dmwadc_dll). It comes prebuilt from the harrypm/MISRC-ci-cache release
+        # for this third_party/mwadc tree (mwadc-cache.yml publishes it), so
+        # this job needs no Rust toolchain or crates.io fetch. A tree with no
+        # published build yet falls back to building it here (slow; run
+        # mwadc-cache.yml after an mwadc sync).
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tree = (git rev-parse HEAD:third_party/mwadc).Trim()
+          $tag = "mwadc-ffi-$($tree.Substring(0, 12))"
+          $asset = "mwadc_ffi-windows-arm64.dll"
+          $base = "https://github.com/harrypm/MISRC-ci-cache/releases/download/$tag"
+          New-Item -ItemType Directory -Force .mwadc | Out-Null
+          $dll = ".mwadc/mwadc_ffi.dll"
+          $fetched = $true
+          # A missing prebuilt is a 404 and falls back at once; a network
+          # failure or a server error is tried again (5 attempts, 10 s apart).
+          function Get-Download([string]$Uri, [string]$OutFile) {
+            for ($attempt = 1; ; $attempt++) {
+              try { Invoke-WebRequest $Uri -OutFile $OutFile; return }
+              catch {
+                $status = $_.Exception.Response.StatusCode.value__
+                if ($attempt -ge 5 -or ($status -ge 400 -and $status -lt 500 -and $status -ne 408 -and $status -ne 429)) { throw }
+                Write-Host "Download failed (attempt $attempt of 5, again in 10 s): $($_.Exception.Message)"
+                Start-Sleep -Seconds 10
+              }
+            }
+          }
+          try {
+            Get-Download "$base/$asset" $dll
+            Get-Download "$base/$asset.sha256" "$dll.sha256"
+          } catch {
+            $fetched = $false
+            Write-Host "::warning::No prebuilt $asset in MISRC-ci-cache release $tag; building it with cargo. Run the 'Rebuild mwadc_ffi.dll CI cache' workflow to publish it."
+          }
+          if ($fetched) {
+            $expected = ((Get-Content "$dll.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+            $actual = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLower()
+            if ($expected -ne $actual) { throw "mwadc_ffi.dll sha256 mismatch: expected $expected, got $actual" }
+            Write-Host "Using prebuilt $asset from $tag ($((Get-Item $dll).Length) bytes)"
+          } else {
+            & scripts/build-mwadc-ffi.ps1 -Arch arm64 -Out $dll
+          }
+
       - name: Build and package EXE (ARM64)
         shell: msys2 {0}
         env:
@@ -919,7 +1107,7 @@ jobs:
           # Cache hit guard: skip libuvc/hsdaoh/raylib rebuild if .deps/install
           # was restored from actions/cache (key includes hashFiles(hsdaoh/**)).
           if [[ ! -f "$DEPS_PREFIX/lib/pkgconfig/hsdaoh.pc" ]]; then
-          git clone --depth 1 --branch v0.0.7 https://github.com/libuvc/libuvc.git .deps/libuvc
+          bash scripts/ci-retry.sh git clone --depth 1 --branch v0.0.7 https://github.com/libuvc/libuvc.git .deps/libuvc
           sed -i 's/^if (MSVC OR MINGW)$/if (MSVC)/' .deps/libuvc/cmake/FindLibUSB.cmake
           cmake -S .deps/libuvc -B .deps/libuvc/build -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -935,7 +1123,7 @@ jobs:
 
           rm -rf .deps/hsdaoh
           cp -R third_party/hsdaoh .deps/hsdaoh
-          git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git .deps/raylib
+          bash scripts/ci-retry.sh git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git .deps/raylib
           cmake -S .deps/hsdaoh -B .deps/hsdaoh/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=OFF \
@@ -983,9 +1171,14 @@ jobs:
           DEPS_PREFIX="$DEPS_PREFIX" bash scripts/build-rtlsdr.sh
           pkg-config --modversion fftw3f
           pkg-config --modversion libavcodec libavutil libswscale
-          meson setup "$BUILD_DIR" misrc_tools --buildtype release -Dmodern_monitor_codecs=enabled -Drtlsdr=enabled -Dwindows_flac_affinity=enabled
-          meson compile -C "$BUILD_DIR" misrc_capture misrc_extract misrc_gui flac_writer_affinity_test
-          meson test -C "$BUILD_DIR" --no-rebuild --print-errorlogs flac_writer_affinity
+          meson setup "$BUILD_DIR" misrc_tools --buildtype release -Dmodern_monitor_codecs=enabled -Drtlsdr=enabled -Dwindows_flac_affinity=enabled -Dmwadc_dll="$(cygpath -m "$PWD/.mwadc/mwadc_ffi.dll")"
+          meson compile -C "$BUILD_DIR" misrc_capture misrc_extract misrc_gui flac_writer_affinity_test gui_debug_test gui_cut_markers_test
+          # gui_debug + debug_cli: the debug log file (--debug-log) takes a
+          # Windows-only path through the C runtime, which only runs here.
+          # gui_cut_markers: the copied FLAC-Chop command has a Windows-only
+          # half (finding flac-chop.exe, 8.3 paths, cmd / PowerShell quoting)
+          # that no other runner executes.
+          meson test -C "$BUILD_DIR" --no-rebuild --print-errorlogs flac_writer_affinity gui_debug debug_cli gui_cut_markers
 
           mkdir -p dist
           cp "$BUILD_DIR/misrc_gui.exe" dist/MISRC.exe
@@ -1010,6 +1203,14 @@ jobs:
           }
 
           assert_no_nonsystem_dlls "dist/MISRC.exe"
+          # Bundled Magewell driver: exports the C API, and links no VC++
+          # runtime DLL (static CRT; it is loaded from MISRC.exe's extract dir).
+          objdump -p .mwadc/mwadc_ffi.dll > mwadc_ffi.objdump.txt
+          grep -q 'mwadc_api_version' mwadc_ffi.objdump.txt
+          if grep -Eiq 'DLL Name: (VCRUNTIME|MSVCP)' mwadc_ffi.objdump.txt; then
+            echo "mwadc_ffi.dll needs the VC++ runtime (build without +crt-static?)" >&2
+            exit 1
+          fi
           # Windows ARM64 binaries cannot be executed on windows-2022 x64 runners.
           # Post-build CI guard tests still run (binary introspection only, no exec):
           # assert no stale hsdaoh DLL dependency (static link expected) + FX3 symbols.
@@ -1066,7 +1267,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .deps/install
-          key: deps-macos-${{ matrix.arch }}-raylib5.5-libuvc-v0.0.7-${{ hashFiles('third_party/hsdaoh/**') }}
+          key: deps-macos-${{ matrix.arch }}-raylib5.5-libuvc-v0.0.9-${{ hashFiles('third_party/hsdaoh/**') }}
 
       - name: Resolve build version
         id: version
@@ -1099,17 +1300,97 @@ jobs:
             /usr/local/Homebrew/Library/Taps/hashicorp/homebrew-tap; do
             rm -rf "$tap_dir"
           done
-          for formula in cmake fftw flac libusb libuvc meson nasm ninja pkgconf libsoxr opus; do
+          # 2026-12-14 (macos-15-intel): the image no longer ships meson, and
+          # `brew install meson` pulled brew's python@3.15. Homebrew has no
+          # Intel bottles any more, so that built python@3.15 + openssl@4 from
+          # source (~20 min), and its link step then failed on python.org's
+          # /usr/local/bin/idle3.15 already in the image ("The `brew link` step
+          # did not complete successfully"). meson is pure Python: install it
+          # from PyPI into a venv on the image's python3 instead, so no brew
+          # python is pulled in at all.
+          if ! command -v meson >/dev/null 2>&1; then
+            python3 -m venv "$RUNNER_TEMP/meson-venv"
+            "$RUNNER_TEMP/meson-venv/bin/python" -m pip install --quiet --disable-pip-version-check 'meson>=1.4'
+            echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
+            "$RUNNER_TEMP/meson-venv/bin/meson" --version
+          fi
+          # Fallback if another formula still pulls a brew python@3.x whose
+          # link clashes with the image's python.org files: relink brew's
+          # python@3.x kegs over them and retry once, with only the formulas
+          # still missing (brew warns about each one already installed).
+          relink_python_and_retry() {
+            for keg in $(brew list --formula | grep '^python@3\.'); do
+              brew link --overwrite "$keg" || true
+            done
+            retry_formulas=()
+            for formula in "$@"; do
+              brew list --versions "$formula" >/dev/null 2>&1 || retry_formulas+=("$formula")
+            done
+            if (( ${#retry_formulas[@]} > 0 )); then
+              brew install "${retry_formulas[@]}"
+            fi
+          }
+          # Every missing formula goes into one brew install: on Intel each
+          # brew install prints Homebrew's "Tier 3 configuration" notice, and
+          # GitHub shows every one as a warning annotation (five on 2026-12-19,
+          # one per formula). openh264 has no Intel bottle, but it builds with
+          # make in under 20 s and its one build dependency, nasm, has one.
+          missing=()
+          for formula in cmake flac libusb nasm ninja pkgconf libsoxr opus openh264; do
             if ! brew list --versions "$formula" >/dev/null 2>&1; then
-              brew install "$formula"
+              missing+=("$formula")
             fi
           done
-          if ! brew list --versions openh264 >/dev/null 2>&1; then
-            brew install openh264
+          # Apple Silicon only. Intel builds these itself, static: FFmpeg and
+          # FFTW in the next steps, libuvc in the build step. Homebrew has no
+          # Intel bottles for ffmpeg's dependency tree, fftw's libomp or libuvc,
+          # and a formula built from source first upgrades every outdated build
+          # dependency from source as well, cmake included: a cold Intel job
+          # spent 73-94 min on ffmpeg and 25 min on fftw (libomp, and cmake
+          # 4.4.3 -> 4.5.1) in 2026-12. Do not add another Intel formula that
+          # lacks an Intel bottle, here or in the list above.
+          if [[ "${{ matrix.arch }}" != x86_64 ]]; then
+            for formula in fftw libuvc ffmpeg; do
+              if ! brew list --versions "$formula" >/dev/null 2>&1; then
+                missing+=("$formula")
+              fi
+            done
           fi
-          if ! brew list --versions ffmpeg >/dev/null 2>&1; then
-            brew install ffmpeg
+          # The count test comes first: macOS /bin/bash is 3.2, where "${missing[@]}"
+          # of an empty array fails under set -u.
+          if (( ${#missing[@]} > 0 )); then
+            brew install "${missing[@]}" || relink_python_and_retry "${missing[@]}"
           fi
+
+      - name: Cache minimal FFmpeg (Intel)
+        if: matrix.arch == 'x86_64'
+        uses: actions/cache@v6
+        with:
+          path: .deps/ffmpeg-macos-x86_64
+          key: ffmpeg-minimal-macos-x86_64-${{ hashFiles('scripts/build-monitor-ffmpeg-minimal.sh') }}
+
+      - name: Build minimal FFmpeg (Intel)
+        # AV1 / VP9 / HEVC / DTS decoders, VideoToolbox (HEVC encode, HEVC /
+        # VP9 decode) and libdav1d, static. A cache hit returns at once.
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -eux
+          JOBS="$(sysctl -n hw.ncpu)" bash scripts/build-monitor-ffmpeg-minimal.sh macos
+
+      - name: Cache static FFTW (Intel)
+        if: matrix.arch == 'x86_64'
+        uses: actions/cache@v6
+        with:
+          path: .deps/fftw-macos-x86_64
+          key: fftw-static-macos-x86_64-${{ hashFiles('scripts/build-fftw-static.sh') }}
+
+      - name: Build static FFTW (Intel)
+        # Single precision, static: Homebrew's fftw needs libomp, which has no
+        # Intel bottle. A cache hit returns at once.
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -eux
+          JOBS="$(sysctl -n hw.ncpu)" bash scripts/build-fftw-static.sh
 
       - name: Build and stage architecture app bundle
         env:
@@ -1127,12 +1408,32 @@ jobs:
           export LDFLAGS="-arch ${MACOS_ARCH} ${LDFLAGS:-}"
           mkdir -p .deps
 
+          export PKG_CONFIG_PATH="$DEPS_PREFIX/lib/pkgconfig:$DEPS_PREFIX/lib64/pkgconfig:${PKG_CONFIG_PATH:-}"
+          # Intel: libuvc at Homebrew's tag, static, before hsdaoh, whose dylib
+          # links it through pkg-config (so libuvc ends up inside it). No JPEG,
+          # like Homebrew's. A deps cache without it rebuilds hsdaoh as well.
+          if [[ "$MACOS_ARCH" == x86_64 && ! -f "$DEPS_PREFIX/lib/pkgconfig/libuvc.pc" ]]; then
+            rm -rf .deps/libuvc
+            bash scripts/ci-retry.sh git clone --depth 1 --branch v0.0.9 https://github.com/libuvc/libuvc.git .deps/libuvc
+            cmake -S .deps/libuvc -B .deps/libuvc/build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES="${MACOS_ARCH}" \
+              -DCMAKE_BUILD_TARGET=Static \
+              -DBUILD_EXAMPLE=OFF \
+              -DBUILD_TEST=OFF \
+              -DDISABLE_JPEG=ON \
+              -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX"
+            cmake --build .deps/libuvc/build --parallel
+            cmake --install .deps/libuvc/build
+            rm -f "$DEPS_PREFIX/lib/pkgconfig/hsdaoh.pc"
+          fi
+
           # Cache hit guard: skip hsdaoh/raylib rebuild if .deps/install was
           # restored from actions/cache (key includes hashFiles(hsdaoh/**)).
           if [[ ! -f "$DEPS_PREFIX/lib/pkgconfig/hsdaoh.pc" ]]; then
-          rm -rf .deps/hsdaoh
+          rm -rf .deps/hsdaoh .deps/raylib
           cp -R third_party/hsdaoh .deps/hsdaoh
-          git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git .deps/raylib
+          bash scripts/ci-retry.sh git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git .deps/raylib
           cmake -S .deps/hsdaoh -B .deps/hsdaoh/build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="-I${FLAC_PREFIX}/include -I${BREW_PREFIX}/include" \
@@ -1161,17 +1462,62 @@ jobs:
 
           export PKG_CONFIG_PATH="$DEPS_PREFIX/lib/pkgconfig:$DEPS_PREFIX/lib64/pkgconfig:${PKG_CONFIG_PATH:-}"
           export CMAKE_PREFIX_PATH="$DEPS_PREFIX:${CMAKE_PREFIX_PATH:-}"
+          # Intel: the minimal static FFmpeg (scripts/build-monitor-ffmpeg-minimal.sh
+          # macos) and static FFTW (scripts/build-fftw-static.sh), found before
+          # a Homebrew ffmpeg or fftw. Apple Silicon: Homebrew's.
+          FFMPEG_STATIC=false
+          if [[ "$MACOS_ARCH" == x86_64 ]]; then
+            FFMPEG_STATIC=true
+            export PKG_CONFIG_PATH="$PWD/.deps/ffmpeg-macos-x86_64/lib/pkgconfig:$PWD/.deps/fftw-macos-x86_64/lib/pkgconfig:$PKG_CONFIG_PATH"
+          fi
           DEPS_PREFIX="$DEPS_PREFIX" bash scripts/build-rtlsdr.sh "-DCMAKE_OSX_ARCHITECTURES=$MACOS_ARCH"
           pkg-config --modversion fftw3f
           # The standalone .app must contain modern codecs; never silently
           # publish an OpenH264-only build on either macOS architecture.
           pkg-config --modversion libavcodec libavutil libswscale
-          meson setup "$BUILD_DIR" misrc_tools --buildtype release -Dmodern_monitor_codecs=enabled -Drtlsdr=enabled
+          meson setup "$BUILD_DIR" misrc_tools --buildtype release -Dmodern_monitor_codecs=enabled -Drtlsdr=enabled -Dffmpeg_static=$FFMPEG_STATIC
           meson compile -C "$BUILD_DIR" misrc_capture misrc_extract misrc_gui
-          otool -L "$BUILD_DIR/misrc_gui" | grep -q libavcodec
-          otool -L "$BUILD_DIR/misrc_gui" | grep -q libswscale
+          if [[ "$FFMPEG_STATIC" == true ]]; then
+            # Linked in: no FFmpeg or FFTW dylib, and their entry points in the binary.
+            if otool -L "$BUILD_DIR/misrc_gui" | grep -E 'libav|libsw|libfftw'; then
+              echo "The Intel GUI must link the minimal FFmpeg and FFTW statically" >&2
+              exit 1
+            fi
+            # The symbol list goes to a file: set -x prints a variable
+            # assignment with its value, some 30 000 lines here.
+            nm -U "$BUILD_DIR/misrc_gui" > "$BUILD_DIR/misrc_gui.symbols"
+            grep -q ' _avcodec_send_packet$' "$BUILD_DIR/misrc_gui.symbols"
+            grep -q ' _sws_scale$' "$BUILD_DIR/misrc_gui.symbols"
+            grep -q ' _fftwf_execute$' "$BUILD_DIR/misrc_gui.symbols"
+            # Its headers too, ahead of a Homebrew ffmpeg's (CPPFLAGS above
+            # puts Homebrew's include directory on every compile). Traced
+            # quietly: each line would print the whole compile command.
+            { set +x; } 2>/dev/null
+            FF_CMD="$(grep '"command":.*gui_monitor_video_ffmpeg\.c' "$BUILD_DIR/compile_commands.json" | head -n 1)"
+            FF_OURS="${FF_CMD%%ffmpeg-macos-x86_64/include*}"
+            FF_BREW="${FF_CMD%%-I${BREW_PREFIX}/include*}"
+            if [[ "$FF_OURS" == "$FF_CMD" ]] || [[ "$FF_BREW" != "$FF_CMD" && ${#FF_OURS} -ge ${#FF_BREW} ]]; then
+              echo "gui_monitor_video_ffmpeg.c must see the minimal FFmpeg's headers ahead of Homebrew's: $FF_CMD" >&2
+              exit 1
+            fi
+            if [[ "$FF_BREW" == "$FF_CMD" ]]; then
+              echo "FFmpeg headers: the minimal build's (no Homebrew include directory on the command)"
+            else
+              echo "FFmpeg headers: the minimal build's at offset ${#FF_OURS}, ahead of Homebrew's include at ${#FF_BREW}"
+            fi
+            set -x
+          else
+            otool -L "$BUILD_DIR/misrc_gui" | grep -q libavcodec
+            otool -L "$BUILD_DIR/misrc_gui" | grep -q libswscale
+          fi
 
           "$BUILD_DIR/misrc_gui" --smoke-test
+          # Debug mode on macOS: the unit test, then the built binary with
+          # --debug and --debug-log <file> (test/debug_cli_test.py).
+          # gui_cut_markers: finding FLAC-Chop.app for the copied command
+          # is a macOS-only branch.
+          meson compile -C "$BUILD_DIR" gui_debug_test gui_cut_markers_test
+          meson test -C "$BUILD_DIR" --no-rebuild --print-errorlogs gui_debug debug_cli gui_cut_markers
           set +e
           "$BUILD_DIR/misrc_capture" -h > /tmp/macos_capture_help.txt 2>&1
           RC_CAPTURE=$?
@@ -1187,172 +1533,11 @@ jobs:
           # (macOS must use the vendored .deps/install hsdaoh via @rpath) + FX3 symbols.
           python3 misrc_tools/test/ci_guard_tests.py --post-build --gui-path "$BUILD_DIR/misrc_gui"
 
-          APP_ROOT="dist/MISRC.app/Contents"
-          FW_DIR="$APP_ROOT/Frameworks"
-          mkdir -p "$APP_ROOT/MacOS" "$APP_ROOT/Resources" "$FW_DIR"
-          ICON_SRC="assets/Icons/MISRC_Icon.png"
-          test -f "$ICON_SRC"
-          ICONSET_DIR="dist/MISRC.iconset"
-          mkdir -p "$ICONSET_DIR"
-          sips -z 16 16 "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16.png"
-          sips -z 32 32 "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16@2x.png"
-          sips -z 32 32 "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32.png"
-          sips -z 64 64 "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32@2x.png"
-          sips -z 128 128 "$ICON_SRC" --out "$ICONSET_DIR/icon_128x128.png"
-          sips -z 256 256 "$ICON_SRC" --out "$ICONSET_DIR/icon_128x128@2x.png"
-          sips -z 256 256 "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256.png"
-          sips -z 512 512 "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256@2x.png"
-          sips -z 512 512 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512.png"
-          sips -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512@2x.png"
-          iconutil -c icns "$ICONSET_DIR" -o "$APP_ROOT/Resources/MISRC.icns"
-          rm -rf "$ICONSET_DIR"
-          cp "$BUILD_DIR/misrc_gui" "$APP_ROOT/MacOS/MISRC"
-          cp "$BUILD_DIR/misrc_capture" "$APP_ROOT/MacOS/misrc_capture"
-          cp "$BUILD_DIR/misrc_extract" "$APP_ROOT/MacOS/misrc_extract"
-          chmod +x "$APP_ROOT/MacOS/MISRC" "$APP_ROOT/MacOS/misrc_capture" "$APP_ROOT/MacOS/misrc_extract"
-
-          cat > "$APP_ROOT/Info.plist" <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key>
-            <string>MISRC</string>
-            <key>CFBundleDisplayName</key>
-            <string>MISRC</string>
-            <key>CFBundleIdentifier</key>
-            <string>dev.misrc.gui</string>
-            <key>CFBundleVersion</key>
-            <string>__BUILD_VERSION__</string>
-            <key>CFBundleShortVersionString</key>
-            <string>__BUILD_VERSION__</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleExecutable</key>
-            <string>MISRC</string>
-            <key>CFBundleIconFile</key>
-            <string>MISRC</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>10.15</string>
-          </dict>
-          </plist>
-          EOF
-          sed -i '' "s/__BUILD_VERSION__/${BUILD_VERSION}/g" "$APP_ROOT/Info.plist"
-
-
-          shopt -s nullglob
-          is_system_lib() {
-            case "$1" in
-              /System/*|/usr/lib/*) return 0 ;;
-              *) return 1 ;;
-            esac
-          }
-
-          resolve_dep_path() {
-            local dep="$1"
-            if [[ "$dep" == @rpath/* ]]; then
-              local name="${dep#@rpath/}"
-              local candidates=(
-                "$DEPS_PREFIX/lib/$name"
-                "$DEPS_PREFIX/lib64/$name"
-                "$BREW_PREFIX/lib/$name"
-                $BREW_PREFIX/opt/*/lib/"$name"
-              )
-              local candidate
-              for candidate in "${candidates[@]}"; do
-                if [[ -f "$candidate" ]]; then
-                  printf '%s\n' "$candidate"
-                  return 0
-                fi
-              done
-              return 1
-            fi
-            printf '%s\n' "$dep"
-          }
-
-          collect_dep_tree() {
-            local dep="$1"
-            if is_system_lib "$dep"; then
-              return 0
-            fi
-            local resolved
-            resolved="$(resolve_dep_path "$dep")" || {
-              echo "Unable to resolve dylib dependency: $dep" >&2
-              return 1
-            }
-            local base
-            base="$(basename "$resolved")"
-            if [[ ! -f "$FW_DIR/$base" ]]; then
-              cp "$resolved" "$FW_DIR/$base"
-              chmod +w "$FW_DIR/$base"
-              install_name_tool -id "@rpath/$base" "$FW_DIR/$base"
-              while IFS= read -r subdep; do
-                collect_dep_tree "$subdep"
-              done < <(otool -L "$FW_DIR/$base" | tail -n +2 | awk '{print $1}')
-            fi
-          }
-
-          patch_macho_refs() {
-            local target="$1"
-            chmod +w "$target" || true
-            while IFS= read -r dep; do
-              if is_system_lib "$dep"; then
-                continue
-              fi
-              local base
-              if [[ "$dep" == @rpath/* ]]; then
-                base="$(basename "${dep#@rpath/}")"
-              else
-                base="$(basename "$dep")"
-              fi
-              if [[ -f "$FW_DIR/$base" ]]; then
-                install_name_tool -change "$dep" "@rpath/$base" "$target" || true
-              fi
-            done < <(otool -L "$target" | tail -n +2 | awk '{print $1}')
-          }
-
-          for BIN in "$APP_ROOT/MacOS/MISRC" "$APP_ROOT/MacOS/misrc_capture" "$APP_ROOT/MacOS/misrc_extract"; do
-            while IFS= read -r dep; do
-              collect_dep_tree "$dep"
-            done < <(otool -L "$BIN" | tail -n +2 | awk '{print $1}')
-          done
-
-          for BIN in "$APP_ROOT/MacOS/MISRC" "$APP_ROOT/MacOS/misrc_capture" "$APP_ROOT/MacOS/misrc_extract"; do
-            install_name_tool -add_rpath "@executable_path/../Frameworks" "$BIN" 2>/dev/null || true
-            patch_macho_refs "$BIN"
-          done
-          for DYLIB in "$FW_DIR"/*.dylib; do
-            patch_macho_refs "$DYLIB"
-          done
-
-          # The recursive Mach-O dependency bundler above must also capture
-          # every FFmpeg dylib into the app's Frameworks directory; the
-          # app should work without the target machine having Homebrew.
-          find "$FW_DIR" -maxdepth 1 -name 'libavcodec*.dylib' | grep -q .
-          find "$FW_DIR" -maxdepth 1 -name 'libavutil*.dylib' | grep -q .
-          find "$FW_DIR" -maxdepth 1 -name 'libswscale*.dylib' | grep -q .
-          if otool -L "$APP_ROOT/MacOS/MISRC" | grep -E '/opt/homebrew|/usr/local/opt'; then
-            echo "Found non-portable Homebrew dylib path in MISRC binary" >&2
+          scripts/package-macos-app.sh "$BUILD_DIR" dist/MISRC.app
+          if [[ "$MACOS_ARCH" == x86_64 ]] && find dist/MISRC.app/Contents/Frameworks -name 'libuvc*' | grep .; then
+            echo "The Intel app must carry the vendored libuvc inside libhsdaoh, not a Homebrew libuvc dylib" >&2
             exit 1
           fi
-          if otool -L "$APP_ROOT/MacOS/misrc_capture" | grep -E '/opt/homebrew|/usr/local/opt'; then
-            echo "Found non-portable Homebrew dylib path in misrc_capture binary" >&2
-            exit 1
-          fi
-
-          "$APP_ROOT/MacOS/MISRC" --smoke-test
-          set +e
-          "$APP_ROOT/MacOS/misrc_capture" -h > /tmp/macos_bundle_capture_help.txt 2>&1
-          RC_CAPTURE=$?
-          "$APP_ROOT/MacOS/misrc_extract" -h > /tmp/macos_bundle_extract_help.txt 2>&1
-          RC_EXTRACT=$?
-          set -e
-          test "$RC_CAPTURE" -eq 1
-          test "$RC_EXTRACT" -eq 1
-          grep -qi "Usage" /tmp/macos_bundle_capture_help.txt
-          grep -qi "Usage" /tmp/macos_bundle_extract_help.txt
-
-          codesign --force --deep --sign - dist/MISRC.app
           echo "$BUILD_VERSION" > dist/BUILD_VERSION.txt
 
       - name: Upload macOS architecture stage
@@ -1431,7 +1616,8 @@ jobs:
           done < <(cd stage-x86_64 && find MISRC.app -type l)
           chmod +x dist/MISRC.app/Contents/MacOS/MISRC dist/MISRC.app/Contents/MacOS/misrc_capture dist/MISRC.app/Contents/MacOS/misrc_extract
 
-          codesign --force --deep --sign - dist/MISRC.app
+          scripts/sign-macos-app.sh dist/MISRC.app
+          python3 scripts/verify-macos-app.py dist/MISRC.app
 
           LIPO_ARCHS="$(lipo -archs dist/MISRC.app/Contents/MacOS/MISRC)"
           echo "$LIPO_ARCHS" | grep -q 'arm64'

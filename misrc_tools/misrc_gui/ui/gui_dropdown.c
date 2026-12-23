@@ -15,6 +15,9 @@
 #include "../net/gui_net.h"
 #include "../net/gui_monitor_transport.h"
 #include "../input/gui_capture.h"  // gui_app_level_autostop_vpp for ADC range
+#ifdef ENABLE_MWADC
+#include "../input/gui_mwadc.h"
+#endif
 #include <string.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -59,7 +62,7 @@ static void apply_pane_change(gui_app_t *app, int ch, pane_op_t op, bool right,
                               int value, const char *reason) {
     if (!app) return;
     channel_panel_config_t *config = (ch == 0) ? &app->panel_config_a : &app->panel_config_b;
-    while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+    gui_panel_config_lock(app);
     bool cvbs_before = cvbs_preview_enabled_for_channel_locked(config);
     switch (op) {
         case PANE_OP_LAYOUT:   /* 0 Single, 1 Split, 2 Quad, 3 Quad Full */
@@ -155,6 +158,12 @@ static bool handle_device_dropdown(gui_app_t *app) {
         int slots = monitor ? MAX_DEVICES : app->device_count;
         for (int i = 0; i < slots; i++) {
             if (Clay_PointerOver(CLAY_IDI("DeviceOption", i))) {
+#ifdef ENABLE_MWADC
+                // Magewell card listed without its SDK runtime: selectable, but explain what to install.
+                if (!monitor && i < app->device_count && app->devices[i].type == DEVICE_TYPE_MWADC &&
+                    app->devices[i].index < 0)
+                    gui_mwadc_show_sdk_missing();
+#endif
                 if (i != app->selected_device || monitor) {
                     // Client mode: the dropdown lists the server's (mirrored)
                     // devices. Forward the selection to the server; the client
@@ -290,7 +299,7 @@ static bool handle_bottom_view_dropdown(gui_app_t *app, int ch, int slot) {
         if (!panel_view_type_available((panel_view_type_t)vt)) continue;
         if (Clay_PointerOver(slot == 2 ? CLAY_IDI("BlViewOpt", ch * 32 + vt)
                                        : CLAY_IDI("BrViewOpt", ch * 32 + vt))) {
-            while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+            gui_panel_config_lock(app);
             const bool cvbs_before = cvbs_preview_enabled_for_channel_locked(config);
             panel_config_set_slot_view(config, slot, (panel_view_type_t)vt);
             const bool cvbs_after = cvbs_preview_enabled_for_channel_locked(config);

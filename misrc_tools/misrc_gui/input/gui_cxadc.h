@@ -19,6 +19,13 @@ typedef struct gui_app gui_app_t;
 // reconnect/selection can match it by name/serial.
 #define MISRC_CLOCKGEN_MARKER_SERIAL "MISRC_CLOCKGEN"
 
+// Linux: read /dev/cxadcN and /sys/class/cxadc/... below root instead of /
+// (--simulate-device cxadc, gui_device_sim.c). NULL or "" restores the real
+// paths. Not built on Windows (no device paths) or macOS (its own driver).
+#if !defined(_WIN32) && !defined(__APPLE__)
+void gui_cxadc_set_path_root(const char *root);
+#endif
+
 // Detect available CXADC RF cards.
 // Returns number of cards detected (0..2).
 int gui_cxadc_detect_cards(void);
@@ -45,27 +52,6 @@ int gui_cxadc_set_center_offset(int card_idx, int value);
 // Returns 0 on success, -1 on error.
 int gui_cxadc_adjust_center_offset(int card_idx, int delta, int *new_value_out);
 
-// CXADC capture gain ("level"), the driver's 0-31 input attenuator setting.
-// Linux/sysfs only: cxadc-win exposes no equivalent, so these fail with
-// errno=ENOTSUP on Windows and callers should not offer the control there.
-#define CXADC_SYSFS_LEVEL_MIN 0
-#define CXADC_SYSFS_LEVEL_MAX 31
-
-// Read per-card CXADC capture gain.
-// card_idx is zero-based (cxadc0, cxadc1, ...).
-// Returns 0 on success, -1 on error.
-int gui_cxadc_get_level(int card_idx, int *value_out);
-
-// Set per-card CXADC capture gain.
-// value is clamped to the driver range [0, 31]. The write is read back and
-// verified; a mismatch fails with errno=ERANGE.
-// Returns 0 on success, -1 on error.
-int gui_cxadc_set_level(int card_idx, int value);
-
-// Adjust per-card capture gain by delta and optionally return new value.
-// Returns 0 on success, -1 on error.
-int gui_cxadc_adjust_level(int card_idx, int delta, int *new_value_out);
-
 // Maximum CXADC center offset accepted by the platform driver: 255 on Linux
 // (sysfs range), 63 on Windows (cxadc-win driver CX_CTRL_CONFIG_CENTER_OFFSET_MAX).
 // The UI uses this to clamp its DC-offset raw value range per platform.
@@ -77,6 +63,21 @@ int gui_cxadc_get_tenbit(int card_idx, int *value_out);
 // Set per-card CXADC tenbit mode (false=8-bit, true=16-bit tenbit mode).
 // Returns 0 on success, -1 on error.
 int gui_cxadc_set_tenbit(int card_idx, bool enabled);
+
+// CXADC gain: ADC level (driver `level`, 0..31, driver default 16) and the
+// 6 dB boost (driver `sixdb`, 0/1, default off). Same range on every
+// platform: Linux sysfs, cxadc-win WMI (Level / EnableSixDB), macOS
+// DriverKit client. Linux and Windows apply a write while the card
+// streams; macOS refuses it until capture stops (returns -1).
+// The setters clamp level to the range. Return 0 on success, -1 on error
+// (errno EACCES/EPERM on a permission denial).
+#define CXADC_LEVEL_MIN 0
+#define CXADC_LEVEL_MAX 31
+#define CXADC_LEVEL_DEFAULT 16
+int gui_cxadc_get_level(int card_idx, int *value_out);
+int gui_cxadc_set_level(int card_idx, int value);
+int gui_cxadc_get_sixdb(int card_idx, bool *enabled_out);
+int gui_cxadc_set_sixdb(int card_idx, bool enabled);
 
 // Resolve a card's real hardware sample rate (Hz) for the given tenbit mode.
 // Reads crystal + tenxfsc from sysfs (Linux) and applies the cxadc rate rule:

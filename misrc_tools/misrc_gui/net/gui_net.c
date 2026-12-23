@@ -3045,7 +3045,7 @@ static void client_finish_recording(gui_app_t *app, bool interrupted) {
     gui_record_cancel_capture_confirmation(app);
     if (app->is_recording) {
         if (interrupted) gui_record_mark_source_loss();
-        gui_app_stop_recording(app);
+        gui_app_stop_recording_for(app, interrupted ? GUI_STOP_REASON_ERROR : GUI_STOP_REASON_REMOTE);
     }
 }
 
@@ -4158,7 +4158,7 @@ void gui_net_poll_commands(gui_app_t *app) {
                 gui_record_cancel_capture_confirmation(app);
                 if(app->is_recording){
                     fprintf(stderr,"[M-SERVER] executing /monitor/record off\n");
-                    gui_app_stop_recording(app);
+                    gui_app_stop_recording_for(app, GUI_STOP_REASON_REMOTE);
                 }
             }else if(!app->is_capturing){
                 result=1;
@@ -4225,7 +4225,7 @@ void gui_net_poll_commands(gui_app_t *app) {
             gui_record_cancel_capture_confirmation(app);
             if (app->is_recording) {
                 fprintf(stderr, "[NET] server: executing /record off\n");
-                gui_app_stop_recording(app);
+                gui_app_stop_recording_for(app, GUI_STOP_REASON_REMOTE);
             }
         }
         if (atomic_exchange(&app->net_cmd_record_confirm, false)) {
@@ -4928,18 +4928,22 @@ int gui_net_serve_main(int seconds) {
             gui_net_poll_commands(app);
             gui_net_poll_mirror(app);
             gui_record_check_popup(app);   /* a client's /record?confirm= answer lands here */
+            misrc_poll_stop_callout(app);  /* another app's stop, as in the windowed loop */
             /* Stop requests (stop_on_dropout, the disk guard, a dead record
              * output) are posted from capture and writer threads and acted on
              * by the main loop; with no window this loop is the main loop. */
             if (app->is_capturing && atomic_exchange(&app->dropout_stop_requested, false)) {
                 int reason = (int)atomic_exchange(&app->dropout_stop_reason, GUI_DROPOUT_NONE);
                 fprintf(stderr, "[NET] Stop requested (dropout reason %d): stopping capture\n", reason);
+                gui_record_set_next_stop_reason(reason == GUI_DROPOUT_DISK_SPACE ? GUI_STOP_REASON_DISK
+                                                                                 : GUI_STOP_REASON_DROPOUT);
                 gui_net_note_failed_stop();   /* legacy clients: this capture is lost */
                 gui_app_stop_capture(app);
             }
             thrd_sleep_ms(20);
         }
-        if (app->is_recording) gui_app_stop_recording(app);
+        if (app->is_recording)
+            gui_app_stop_recording_for(app, s_headless_stop ? GUI_STOP_REASON_EXIT : GUI_STOP_REASON_TIMER);
         int waited = 0;
         while (gui_record_is_finalizing() && waited < 60000) {
             thrd_sleep_ms(50);

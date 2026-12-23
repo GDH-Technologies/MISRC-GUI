@@ -681,6 +681,19 @@ static bool gui_record_spill_valid_channel(int channel) {
     return (channel >= 0 && channel < GUI_RECORD_SPILL_CHANNELS);
 }
 
+// Why the disk-space guard stopped the last recording, for the status line. Written once by the
+// guard (extraction thread) before it requests the stop; kept across the stop's guard reset so the
+// finalizer's "Recording stopped" status still says why; cleared when a recording starts.
+static char s_disk_guard_note[200];
+
+static void gui_record_clear_disk_guard_note(void) {
+    s_disk_guard_note[0] = '\0';
+}
+
+const char *gui_record_disk_guard_note(void) {
+    return s_disk_guard_note[0] ? s_disk_guard_note : NULL;
+}
+
 static void gui_record_reset_disk_guard_state(void) {
     atomic_store(&s_disk_guard_tripped, false);
     atomic_store(&s_disk_guard_last_check_ms, 0);
@@ -1384,7 +1397,14 @@ static void gui_record_writer_failed(writer_ctx_t *wctx, const char *message) {
     fprintf(stderr, "[REC] Channel %c: %s\n", wctx->channel == 0 ? 'A' : 'B', message);
     if (wctx->app) {
         gui_record_log_capture_event(wctx->app, "ERROR", message, GUI_ERROR_CLASS_SYSTEM, 1);
-        if (gui_monitor_local_save_recording()) {
+        bool stop_capture = gui_monitor_local_save_recording();
+#if defined(__APPLE__)
+        if (gui_cxadc_macos_active()) {
+            gui_cxadc_macos_mark_failed();
+            stop_capture = true;
+        }
+#endif
+        if (stop_capture) {
             atomic_store(&wctx->app->dropout_stop_reason, GUI_DROPOUT_BACKPRESSURE);
             atomic_store(&wctx->app->dropout_stop_requested, true);
         }
@@ -1762,6 +1782,7 @@ bool gui_record_last_stop_failed(void) {
 static const char *gui_record_stop_status(void) {
     if (atomic_load(&s_record_stop_commit_unconfirmed))
         return "Local Save publication unconfirmed; check client";
+    if (s_disk_guard_note[0]) return s_disk_guard_note;
     return atomic_load(&s_record_stop_failed) ? "Recording incomplete" : "Recording stopped";
 }
 
@@ -1972,6 +1993,10 @@ bool gui_record_check_disk_space_guard(gui_app_t *app, uint32_t frame_index,
     }
 
     if (!atomic_exchange(&s_disk_guard_tripped, true)) {
+        snprintf(s_disk_guard_note, sizeof(s_disk_guard_note),
+                 "Stopped: low disk space - %s free, guard needs %s (%.0f s at %.0f MB/s) on %s",
+                 free_buf, required_buf, GUI_RECORD_DISK_GUARD_LOOKAHEAD_SECONDS, rate_mb_s,
+                 app->settings.output_path);
         gui_record_log_capture_event(app, "ERROR", msg, GUI_ERROR_CLASS_SYSTEM, 1);
     }
     return true;
@@ -2003,13 +2028,128 @@ static bool gui_record_flac_append_comment(FLAC__StreamMetadata *block,
     return true;
 }
 
+/* The finalize values, shared by the in-place (open handle) and the
+ * reopen (simple iterator) paths so both write identical metadata. */
+typedef struct {
+    FLAC__uint64 streaminfo_total;      // STREAMINFO.total_samples to write
+    uint32_t sample_rate_khz;           // STREAMINFO.sample_rate (kHz header)
+    char duration_seconds[64];
+    char length_ms[32];
+    char total_samples[32];
+    char sample_rate[32];
+    char sample_rate_khz_str[32];
+} gui_record_flac_final_t;
+
+static void gui_record_flac_final_values(gui_app_t *app, uint64_t total_samples,
+                                         uint32_t sample_rate_hz, gui_record_flac_final_t *v)
+{
+    memset(v, 0, sizeof(*v));
+    uint64_t rf_sample_rate_hz = (uint64_t)sample_rate_hz * 1000ULL;
+    double duration_seconds = (double)total_samples / (double)rf_sample_rate_hz;
+    if (duration_seconds < 0.0) duration_seconds = 0.0;
+    uint64_t length_ms = (uint64_t)llround(duration_seconds * 1000.0);
+    snprintf(v->duration_seconds, sizeof(v->duration_seconds), "%.6f", duration_seconds);
+    snprintf(v->length_ms, sizeof(v->length_ms), "%" PRIu64, length_ms);
+    snprintf(v->total_samples, sizeof(v->total_samples), "%" PRIu64, total_samples);
+    snprintf(v->sample_rate, sizeof(v->sample_rate), "%" PRIu64, rf_sample_rate_hz);
+    snprintf(v->sample_rate_khz_str, sizeof(v->sample_rate_khz_str), "%u", sample_rate_hz);
+    v->sample_rate_khz = sample_rate_hz;
+
+    /* GDH: STREAMINFO total_samples is the TRUE sample count on every device,
+     * not upstream's kHz-scaled one (upstream keeps the true count only for
+     * macOS CXADC): readers that trust it (libsndfile, HiFi-Decode, the
+     * toolkit) truncate a decode to the scaled count. 0 ("unknown") when it
+     * does not fit the 36-bit field (~28.6 min at 40 MSps); libFLAC would
+     * wrap it. Both finalize paths (in place and reopen) take it from here. */
+    FLAC__uint64 max_total_samples = ((FLAC__uint64)1 << 36) - 1;
+    v->streaminfo_total = total_samples <= max_total_samples ? total_samples : 0;
+    (void)app;
+}
+
+static bool gui_record_flac_append_final_tags(FLAC__StreamMetadata *vc_block,
+                                              const gui_record_flac_final_t *v)
+{
+    bool ok =
+        gui_record_flac_append_comment(vc_block, "DURATION_SECONDS", v->duration_seconds) &&
+        gui_record_flac_append_comment(vc_block, "LENGTH", v->length_ms) &&
+        gui_record_flac_append_comment(vc_block, "RF_TOTAL_SAMPLES", v->total_samples) &&
+        gui_record_flac_append_comment(vc_block, "RF_SAMPLE_RATE", v->sample_rate) &&
+        gui_record_flac_append_comment(vc_block, "RF_SAMPLE_RATE_KHZ", v->sample_rate_khz_str);
+    if (ok && s_rtlsdr_hifi_source_rate) {
+        char source_rate[16], center[16];
+        snprintf(source_rate, sizeof(source_rate), "%" PRIu32, s_rtlsdr_hifi_source_rate);
+        snprintf(center, sizeof(center), "%" PRIu32, (uint32_t)s_rtlsdr_hifi_tuning);
+        ok = gui_record_flac_append_comment(vc_block, "RF_SOURCE", "RTLSDR_HIFI") &&
+             gui_record_flac_append_comment(vc_block, "SOURCE_SAMPLE_RATE", source_rate) &&
+             gui_record_flac_append_comment(vc_block, "SOURCE_CENTER_FREQUENCY", center);
+    }
+    return ok;
+}
+
+static void gui_record_flac_finalize_warn(gui_app_t *app, const char *what,
+                                          const char *channel_label, const char *path)
+{
+    if (!app) return;
+    char msg[512];
+    snprintf(msg, sizeof(msg), "%s for %s (%s)", what,
+             channel_label ? channel_label : "RF", path ? path : "");
+    gui_record_log_capture_event(app, "WARN", msg, GUI_ERROR_CLASS_NONE, 0);
+}
+
+/* Edit callback for flac_writer_finish_with_metadata: the same STREAMINFO
+ * and duration-tag edits as gui_record_finalize_flac_metadata, applied to
+ * the writer's in-memory metadata copy and written back in place through
+ * the recording's own output handle (no reopen: GVfs SMB mounts refuse a
+ * read-write reopen, and any second open of a file being written there
+ * breaks the write handle's seek-back; verified 2026-12-14 against the
+ * Numbers server share). Both edits or none: the post-close fallback
+ * repeats them, so a partial write would duplicate the tags. */
+typedef struct {
+    gui_record_flac_final_t v;
+    bool streaminfo_done;
+    bool tags_done;
+} gui_record_flac_edit_t;
+
+static bool gui_record_flac_edit_block(struct FLAC__StreamMetadata *block, void *user)
+{
+    gui_record_flac_edit_t *e = (gui_record_flac_edit_t *)user;
+    if (!block) return e->streaminfo_done && e->tags_done;
+    if (!e->streaminfo_done && block->type == FLAC__METADATA_TYPE_STREAMINFO) {
+        block->data.stream_info.total_samples = e->v.streaminfo_total;
+        block->data.stream_info.sample_rate = e->v.sample_rate_khz;
+        e->streaminfo_done = true;
+    } else if (!e->tags_done && block->type == FLAC__METADATA_TYPE_VORBIS_COMMENT) {
+        if (!gui_record_flac_append_final_tags(block, &e->v)) return false;
+        e->tags_done = true;
+    }
+    return true;
+}
+
+/* Finish a recording's FLAC writer with the metadata finalize done in
+ * place when possible. *finalized reports whether it was; when false the
+ * caller runs gui_record_finalize_flac_metadata after closing the file. */
+static flac_writer_error_t gui_record_finish_flac(gui_app_t *app, flac_writer_t *writer,
+                                                  bool finalize, uint64_t total_samples,
+                                                  uint32_t sample_rate_hz, bool *finalized)
+{
+    *finalized = false;
+    if (!finalize || total_samples == 0 || sample_rate_hz == 0)
+        return flac_writer_finish(writer);
+    gui_record_flac_edit_t edit;
+    memset(&edit, 0, sizeof(edit));
+    gui_record_flac_final_values(app, total_samples, sample_rate_hz, &edit.v);
+    return flac_writer_finish_with_metadata(writer, gui_record_flac_edit_block, &edit, finalized);
+}
+
 /* Finalize FLAC metadata in a single in-place pass using the simple iterator.
+ * Fallback for gui_record_finish_flac's in-place finalize (it reopens the closed
+ * file read-write, which GVfs SMB mounts refuse).
  *
  * Two updates are needed after encoding finishes:
- *   1. STREAMINFO.total_samples / sample_rate — the encoder writes raw Hz-domain
- *      sample counts but the RF FLAC stores sample_rate in kHz (40 MHz exceeds
- *      FLAC's 20-bit Hz field), so total_samples must be scaled to the kHz
- *      domain for the file's reported duration to match real time.
+ *   1. STREAMINFO.total_samples / sample_rate — the RF FLAC stores sample_rate
+ *      in kHz (40 MHz exceeds FLAC's 20-bit Hz field). GDH: total_samples stays
+ *      the actual count, or 0 (unknown) past 36 bits, so standard readers do
+ *      not truncate RF data; the real duration is in the tags.
  *   2. Vorbis comment duration tags (DURATION_SECONDS, LENGTH, RF_TOTAL_SAMPLES,
  *      RF_SAMPLE_RATE, RF_SAMPLE_RATE_KHZ) for post-processing tools.
  *
@@ -2026,28 +2166,8 @@ static void gui_record_finalize_flac_metadata(gui_app_t *app,
                                               uint32_t sample_rate_hz)
 {
     if (!path || !path[0] || total_samples == 0 || sample_rate_hz == 0) return;
-    uint64_t rf_sample_rate_hz = (uint64_t)sample_rate_hz * 1000ULL;
-    double duration_seconds = (double)total_samples / (double)rf_sample_rate_hz;
-    if (duration_seconds < 0.0) duration_seconds = 0.0;
-    uint64_t length_ms = (uint64_t)llround(duration_seconds * 1000.0);
-
-    char duration_seconds_str[64];
-    char length_ms_str[32];
-    char total_samples_str[32];
-    char sample_rate_str[32];
-    char sample_rate_khz_str[32];
-    snprintf(duration_seconds_str, sizeof(duration_seconds_str), "%.6f", duration_seconds);
-    snprintf(length_ms_str, sizeof(length_ms_str), "%" PRIu64, length_ms);
-    snprintf(total_samples_str, sizeof(total_samples_str), "%" PRIu64, total_samples);
-    snprintf(sample_rate_str, sizeof(sample_rate_str), "%" PRIu64, rf_sample_rate_hz);
-    snprintf(sample_rate_khz_str, sizeof(sample_rate_khz_str), "%u", sample_rate_hz);
-
-    /* GDH: STREAMINFO total_samples is the TRUE sample count, not upstream's
-     * kHz-scaled one: readers that trust it (libsndfile, the toolkit) truncate
-     * a decode to the scaled count. 0 ("unknown") when it does not fit the
-     * 36-bit field (~28.6 min at 40 MSps); libFLAC would wrap it. */
-    FLAC__uint64 max_total_samples = ((FLAC__uint64)1 << 36) - 1;
-    FLAC__uint64 clamped_total = (total_samples > max_total_samples) ? 0 : (FLAC__uint64)total_samples;
+    gui_record_flac_final_t v;
+    gui_record_flac_final_values(app, total_samples, sample_rate_hz, &v);
 
     FLAC__Metadata_SimpleIterator *it = FLAC__metadata_simple_iterator_new();
     if (!it) {
@@ -2060,12 +2180,7 @@ static void gui_record_finalize_flac_metadata(gui_app_t *app,
     }
 
     if (!FLAC__metadata_simple_iterator_init(it, path, /*read_only=*/false, /*preserve_file_stats=*/true)) {
-        if (app) {
-            char msg[512];
-            snprintf(msg, sizeof(msg), "Failed to open FLAC metadata iterator for %s (%s)",
-                     channel_label ? channel_label : "RF", path);
-            gui_record_log_capture_event(app, "WARN", msg, GUI_ERROR_CLASS_NONE, 0);
-        }
+        gui_record_flac_finalize_warn(app, "Failed to open FLAC metadata iterator", channel_label, path);
         FLAC__metadata_simple_iterator_delete(it);
         return;
     }
@@ -2073,25 +2188,15 @@ static void gui_record_finalize_flac_metadata(gui_app_t *app,
     /* 1. Update STREAMINFO (first block, fixed 34-byte size → in-place write). */
     FLAC__StreamMetadata *si_block = FLAC__metadata_simple_iterator_get_block(it);
     if (!si_block || si_block->type != FLAC__METADATA_TYPE_STREAMINFO) {
-        if (app) {
-            char msg[512];
-            snprintf(msg, sizeof(msg), "STREAMINFO block not found for %s (%s)",
-                     channel_label ? channel_label : "RF", path);
-            gui_record_log_capture_event(app, "WARN", msg, GUI_ERROR_CLASS_NONE, 0);
-        }
+        gui_record_flac_finalize_warn(app, "STREAMINFO block not found", channel_label, path);
         if (si_block) FLAC__metadata_object_delete(si_block);
         FLAC__metadata_simple_iterator_delete(it);
         return;
     }
-    si_block->data.stream_info.total_samples = clamped_total;
-    si_block->data.stream_info.sample_rate = sample_rate_hz;
+    si_block->data.stream_info.total_samples = v.streaminfo_total;
+    si_block->data.stream_info.sample_rate = v.sample_rate_khz;
     if (!FLAC__metadata_simple_iterator_set_block(it, si_block, /*use_padding=*/false)) {
-        if (app) {
-            char msg[512];
-            snprintf(msg, sizeof(msg), "Failed to write STREAMINFO duration for %s (%s)",
-                     channel_label ? channel_label : "RF", path);
-            gui_record_log_capture_event(app, "WARN", msg, GUI_ERROR_CLASS_NONE, 0);
-        }
+        gui_record_flac_finalize_warn(app, "Failed to write STREAMINFO duration", channel_label, path);
     }
     FLAC__metadata_object_delete(si_block);
 
@@ -2104,38 +2209,14 @@ static void gui_record_finalize_flac_metadata(gui_app_t *app,
         FLAC__StreamMetadata *vc_block = FLAC__metadata_simple_iterator_get_block(it);
         if (!vc_block) continue;
         if (vc_block->type == FLAC__METADATA_TYPE_VORBIS_COMMENT) {
-            bool ok =
-                gui_record_flac_append_comment(vc_block, "DURATION_SECONDS", duration_seconds_str) &&
-                gui_record_flac_append_comment(vc_block, "LENGTH", length_ms_str) &&
-                gui_record_flac_append_comment(vc_block, "RF_TOTAL_SAMPLES", total_samples_str) &&
-                gui_record_flac_append_comment(vc_block, "RF_SAMPLE_RATE", sample_rate_str) &&
-                gui_record_flac_append_comment(vc_block, "RF_SAMPLE_RATE_KHZ", sample_rate_khz_str);
-            if (ok && s_rtlsdr_hifi_source_rate) {
-                char source_rate[16], center[16];
-                snprintf(source_rate, sizeof(source_rate), "%" PRIu32, s_rtlsdr_hifi_source_rate);
-                snprintf(center, sizeof(center), "%" PRIu32, (uint32_t)s_rtlsdr_hifi_tuning);
-                ok = gui_record_flac_append_comment(vc_block, "RF_SOURCE", "RTLSDR_HIFI") &&
-                     gui_record_flac_append_comment(vc_block, "SOURCE_SAMPLE_RATE", source_rate) &&
-                     gui_record_flac_append_comment(vc_block, "SOURCE_CENTER_FREQUENCY", center);
-            }
-            if (ok) {
+            if (gui_record_flac_append_final_tags(vc_block, &v)) {
                 if (!FLAC__metadata_simple_iterator_set_block(it, vc_block, /*use_padding=*/true)) {
-                    if (app) {
-                        char msg[512];
-                        snprintf(msg, sizeof(msg), "Failed writing FLAC duration tags for %s (%s)",
-                                 channel_label ? channel_label : "RF", path);
-                        gui_record_log_capture_event(app, "WARN", msg, GUI_ERROR_CLASS_NONE, 0);
-                    }
+                    gui_record_flac_finalize_warn(app, "Failed writing FLAC duration tags", channel_label, path);
                 } else {
                     vc_updated = true;
                 }
             } else {
-                if (app) {
-                    char msg[512];
-                    snprintf(msg, sizeof(msg), "Failed building FLAC duration tags for %s (%s)",
-                             channel_label ? channel_label : "RF", path);
-                    gui_record_log_capture_event(app, "WARN", msg, GUI_ERROR_CLASS_NONE, 0);
-                }
+                gui_record_flac_finalize_warn(app, "Failed building FLAC duration tags", channel_label, path);
             }
             FLAC__metadata_object_delete(vc_block);
             break;
@@ -2438,7 +2519,7 @@ static void gui_record_open_session_log(gui_app_t *app, const gui_record_output_
 
     bool cvbs_preview_a = false;
     bool cvbs_preview_b = false;
-    while (atomic_flag_test_and_set(&app->panel_config_lock)) {}
+    gui_panel_config_lock(app);
     cvbs_preview_a = gui_record_cvbs_preview_enabled_locked(&app->panel_config_a);
     cvbs_preview_b = gui_record_cvbs_preview_enabled_locked(&app->panel_config_b);
     atomic_flag_clear(&app->panel_config_lock);
@@ -2619,29 +2700,31 @@ static void gui_record_open_session_log(gui_app_t *app, const gui_record_output_
         gui_record_log_write_line_locked("INFO", msg);
     }
 
+    // Resolved targets: an output is on when it has a path (enabled and available on this source).
+    const char (*audio_paths)[GUI_RECORD_PATH_MAX] = targets->paths + GUI_RECORD_RF_OUTPUT_COUNT;
     snprintf(msg, sizeof(msg), "Audio outputs: 4ch=%s 2ch12=%s 2ch34=%s",
-             !hifi && app->settings.enable_audio_4ch ? "on" : "off",
-             !hifi && app->settings.enable_audio_2ch_12 ? "on" : "off",
-             !hifi && app->settings.enable_audio_2ch_34 ? "on" : "off");
+             audio_paths[0][0] ? "on" : "off",
+             audio_paths[1][0] ? "on" : "off",
+             audio_paths[2][0] ? "on" : "off");
     gui_record_log_write_line_locked("INFO", msg);
 
-    if (!hifi && app->settings.enable_audio_4ch && app->settings.audio_4ch_filename[0]) {
+    if (audio_paths[0][0] && app->settings.audio_4ch_filename[0]) {
         snprintf(msg, sizeof(msg), "AUDIO_4CH_FILE_PATH: %s/%s",
                  app->settings.output_path, app->settings.audio_4ch_filename);
         gui_record_log_write_line_locked("INFO", msg);
     }
-    if (!hifi && app->settings.enable_audio_2ch_12 && app->settings.audio_2ch_12_filename[0]) {
+    if (audio_paths[1][0] && app->settings.audio_2ch_12_filename[0]) {
         snprintf(msg, sizeof(msg), "AUDIO_2CH_12_FILE_PATH: %s/%s",
                  app->settings.output_path, app->settings.audio_2ch_12_filename);
         gui_record_log_write_line_locked("INFO", msg);
     }
-    if (!hifi && app->settings.enable_audio_2ch_34 && app->settings.audio_2ch_34_filename[0]) {
+    if (audio_paths[2][0] && app->settings.audio_2ch_34_filename[0]) {
         snprintf(msg, sizeof(msg), "AUDIO_2CH_34_FILE_PATH: %s/%s",
                  app->settings.output_path, app->settings.audio_2ch_34_filename);
         gui_record_log_write_line_locked("INFO", msg);
     }
     for (int i = 0; i < 4; i++) {
-        if (!hifi && app->settings.enable_audio_1ch[i] && app->settings.audio_1ch_filenames[i][0]) {
+        if (audio_paths[3 + i][0] && app->settings.audio_1ch_filenames[i][0]) {
             snprintf(msg, sizeof(msg), "AUDIO_1CH_%d_FILE_PATH: %s/%s",
                      i + 1, app->settings.output_path, app->settings.audio_1ch_filenames[i]);
             gui_record_log_write_line_locked("INFO", msg);
@@ -2913,13 +2996,16 @@ static bool gui_record_check_output_paths(gui_app_t *app, unsigned *existing_cou
         app->settings.audio_1ch_filenames[1], app->settings.audio_1ch_filenames[2],
         app->settings.audio_1ch_filenames[3]
     };
-    const bool enabled[GUI_RECORD_OUTPUT_COUNT] = {
+    bool enabled[GUI_RECORD_OUTPUT_COUNT] = {
         hifi || app->settings.capture_a, !hifi && app->settings.capture_b,
         !hifi && app->settings.enable_audio_4ch, !hifi && app->settings.enable_audio_2ch_12,
         !hifi && app->settings.enable_audio_2ch_34, !hifi && app->settings.enable_audio_1ch[0],
         !hifi && app->settings.enable_audio_1ch[1], !hifi && app->settings.enable_audio_1ch[2],
         !hifi && app->settings.enable_audio_1ch[3]
     };
+    // Outputs whose channels this source lacks (Magewell: CH3/CH4) write nothing; the toggle stays set.
+    for (int i = 0; i < GUI_AUDIO_RECORD_OUTPUT_COUNT; i++)
+        enabled[GUI_RECORD_RF_OUTPUT_COUNT + i] &= gui_audio_output_available(app, i);
     const char *labels[GUI_RECORD_OUTPUT_COUNT] = { "RF A", "RF B", "Audio quad", "Audio 1/2", "Audio 3/4",
                              "Audio 1", "Audio 2", "Audio 3", "Audio 4" };
     /* GDH: Video and Captions after upstream's outputs. */
@@ -3013,17 +3099,21 @@ static bool gui_record_capture_ready(const gui_app_t *app) {
 }
 
 // Start recording - checks for file existence first
+/* gui_record_set_next_stop_reason(); -1 = none. */
+static atomic_int s_next_stop_reason = -1;
+
 int gui_record_start(gui_app_t *app) {
+    atomic_store(&s_next_stop_reason, -1);
 #if defined(__APPLE__)
     bool native_clockgen=gui_cxadc_macos_clockgen_active();
     bool native_audio=app->settings.enable_audio_4ch || app->settings.enable_audio_2ch_12 ||
         app->settings.enable_audio_2ch_34 || app->settings.enable_audio_1ch[0] || app->settings.enable_audio_1ch[1] ||
         app->settings.enable_audio_1ch[2] || app->settings.enable_audio_1ch[3];
-    if(gui_cxadc_macos_active() && (app->settings.use_flac || app->settings.enable_resample_a ||
+    if(gui_cxadc_macos_active() && (
         (app->settings.capture_a && app->settings.rf_bits_a!=8) ||
-        (app->settings.capture_b && (app->settings.rf_bits_b!=8 || app->settings.enable_resample_b)) ||
+        (app->settings.capture_b && app->settings.rf_bits_b!=8) ||
         (!native_clockgen && (app->settings.capture_b || native_audio)))) {
-        gui_app_set_status(app,"macOS CXADC requires native RAW8; select Clockgen for dual RF and audio");return -1;
+        gui_app_set_status(app,"macOS CXADC requires 8-bit output; select Clockgen for dual RF and audio");return -1;
     }
 #endif
 
@@ -3131,12 +3221,12 @@ void gui_record_check_popup(gui_app_t *app) {
         gui_record_check_disk_space_guard(app, 0, NULL, 0)) {
         atomic_store(&app->dropout_stop_reason, GUI_DROPOUT_DISK_SPACE);
         atomic_store(&app->dropout_stop_requested, true);
-        gui_record_stop(app);
+        gui_record_stop_for(app, GUI_STOP_REASON_DISK);
     }
     if (app->is_recording && atomic_load(&s_rtlsdr_hifi_interrupted)) {
         gui_record_log_capture_event(app, "ERROR", "RTL-SDR Hi-Fi RF input interrupted",
                                      GUI_ERROR_CLASS_SYSTEM, 1);
-        gui_record_stop(app);
+        gui_record_stop_for(app, GUI_STOP_REASON_ERROR);
     }
     if (!s_overwrite_pending) {
         return;
@@ -3280,6 +3370,7 @@ static int gui_record_start_rtlsdr_hifi(gui_app_t *app, const gui_record_output_
     gui_record_start_source_tracking(app, targets, true, true);
     atomic_store(&s_rtlsdr_hifi_output, targets->rtl_hifi_flac
                  ? GUI_RECORD_HIFI_OUTPUT_FLAC : GUI_RECORD_HIFI_OUTPUT_RAW);
+    gui_record_clear_disk_guard_note();
     app->is_recording = true;
     atomic_store(&s_rtlsdr_hifi_accepting, true);
     gui_app_set_status(app, targets->rtl_hifi_flac
@@ -3616,6 +3707,7 @@ static int gui_record_start_confirmed(gui_app_t *app,
         s_start_rec_b_drop_count = atomic_load(&app->buffers.stats[BUF_RECORD_B].write_drops);
 
         // Mark as recording
+        gui_record_clear_disk_guard_note();
         app->is_recording = true;
         app->recording_start_time = gui_record_clock(app);
 
@@ -3815,6 +3907,7 @@ static int gui_record_start_confirmed(gui_app_t *app,
         proc_set_priority(PROC_PRIORITY_ABOVE);
 
         // Mark as recording
+        gui_record_clear_disk_guard_note();
         app->is_recording = true;
         app->recording_start_time = gui_record_clock(app);
 
@@ -3952,33 +4045,46 @@ static void gui_record_finalize_stop_sync(gui_app_t *app, double stop_request_ti
     bool flac_a = s_flac_writer_a != NULL;
     bool flac_b = s_flac_writer_b != NULL;
     uint64_t flac_samples_a = 0, flac_samples_b = 0;
+    // Metadata finalize happens in place through the still-open handles
+    // (gui_record_finish_flac); the post-close reopen is the fallback.
+    bool finalized_a = false, finalized_b = false;
+    const bool finalize_local = !gui_monitor_local_save_recording();
     if (flac_a) {
         flac_samples_a = flac_writer_get_samples_written(s_flac_writer_a);
         gui_record_log_output_queue("stop", 'A', s_flac_writer_a);
-        if (flac_writer_finish(s_flac_writer_a) != FLAC_WRITER_OK)
+        if (gui_record_finish_flac(app, s_flac_writer_a,
+                                   finalize_local && !atomic_load(&s_record_write_error[0]),
+                                   flac_samples_a, s_record_sample_rate_a,
+                                   &finalized_a) != FLAC_WRITER_OK)
             atomic_store(&s_record_write_error[0], true);
         s_flac_writer_a = NULL;
     }
     if (flac_b) {
         flac_samples_b = flac_writer_get_samples_written(s_flac_writer_b);
         gui_record_log_output_queue("stop", 'B', s_flac_writer_b);
-        if (flac_writer_finish(s_flac_writer_b) != FLAC_WRITER_OK)
+        if (gui_record_finish_flac(app, s_flac_writer_b,
+                                   finalize_local && !atomic_load(&s_record_write_error[1]),
+                                   flac_samples_b, s_record_sample_rate_b,
+                                   &finalized_b) != FLAC_WRITER_OK)
             atomic_store(&s_record_write_error[1], true);
         s_flac_writer_b = NULL;
     }
+    if (finalized_a || finalized_b)
+        fprintf(stderr, "[REC] FLAC metadata finalized in place (A:%s B:%s)\n",
+                finalized_a ? "yes" : "no", finalized_b ? "yes" : "no");
 #endif
 
     gui_record_close_output(&s_file_a, 0);
     gui_record_close_output(&s_file_b, 1);
 
 #if LIBFLAC_ENABLED == 1
-    if (!gui_monitor_local_save_recording()) {
-        if (flac_a && !atomic_load(&s_record_write_error[0])) {
+    if (finalize_local) {
+        if (flac_a && !finalized_a && !atomic_load(&s_record_write_error[0])) {
             gui_record_finalize_flac_metadata(app, s_record_path_a,
                                                hifi ? "Hi-Fi RF" : "CH A",
                                               flac_samples_a, s_record_sample_rate_a);
         }
-        if (flac_b && !atomic_load(&s_record_write_error[1])) {
+        if (flac_b && !finalized_b && !atomic_load(&s_record_write_error[1])) {
             gui_record_finalize_flac_metadata(app, s_record_path_b, "CH B",
                                               flac_samples_b, s_record_sample_rate_b);
         }
@@ -4169,7 +4275,17 @@ static int gui_record_finalize_thread(void *arg) {
     return 0;
 }
 
+void gui_record_set_next_stop_reason(gui_stop_reason_t reason) {
+    atomic_store(&s_next_stop_reason, (int)reason);
+}
+
 void gui_record_stop(gui_app_t *app) {
+    gui_record_stop_for(app, GUI_STOP_REASON_MANUAL);
+}
+
+void gui_record_stop_for(gui_app_t *app, gui_stop_reason_t reason) {
+    int pending = atomic_exchange(&s_next_stop_reason, -1);
+    if (pending >= 0 && pending < GUI_STOP_REASON_COUNT) reason = (gui_stop_reason_t)pending;
     if (!app->is_recording) {
         return;
     }
@@ -4194,6 +4310,14 @@ void gui_record_stop(gui_app_t *app) {
     app->is_recording = false;
     gui_audio_request_record_stop(app);
     gui_record_check_source_tracking(app);
+
+    // Tell the other capture apps on this machine (stop callout), and log why.
+    gui_stop_callout_app_announce(reason);
+    {
+        char why[96];
+        snprintf(why, sizeof(why), "Recording stopped (reason: %s)", gui_stop_reason_name(reason));
+        gui_record_log_capture_event(app, "INFO", why, GUI_ERROR_CLASS_NONE, 0);
+    }
 
     // Restore normal process priority
     proc_set_priority(PROC_PRIORITY_NORMAL);

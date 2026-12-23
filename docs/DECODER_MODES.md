@@ -126,6 +126,13 @@ See the [RTL-SDR recording and playback guide](RTL-SDR.md#record-a-single-hi-fi-
   `last_color_loss_reason`), not per-row grayscale.
 - After 40 lines without H sync the decoder discards acquisition history and
   reacquires automatically; counters and the capture session are preserved.
+- Cold-start level acquisition (every profile except LaserDisc): when the
+  nominal sync slicer finds no regular H grid — a tape whose FM scale sits
+  outside roughly ±0.14 MHz of nominal — the decoder searches for the tape's
+  real sync-tip and porch levels and reacquires. While it waits for field
+  sync the OSD shows `VHS RF levels acquired; waiting for field sync`
+  (`Beta …` / `SECAM …` / `8mm …` on those profiles). Once locked, normal tracking
+  follows drift.
 
 ## CVBS decoder modes
 
@@ -136,11 +143,11 @@ plugin and the hidden Tape Decode plugin):
 |---|---|---|
 | System (`cvbs_format_t`) | PAL, NTSC, SECAM (auto-detected; manual dropdown persists in `video_system`) | Working. MESECAM is RF-only: a persisted MESECAM pick maps composite/tape decoders to SECAM |
 | Decoder mode | CVBS (baseband) / TAPE (tape-tuned luma kernel + PLL) | CVBS working; TAPE compiled but hidden with the Tape Decode plugin |
-| Tape family (`cvbs_tape_format_t`) | VHS, S-VHS, Betamax, Video8, Hi8, U-matic | Selectable; biases luma kernel sharpness and PLL lock thresholds (S-VHS/Hi8 sharper, U-matic softer). Baseband decode only — these are not RF demodulation profiles |
+| Tape family (`cvbs_tape_format_t`) | VHS, S-VHS, Betamax, Video8, Hi8, U-matic | Selectable; biases luma kernel sharpness and PLL lock thresholds (S-VHS/Hi8 sharper, U-matic softer), and sets Tape Decode's working rate: 20 MSPS (VHS, Betamax, Video8) or 24 MSPS (S-VHS, Hi8, U-matic). A capture more than 2 % faster than that is converted to it before decoding; any other is decoded as it comes. Baseband decode only — these are not RF demodulation profiles |
 | Tape speed (`cvbs_tape_mode_t`) | SP, LP, ELP | Selectable; PLL tuning + smoothing presets |
 | Colour (`cvbs_colour_mode_t`) | OFF (grayscale) / AUTO | Working — burst-gated baseband chroma; SECAM uses the FM-chroma port below |
 | 50 Ω | Off (default) / On | Software correction for PAL and NTSC CVBS captured with the Domesday Duplicator. Enabling it on SECAM selects PAL. SECAM is available again when correction is off. |
-| Levels (`cvbs_level_mode_t`) | AUTO (per-field adaptive) / FIXED (latched after lock) | Working |
+| Levels (`cvbs_level_mode_t`) | AUTO (per-field adaptive) / FIXED (held once the signal has settled) | Working. FIXED shows the Auto levels until the decoder has settled: three whole fields in a row, after lock, that read the same back-porch level as each other and as the decoder's own running level (with 50 Ω on, also the same sync amplitude, for the gain). It then holds that field's levels. If that does not happen within 25 whole fields it holds the Auto levels of that moment. Switching to FIXED while a picture is up holds what is on screen at once |
 | Sync (`cvbs_sync_mode_t`) | AUTO / FIXED (frozen line period after lock) | Working — default is FIXED |
 | OSD (`cvbs_osd_mode_t`) | OFF / MINIMAL / STATS | Working |
 | Frame view (`cvbs_frame_view_t`) | ACTIVE (720×576/486) / FULL (4fsc width, 625/525 lines) | Working |
@@ -293,13 +300,18 @@ compatible). A codec change always restarts on a keyframe.
 | Codec | Server encoding | Client decoding | State |
 |---|---|---|---|
 | H.264 | OpenH264 (always built) | OpenH264 | Working — compatibility default |
-| AV1 | Linux/macOS: host FFmpeg (SVT-AV1/libaom) + hardware (NVENC/AMF/VideoToolbox/VAAPI/QSV) | GPU decoder when it opens, else FFmpeg software | Working where the FFmpeg build provides it; negotiated, never assumed |
-| VP9 | Linux/macOS: host FFmpeg (libvpx) + hardware | as above | Working (same conditions) |
-| HEVC | Linux/macOS: host FFmpeg (libx265) + hardware | as above | Working (license terms reviewed per platform) |
+| AV1 | Linux / macOS Apple Silicon: host FFmpeg (SVT-AV1/libaom) + hardware (NVENC/AMF/VideoToolbox/VAAPI/QSV) | Software decoder (libdav1d/libaom) or a GPU decoder that opens; Windows/Android clients do not offer it | Working where the FFmpeg build provides it; negotiated, never assumed |
+| VP9 | Linux / macOS Apple Silicon: host FFmpeg (libvpx) + hardware | GPU decoder when it opens, else FFmpeg software | Working (same conditions) |
+| HEVC | Linux / macOS Apple Silicon: host FFmpeg (libx265) + hardware; macOS Intel: VideoToolbox | as above | Working (license terms reviewed per platform) |
 
-On Windows and Android, the pinned static minimal FFmpeg (n7.1.3) provides
-**client decoding** for AV1/VP9/HEVC and also includes DCA for LaserDisc DTS.
-Those servers still encode H.264 via OpenH264. Implementation history and boundaries:
+Windows, Android and macOS Intel link the pinned static minimal FFmpeg
+(n7.1.3), which also includes DCA for LaserDisc DTS. On Windows and Android
+it provides **client decoding** for VP9 and HEVC; it has FFmpeg's own AV1
+decoder but no hardware accelerator for it, so those clients do not offer
+AV1. Those servers encode H.264 via OpenH264. The macOS Intel build adds
+libdav1d (AV1 decoding) and VideoToolbox (HEVC encoding where the Mac has
+it, else H.264). Details: [MONITOR_VIDEO_CODECS.md](MONITOR_VIDEO_CODECS.md#minimal-ffmpeg-builds-windows-android-macos-intel).
+Implementation history and boundaries:
 [MONITOR_VIDEO_STAGE1.md](MONITOR_VIDEO_STAGE1.md) (wire framing + I420),
 [MONITOR_VIDEO_STAGE2.md](MONITOR_VIDEO_STAGE2.md) (decoded-frame handoff),
 [MONITOR_VIDEO_CODECS.md](MONITOR_VIDEO_CODECS.md) (negotiation + builds).

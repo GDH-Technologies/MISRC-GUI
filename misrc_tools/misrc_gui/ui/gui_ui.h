@@ -49,6 +49,10 @@
 // UI Layout functions
 void gui_render_layout(gui_app_t *app);
 void gui_handle_interactions(gui_app_t *app);
+
+// True while the pointer is over a CXADC sidebar DC:/Gain: row the wheel
+// steps: main() then keeps the wheel from also scrolling the sidebar.
+bool gui_ui_cxadc_wheel_hover(const gui_app_t *app);
 // Reconcile mode/device constraints immediately after device selection changes.
 void gui_ui_sync_capture_mode_state(gui_app_t *app);
 // True while a text field / editor window owns the keyboard.
@@ -113,6 +117,9 @@ Vector2 gui_ui_get_render_scale(void);
 // raylib without the fork's patch (scripts/patches/raylib-6.0-window-class.patch)
 // still links and runs on X11.
 void gui_ui_prepare_window_platform(void);
+/* Linux: true when InitWindow will open an X11 window, so an X server must be
+ * reachable. False when GLFW will pick native Wayland. */
+bool gui_ui_launch_needs_x11(void);
 // Before gui_ui_prepare_window_platform(): this process's window renders at the
 // output's physical resolution on Wayland (the main window only).
 void gui_ui_request_native_scale(void);
@@ -228,6 +235,10 @@ typedef enum {
     UI_TEXT_FIELD_NET_SERVER_PORT,      // Network server port (digits only)
     UI_TEXT_FIELD_NET_CLIENT_HOST,      // Network client server host (IP/hostname)
     UI_TEXT_FIELD_NET_CLIENT_PORT,      // Network client server port (digits only)
+    UI_TEXT_FIELD_CXADC_DC_A,           // CXADC sidebar DC: value (center_offset), CH A / B
+    UI_TEXT_FIELD_CXADC_DC_B,
+    UI_TEXT_FIELD_CXADC_GAIN_A,         // CXADC sidebar Gain: value (level 0..31), CH A / B
+    UI_TEXT_FIELD_CXADC_GAIN_B,
 } ui_text_field_t;
 
 /* True for a capture-metadata field (edited in the Capture Metadata panel). */

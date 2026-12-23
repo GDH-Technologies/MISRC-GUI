@@ -66,6 +66,9 @@ typedef struct {
     double shelf_gain, shelf_mid, shelf_q;
     bool beta_rotation;
     double hybrid_black_ire, hybrid_span_ire;
+    /* 0/180 degree chroma track rotation (NTSC 8mm) without Beta's level
+     * calibration and active-picture transfer. */
+    bool track_180;
 } rf_profile_t;
 
 /* SP carrier/IRE/burst/geometry parameters from the referenced format snapshot.
@@ -81,11 +84,11 @@ typedef struct {
 static const rf_profile_t rf_profiles[] = {
     {768, 576, 22, 5, GUI_RF_PAL_LINE_US, 4100000.0, 3800000.0, 7000.0, 626953.0,
      5.6, 7.85, GUI_RF_PAL_ACTIVE_START_US, GUI_RF_PAL_ACTIVE_END_US, 100e-9, 400e-9,
-     4300000.0,2900000.0,6500000.0,400000.0,1,2,0,0,0,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL},
+     4300000.0,2900000.0,6500000.0,400000.0,1,2,0,0,0,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL,false},
     {640, 480, 20, 6, GUI_RF_NTSC_LINE_US, 3685714.2857142854, 3400000.0,
      7142.857142857143, 629370.6293706294,
      5.3, 7.8, GUI_RF_NTSC_ACTIVE_START_US, GUI_RF_NTSC_ACTIVE_END_US, 120e-9, 320e-9,
-     3900000.0,2700000.0,6500000.0,400000.0,1,2,13.9794,273755.82,.462088186,false,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
+     3900000.0,2700000.0,6500000.0,400000.0,1,2,13.9794,273755.82,.462088186,false,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC,false},
     /* .NET format-params.snapshot.json NTSC BETAMAX / BETAMAX_HIFI:
      * IRE0/Hz-per-IRE, 688.374kHz color-under, [2,0] quarter-turn rotation,
      * RF cutoffs and 8dB/100kHz shelf. Preview remains bandwidth-reduced;
@@ -93,11 +96,11 @@ static const rf_profile_t rf_profiles[] = {
     {640,480,20,6,GUI_RF_NTSC_LINE_US,3942857.1428571427,3600000.0,
      8571.42857142857,688374.125874126,
      5.3,7.8,GUI_RF_NTSC_ACTIVE_START_US,GUI_RF_NTSC_ACTIVE_END_US,120e-9,320e-9,
-     4200000.0,1600000.0,5380000.0,600000.0,1,2,8.0,100000.0,.5,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
+     4200000.0,1600000.0,5380000.0,600000.0,1,2,8.0,100000.0,.5,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC,false},
     {640,480,20,6,GUI_RF_NTSC_LINE_US,4200000.0,3800000.0,
      10000.0,688374.125874126,
      5.3,7.8,GUI_RF_NTSC_ACTIVE_START_US,GUI_RF_NTSC_ACTIVE_END_US,120e-9,320e-9,
-     4500000.0,2000000.0,5880000.0,350000.0,6,4,8.0,100000.0,.5,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
+     4500000.0,2000000.0,5880000.0,350000.0,6,4,8.0,100000.0,.5,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC,false},
     /* Ordinary NTSC SuperBeta: 4.4MHz sync tip / 5.6MHz peak white
      * (Sencore TT135 service reference), with -40/100 IRE endpoints.
      * Both audio choices share this video modulation; Hi-Fi is routed by the
@@ -106,25 +109,25 @@ static const rf_profile_t rf_profiles[] = {
     {640,480,20,6,GUI_RF_NTSC_LINE_US,4742857.142857143,4400000.0,
      8571.42857142857,688374.125874126,
      5.3,7.8,GUI_RF_NTSC_ACTIVE_START_US,GUI_RF_NTSC_ACTIVE_END_US,120e-9,320e-9,
-     5000000.0,2000000.0,6880000.0,350000.0,6,4,8.0,100000.0,.5,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
+     5000000.0,2000000.0,6880000.0,350000.0,6,4,8.0,100000.0,.5,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC,false},
     {640,480,20,6,GUI_RF_NTSC_LINE_US,4742857.142857143,4400000.0,
      8571.42857142857,688374.125874126,
      5.3,7.8,GUI_RF_NTSC_ACTIVE_START_US,GUI_RF_NTSC_ACTIVE_END_US,120e-9,320e-9,
-     5000000.0,2000000.0,6880000.0,350000.0,6,4,8.0,100000.0,.5,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
+     5000000.0,2000000.0,6880000.0,350000.0,6,4,8.0,100000.0,.5,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC,false},
     /* Native SECAM VHS divides the FM chroma carrier/deviation by four.
      * This is not PAL color-under and not heterodyne MESECAM. The luma
      * modulation and 625/50 geometry are shared with PAL VHS SP. A steeper
      * RF high-pass rejects its higher 1.06/1.10MHz chroma band. */
     {768,576,22,5,GUI_RF_PAL_LINE_US,4100000.0,3800000.0,7000.0,1082031.25,
      5.6,7.85,GUI_RF_PAL_ACTIVE_START_US,GUI_RF_PAL_ACTIVE_END_US,100e-9,400e-9,
-     4300000.0,1600000.0,6500000.0,350000.0,2,4,0,0,0,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL},
+     4300000.0,1600000.0,6500000.0,350000.0,2,4,0,0,0,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL,false},
     /* MESECAM preserves studio FM deviation and inverts the chroma band
      * through the PAL converter LO, 5.060571875MHz. Rest Dr/Db therefore
      * land at 654321.875/810571.875Hz, without PAL head/line rotation.
      * The wider sideband filter is a preview choice, not a recording spec. */
     {768,576,22,5,GUI_RF_PAL_LINE_US,4100000.0,3800000.0,7000.0,732446.875,
      5.6,7.85,GUI_RF_PAL_ACTIVE_START_US,GUI_RF_PAL_ACTIVE_END_US,100e-9,400e-9,
-     4300000.0,1300000.0,6500000.0,600000.0,2,4,0,0,0,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL},
+     4300000.0,1300000.0,6500000.0,600000.0,2,4,0,0,0,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL,false},
     /* Sony EDV-9500: 6.8MHz sync / 9.3MHz 100IRE white, 688kHz C.
      * Use the reduced 20MSPS preview band; upper FM sidebands are omitted.
      * Flat preview de-emphasis deliberately omits Sony's nonlinear LCR
@@ -132,18 +135,18 @@ static const rf_profile_t rf_profiles[] = {
     {640,480,20,6,GUI_RF_NTSC_LINE_US,7514285.714285714,6800000.0,
      17857.14285714286,688374.125874126,
      5.3,7.8,GUI_RF_NTSC_ACTIVE_START_US,GUI_RF_NTSC_ACTIVE_END_US,0,0,
-     8050000.0,4200000.0,9500000.0,350000.0,2,4,0,1000000.0,.70710678,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
+     8050000.0,4200000.0,9500000.0,350000.0,2,4,0,1000000.0,.70710678,true,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC,false},
     /* S-VHS: 5.4MHz sync / 7.0MHz white, ordinary VHS color-under and
      * head rotation. IRE calibration and 2.0--8.98MHz RF band follow
      * vhs-decode's PAL/NTSC S-VHS profiles. The 20MSPS input retains the
      * high carrier; the shared 5MSPS picture path remains bandwidth-reduced. */
     {768,576,22,5,GUI_RF_PAL_LINE_US,5880000.0,5400000.0,11200.0,626953.0,
      5.6,7.85,GUI_RF_PAL_ACTIVE_START_US,GUI_RF_PAL_ACTIVE_END_US,100e-9,400e-9,
-     6200000.0,2000000.0,8980000.0,500000.0,1,2,13.9794,273755.82,.462088186,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL},
+     6200000.0,2000000.0,8980000.0,500000.0,1,2,13.9794,273755.82,.462088186,false,RF_HYBRID_BLACK_IRE_PAL,RF_HYBRID_SPAN_IRE_PAL,false},
     {640,480,20,6,GUI_RF_NTSC_LINE_US,5857142.857142857,5400000.0,
      11428.57142857143,629370.6293706294,
      5.3,7.8,GUI_RF_NTSC_ACTIVE_START_US,GUI_RF_NTSC_ACTIVE_END_US,120e-9,320e-9,
-     6200000.0,2000000.0,8980000.0,500000.0,1,2,13.9794,273755.82,.462088186,false,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC},
+     6200000.0,2000000.0,8980000.0,500000.0,1,2,13.9794,273755.82,.462088186,false,RF_HYBRID_BLACK_IRE_NTSC,RF_HYBRID_SPAN_IRE_NTSC,false},
     /* LaserDisc stores composite video as one FM signal. Its dedicated
      * demodulator supplies IRE directly to the shared line/field timing. */
     {.width=768,.height=576,.active_first=22,.eq_count=5,.line_us=GUI_RF_PAL_LINE_US,
@@ -155,11 +158,59 @@ static const rf_profile_t rf_profiles[] = {
      .blank_hz=0,.sync_hz=-40,.hz_ire=1,.carrier_hz=315000000.0/88.0,
      .burst_start_us=5.3,.burst_end_us=7.8,
      .active_start_us=GUI_RF_NTSC_ACTIVE_START_US,.active_end_us=GUI_RF_NTSC_ACTIVE_END_US,
-     .hybrid_black_ire=RF_HYBRID_BLACK_IRE_NTSC,.hybrid_span_ire=RF_HYBRID_SPAN_IRE_NTSC}
+     .hybrid_black_ire=RF_HYBRID_BLACK_IRE_NTSC,.hybrid_span_ire=RF_HYBRID_SPAN_IRE_NTSC},
+    /* The VHS Hi-Fi IDs (13, 14) are audio-only and have no picture entry. */
+    /* 8mm (IEC 60843-1; vhs-decode format_defs/video8.py): Video8 4.2MHz sync
+     * / 5.4MHz white, Hi8 5.7 / 7.7MHz. PAL sync is -300mV (-42.86 IRE),
+     * NTSC -40 IRE. Color-under 46.875fH (PAL, VHS-style 0/-90 track
+     * rotation) and 47.25fH (NTSC, 0/180). Shelf de-emphasis follows
+     * vhs-decode; the system's linear shelf is the VHS preview's. The AFM
+     * Hi-Fi carriers at 1.5/1.7MHz sit under the luma band: the RF
+     * high-pass corners (Video8 0.9MHz under sync, as PAL VHS) keep them
+     * out of the 5MSPS luma window. RF/chroma bandwidths are preview
+     * engineering choices, not tape standards. */
+    [GUI_RF_PROFILE_PAL_VIDEO8]={.width=768,.height=576,.active_first=22,.eq_count=5,
+     .line_us=GUI_RF_PAL_LINE_US,.blank_hz=4560000.0,.sync_hz=4200000.0,.hz_ire=8400.0,
+     .carrier_hz=732421.875,.burst_start_us=5.6,.burst_end_us=7.85,
+     .active_start_us=GUI_RF_PAL_ACTIVE_START_US,.active_end_us=GUI_RF_PAL_ACTIVE_END_US,
+     .deemph_zero=100e-9,.deemph_pole=400e-9,
+     .fm_center=4800000.0,.rf_low=3300000.0,.rf_high=7150000.0,.chroma_lowpass=400000.0,
+     .rf_highpass_sections=1,.chroma_sections=2,
+     .shelf_gain=11.5794,.shelf_mid=273755.82,.shelf_q=.4613901,
+     .hybrid_black_ire=RF_HYBRID_BLACK_IRE_PAL,.hybrid_span_ire=RF_HYBRID_SPAN_IRE_PAL},
+    [GUI_RF_PROFILE_NTSC_VIDEO8]={.width=640,.height=480,.active_first=20,.eq_count=6,
+     .line_us=GUI_RF_NTSC_LINE_US,.blank_hz=4542857.142857143,.sync_hz=4200000.0,
+     .hz_ire=8571.42857142857,.carrier_hz=743444.0559440559,.burst_start_us=5.3,.burst_end_us=7.8,
+     .active_start_us=GUI_RF_NTSC_ACTIVE_START_US,.active_end_us=GUI_RF_NTSC_ACTIVE_END_US,
+     .deemph_zero=120e-9,.deemph_pole=320e-9,
+     .fm_center=4800000.0,.rf_low=3300000.0,.rf_high=7150000.0,.chroma_lowpass=400000.0,
+     .rf_highpass_sections=1,.chroma_sections=2,
+     .shelf_gain=11.5794,.shelf_mid=273755.82,.shelf_q=.4613901,
+     .hybrid_black_ire=RF_HYBRID_BLACK_IRE_NTSC,.hybrid_span_ire=RF_HYBRID_SPAN_IRE_NTSC,
+     .track_180=true},
+    [GUI_RF_PROFILE_PAL_HI8]={.width=768,.height=576,.active_first=22,.eq_count=5,
+     .line_us=GUI_RF_PAL_LINE_US,.blank_hz=6300000.0,.sync_hz=5700000.0,.hz_ire=14000.0,
+     .carrier_hz=732421.875,.burst_start_us=5.6,.burst_end_us=7.85,
+     .active_start_us=GUI_RF_PAL_ACTIVE_START_US,.active_end_us=GUI_RF_PAL_ACTIVE_END_US,
+     .deemph_zero=100e-9,.deemph_pole=400e-9,
+     .fm_center=6700000.0,.rf_low=2500000.0,.rf_high=9300000.0,.chroma_lowpass=400000.0,
+     .rf_highpass_sections=1,.chroma_sections=2,
+     .shelf_gain=11.5794,.shelf_mid=760000.0,.shelf_q=.5,
+     .hybrid_black_ire=RF_HYBRID_BLACK_IRE_PAL,.hybrid_span_ire=RF_HYBRID_SPAN_IRE_PAL},
+    [GUI_RF_PROFILE_NTSC_HI8]={.width=640,.height=480,.active_first=20,.eq_count=6,
+     .line_us=GUI_RF_NTSC_LINE_US,.blank_hz=6271428.571428571,.sync_hz=5700000.0,
+     .hz_ire=14285.71428571429,.carrier_hz=743444.0559440559,.burst_start_us=5.3,.burst_end_us=7.8,
+     .active_start_us=GUI_RF_NTSC_ACTIVE_START_US,.active_end_us=GUI_RF_NTSC_ACTIVE_END_US,
+     .deemph_zero=120e-9,.deemph_pole=320e-9,
+     .fm_center=6700000.0,.rf_low=2500000.0,.rf_high=9300000.0,.chroma_lowpass=400000.0,
+     .rf_highpass_sections=1,.chroma_sections=2,
+     .shelf_gain=11.5794,.shelf_mid=760000.0,.shelf_q=.5,
+     .hybrid_black_ire=RF_HYBRID_BLACK_IRE_NTSC,.hybrid_span_ire=RF_HYBRID_SPAN_IRE_NTSC,
+     .track_180=true}
 };
 
-_Static_assert(sizeof(rf_profiles)/sizeof(rf_profiles[0])==GUI_RF_PROFILE_NTSC_VHS_HIFI,
-               "RF picture profile table must match the video profile IDs");
+_Static_assert(sizeof(rf_profiles)/sizeof(rf_profiles[0])==GUI_RF_PROFILE_COUNT,
+               "RF picture profile table must cover every profile ID");
 
 static bool rf_profile_valid(gui_rf_profile_t profile) {
     return profile>=GUI_RF_PROFILE_PAL_VHS && profile<GUI_RF_PROFILE_COUNT;
@@ -173,6 +224,7 @@ gui_rf_format_t gui_rf_profile_format(gui_rf_profile_t profile) {
     return profile==GUI_RF_PROFILE_PAL_VHS || profile==GUI_RF_PROFILE_SECAM_VHS
         || profile==GUI_RF_PROFILE_MESECAM_VHS || profile==GUI_RF_PROFILE_PAL_SVHS
         || profile==GUI_RF_PROFILE_PAL_LASERDISC || profile==GUI_RF_PROFILE_PAL_VHS_HIFI
+        || profile==GUI_RF_PROFILE_PAL_VIDEO8 || profile==GUI_RF_PROFILE_PAL_HI8
         ? GUI_RF_PAL : GUI_RF_NTSC;
 }
 
@@ -182,14 +234,16 @@ static bool rf_secam_fm(const gui_rf_decoder_t *d);
 const char *gui_rf_profile_name(gui_rf_profile_t profile) {
     static const char *names[]={"PAL VHS SP","NTSC VHS SP","NTSC Betamax","NTSC Beta Hi-Fi",
         "NTSC SuperBeta","NTSC SuperBeta Hi-Fi","SECAM VHS SP","MESECAM VHS SP","NTSC ED Beta",
-        "PAL S-VHS","NTSC S-VHS","PAL LaserDisc","NTSC LaserDisc","NTSC VHS Hi-Fi","PAL VHS Hi-Fi"};
+        "PAL S-VHS","NTSC S-VHS","PAL LaserDisc","NTSC LaserDisc","NTSC VHS Hi-Fi","PAL VHS Hi-Fi",
+        "PAL Video8","NTSC Video8","PAL Hi8","NTSC Hi8"};
+    _Static_assert(sizeof(names)/sizeof(names[0])==GUI_RF_PROFILE_COUNT,"one name per RF profile");
     return rf_profile_valid(profile) ? names[profile] : "Unknown RF profile";
 }
 
 bool gui_rf_profile_has_hifi(gui_rf_profile_t profile) {
     return profile==GUI_RF_PROFILE_NTSC_BETAMAX_HIFI ||
            profile==GUI_RF_PROFILE_NTSC_SUPERBETA_HIFI || profile==GUI_RF_PROFILE_NTSC_ED_BETA ||
-           gui_rf_profile_is_audio_only(profile);
+           gui_rf_profile_is_audio_only(profile) || gui_rf_profile_is_8mm(profile);
 }
 
 typedef struct {
@@ -269,6 +323,7 @@ struct gui_rf_decoder {
     double h_width_avg;   /* running H pulse width (5 MSPS samples): NTSC midpoint / PAL rising-edge timing */
     double first_eq, last_pulse, last_pulse_end, first_v;
     int eq_run, v_run, candidate_v_run, good_h;
+    bool eq_stepped;   /* this EQ train already absorbed its one head-switch time step */
     bool have_short_broad, have_split_broad, split_broad_weak;
     double short_broad_start, short_broad_end, split_broad_start;
     double split_tail_start, split_tail_end;
@@ -304,6 +359,19 @@ struct gui_rf_decoder {
 
 static bool rf_laserdisc(const gui_rf_decoder_t *d) {
     return d->profile==GUI_RF_PROFILE_PAL_LASERDISC || d->profile==GUI_RF_PROFILE_NTSC_LASERDISC;
+}
+
+/* An EQ train that can open a vertical: three measured half-line equalizers,
+ * or, when it absorbed a head-switch time step, the format's full count. A
+ * stepped train missing its first pulse to a dropout would otherwise take the
+ * second equalizer, half a line late, for the EQ/H parity reference. */
+static bool rf_eq_train_ready(const gui_rf_decoder_t *d) {
+    return d->eq_run>=3 && (!d->eq_stepped || d->eq_run>=d->p.eq_count);
+}
+
+static bool rf_8mm(const gui_rf_decoder_t *d) {
+    return d->profile==GUI_RF_PROFILE_PAL_VIDEO8 || d->profile==GUI_RF_PROFILE_NTSC_VIDEO8
+        || d->profile==GUI_RF_PROFILE_PAL_HI8 || d->profile==GUI_RF_PROFILE_NTSC_HI8;
 }
 
 static bool rf_native_secam(const gui_rf_decoder_t *d) {
@@ -605,6 +673,19 @@ static double rf_track_coherence(const rf_complex_t *burst, const double *magnit
     return n ? hypot(re,im)/n : 0.0;
 }
 
+/* Coherence of unit burst phasors after removing `step` radians per line.
+ * Incremental rotation: one complex multiply per line, no per-line sincos. */
+static double rf_step_coherence(const rf_complex_t *unit, const bool *valid,
+                                int rows, double step) {
+    const double c=cos(step), s=-sin(step);
+    double rr=1.0, ri=0.0, re=0.0, im=0.0; int n=0;
+    for (int y=0; y<rows; ++y) {
+        if (valid[y]) { re+=unit[y].re*rr-unit[y].im*ri; im+=unit[y].re*ri+unit[y].im*rr; n++; }
+        const double t=rr*c-ri*s; ri=rr*s+ri*c; rr=t;
+    }
+    return n ? hypot(re,im)/n : 0.0;
+}
+
 static void rf_color_loss(gui_rf_decoder_t *d, const char *reason) {
     if (d->status.color_locked) {
         d->status.color_losses++;
@@ -635,6 +716,7 @@ static void rf_reacquire_sync(gui_rf_decoder_t *d) {
     d->v_head=d->v_count=0;
     d->in_pulse=false;d->last_kind=RF_PULSE_NONE;
     d->eq_run=d->v_run=d->candidate_v_run=0;
+    d->eq_stepped=false;
     d->have_short_broad=d->have_split_broad=false;
     d->split_follow_count=0;
     d->ready_fields=0;d->have_field=false;
@@ -1689,7 +1771,8 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
     }
     /* Beta uses 180/0 degrees per line rather than VHS NTSC +/-90.
      * Infer the recorded track from measured burst cadence, never parity. */
-    double track_step = laserdisc ? 0.0 : d->p.beta_rotation ? (dot_sum<0.0 ? RF_PI : 0.0)
+    /* NTSC 8mm records 0/180 degrees per line, as Beta. */
+    double track_step = laserdisc ? 0.0 : d->p.beta_rotation || d->p.track_180 ? (dot_sum<0.0 ? RF_PI : 0.0)
         : d->format==GUI_RF_PAL ? (abs_dot>abs_cross ? -RF_PI*.5 : 0.0)
         : (cross_sum>=0.0 ? RF_PI*.5 : -RF_PI*.5);
     /* Track flywheel (as SECAM's line identification): a recording's heads
@@ -1710,9 +1793,48 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
             d->track_mem[tp]=track_step; d->track_streak[tp]=1; d->track_known[tp]=true;
         }
     }
+    /* Colour-under frequency offset. The burst phase model assumes a
+     * carrier of exactly the format's H multiple (PAL VHS 40.125 fH). A
+     * recorder whose chroma reference was not locked to its source burst
+     * puts the carrier off that multiple: the Tugs PAL tape runs 133 Hz
+     * (2.1e-4) high, a steady ~3 degrees per line, ~2.5 turns over a field.
+     * Every burst was present yet the field's coherence fell to 0.07-0.11
+     * (acquire 0.40) and the whole tape decoded black-and-white; a VCR's
+     * burst-locked APC and vhs-decode follow such an offset. Take the
+     * residual per-line step that maximises this field's burst coherence,
+     * within +-10 degrees per line (~+-430 Hz; far inside the 90-degree
+     * track steps), zero included: coherence never falls below the plain
+     * track rotation's. A slope fitted from bursts two lines apart was
+     * tried first and dropped: on the Teletext Italy PAL tape (no offset)
+     * head-switch phase wander biased it +-0.1-0.8 degrees per line and
+     * the mean coherence fell 0.67 -> 0.56. Noise and monochrome stay far
+     * below the hold coherence: one fitted slope cannot align random
+     * bursts. 1-degree grid (inside the ~1.2-degree main lobe of a
+     * 300-line field), then 0.1 degree around the best. */
+    double line_drift=0.0;
+    if (!laserdisc && burst_count>8) {
+        rf_complex_t unit[RF_MAX_LINES];
+        for (int y=0; y<rows; ++y) {
+            if (!valid[y]) { unit[y].re=unit[y].im=0.0; continue; }
+            unit[y]=rf_rotate(burst[y],-track_step*y);
+            unit[y].re/=magnitudes[y]; unit[y].im/=magnitudes[y];
+        }
+        const double grid=RF_PI/180.0;
+        double best=rf_step_coherence(unit,valid,rows,0.0);
+        for (int i=-10; i<=10; ++i) if (i) {
+            const double c=rf_step_coherence(unit,valid,rows,i*grid);
+            if (c>best) { best=c; line_drift=i*grid; }
+        }
+        const double center=line_drift;
+        for (int i=-9; i<=9; ++i) if (i) {
+            const double c=rf_step_coherence(unit,valid,rows,center+i*grid*.1);
+            if (c>best) { best=c; line_drift=center+i*grid*.1; }
+        }
+    }
+    const double line_step=track_step+line_drift;
     rf_complex_t common={0,0};
     for (int y=0; y<rows; ++y) {
-        corrected[y]=rf_rotate(burst[y], -track_step*y);
+        corrected[y]=rf_rotate(burst[y], -line_step*y);
         if (valid[y]) { common.re+=corrected[y].re/magnitudes[y];
                        common.im+=corrected[y].im/magnitudes[y]; }
     }
@@ -1847,7 +1969,7 @@ static bool rf_render_field(gui_rf_decoder_t *d, double field_start, int parity,
                 if(amplitude_weight) gain[y]=(150.0/700.0)/(amplitude/amplitude_weight);
                 if(weight) {
                     if(hypot(sum.re,sum.im)>.65*weight) {
-                        phase=-atan2(sum.im,sum.re)-track_step*y;
+                        phase=-atan2(sum.im,sum.re)-line_step*y;
                         phase_supported=true;
                     }
                 }
@@ -2125,7 +2247,7 @@ static void rf_commit_pulse_mode(gui_rf_decoder_t *d, double start, double end,
     }
     if (kind==RF_PULSE_NONE) {
         if (allow_recovery && !d->have_split_broad && d->last_kind==RF_PULSE_EQ
-            && d->eq_run>=3 && d->last_h>0.0 && d->first_eq-d->last_h<=nominal*2.1
+            && rf_eq_train_ready(d) && d->last_h>0.0 && d->first_eq-d->last_h<=nominal*2.1
             && fabs(spacing-nominal*.5)<nominal*.12 && us>=13.0 && us<19.0) {
             d->have_short_broad=true;d->short_broad_start=start;d->short_broad_end=end;
         }
@@ -2263,18 +2385,43 @@ static void rf_commit_pulse_mode(gui_rf_decoder_t *d, double start, double end,
         d->status.h_locked=d->good_h>=20;
         d->eq_run=0; d->v_run=0;
     } else if (kind==RF_PULSE_EQ) {
-        if (d->last_kind==RF_PULSE_EQ && fabs(spacing-nominal*.5)<nominal*.12)
+        /* A tape whose line rate is off nominal (Tugs PAL tape: 63.95 us
+         * lines, 10-15 us short per field) catches up at the head switch, in
+         * one time step. When the playback deck switches inside the pre-EQ
+         * train (there: after its 3rd / 4th pulse, every field), only one or
+         * two equalizers follow on the new timing and the train never
+         * reached three, so every field was rejected for EQ cadence. The DdD
+         * PAL high-gain test tape steps 6-8 us before its last pre-EQ: 111
+         * of 400 fields over 8 s were rejected. One step of 0.12-0.25 line
+         * (8-16 us) per train, after at least two measured half-line
+         * equalizers, continues the count; the train then needs its full
+         * count (rf_eq_train_ready). k=2 covers a backward step whose first
+         * equalizer fell inside the ripple window above. first_eq stays on
+         * the pre-step grid, the same timing as last_h, so the EQ/H parity
+         * test is unaffected. LaserDisc has no head switch. */
+        double step=spacing-nominal*.5;
+        int stepped=0;
+        if (d->last_kind==RF_PULSE_EQ && !d->eq_stepped && !rf_laserdisc(d)) {
+            if (d->eq_run>=2 && spacing>=nominal*.35 && fabs(step)>=nominal*.12
+                && fabs(step)<nominal*.25)
+                stepped=1;
+            else if (d->eq_run>=3 && spacing-nominal>=-nominal*.25
+                     && spacing-nominal<-nominal*.12)
+                stepped=2;
+        }
+        if (d->last_kind==RF_PULSE_EQ && fabs(step)<nominal*.12)
             d->eq_run++;
-        else { d->eq_run=1; d->first_eq=start; }
+        else if (stepped) { d->eq_run+=stepped; d->eq_stepped=true; }
+        else { d->eq_run=1; d->first_eq=start; d->eq_stepped=false; }
         d->v_run=0;
     } else if (kind==RF_PULSE_V) {
         /* Broad pulses may confirm an intact preceding EQ train after a
          * fragmented first broad pulse. H or an isolated EQ invalidates that
          * origin: later broad pulses must not revive its stale first_eq. */
-        if (d->eq_run>=3 && d->last_kind==RF_PULSE_V
+        if (rf_eq_train_ready(d) && d->last_kind==RF_PULSE_V
             && fabs(spacing-nominal*.5)<nominal*.12)
             d->v_run++;
-        else if (d->last_kind==RF_PULSE_EQ && d->eq_run>=3
+        else if (d->last_kind==RF_PULSE_EQ && rf_eq_train_ready(d)
                  && fabs(spacing-nominal*.5)<nominal*.12) {
             d->v_run=1; d->first_v=start;
         } else d->v_run=0;
@@ -2292,9 +2439,14 @@ static void rf_commit_pulse(gui_rf_decoder_t *d, double start, double end,
 
 /* Beta's two video modulations need different nominal FM levels. A mismatched
  * profile can put the initial slicer below every sync tip, before ordinary
- * H-based level tracking has any chance to run. This bounded acquisition path
- * only reads the existing working-rate rings after field progress stops. It
- * never changes RF filters, profile, pulse classes or field acceptance rules. */
+ * H-based level tracking has any chance to run. A VHS / S-VHS recording whose
+ * FM carrier sits off the format's nominal levels has the same failure: an
+ * NTSC VHS SP tape with a 3.89 MHz sync tip and 4.20 MHz porch (nominal 3.40 /
+ * 3.69 MHz) never crosses the 3.54 MHz initial slicer, so the decoder showed
+ * no H pulse at all while vhs-decode decoded the same RF. This bounded
+ * acquisition path only reads the existing working-rate rings after field
+ * progress stops. It never changes RF filters, profile, pulse classes or field
+ * acceptance rules. */
 static bool rf_level_finite(float value) {
     uint32_t bits;
     memcpy(&bits,&value,sizeof(bits));
@@ -2417,8 +2569,9 @@ static void rf_prepare_display_levels(gui_rf_decoder_t *d) {
     d->display_level_search_after=0;
 }
 
-static void rf_acquire_beta_levels(gui_rf_decoder_t *d) {
-    if((!d->p.beta_rotation && !rf_secam_fm(d)) || !d->have_low || d->low_last<d->level_search_after) return;
+static void rf_acquire_levels(gui_rf_decoder_t *d) {
+    if(rf_laserdisc(d) || !d->have_low || d->low_last<d->level_search_after) return;
+    const bool vhs=!d->p.beta_rotation && !rf_secam_fm(d);
     /* Healthy fields take the original path, including its exact level updates.
      * A stale H lock alone is insufficient: H-only input has no field progress. */
     if(d->status.fields_decoded && d->low_last>=d->last_level_field
@@ -2427,6 +2580,14 @@ static void rf_acquire_beta_levels(gui_rf_decoder_t *d) {
     if(d->low_last-d->low_first<window) return;
     d->level_search_after=d->low_last+RF_LEVEL_GRACE;
     uint64_t first=d->low_last-window;
+    /* VHS / S-VHS keep fixed profile levels whenever the current slicer still
+     * yields a dense, regular H grid: stalled fields then have another cause,
+     * and their H state must not be discarded every grace interval. */
+    if(vhs) {
+        double sync_level,blank_level;
+        if(rf_level_measure(d,first,d->low_last,(d->sync_est+d->blank_est)*.5,
+                            &sync_level,&blank_level)) return;
+    }
     float samples[RF_LEVEL_POINTS];
     for(int n=0;n<RF_LEVEL_POINTS;++n) {
         uint64_t at=first+window*(uint64_t)n/RF_LEVEL_POINTS;
@@ -2452,7 +2613,7 @@ static void rf_acquire_beta_levels(gui_rf_decoder_t *d) {
         d->blank_est=d->blank_anchor=blank_level;
         d->previous_sync=d->sync_y;
         snprintf(d->status.reason,sizeof(d->status.reason),"%s RF levels acquired; waiting for field sync",
-                 rf_secam_fm(d) ? "SECAM" : "Beta");
+                 rf_secam_fm(d) ? "SECAM" : rf_8mm(d) ? "8mm" : vhs ? "VHS" : "Beta");
         return;
     }
 }
@@ -2599,7 +2760,8 @@ void gui_rf_decoder_reset_profile(gui_rf_decoder_t *d, gui_rf_profile_t profile)
     d->sync_luma_delay=d->luma_delay;
     d->sync_alpha=(float)exp(-2.0*RF_PI*500000.0/RF_VIDEO_RATE);
     d->sync_delay=d->sync_luma_delay+d->sync_alpha/(1.0-d->sync_alpha);
-    if ((d->format==GUI_RF_NTSC || profile==GUI_RF_PROFILE_PAL_SVHS) && gui_rf_deemph_coefficients(RF_VIDEO_RATE,
+    if ((d->format==GUI_RF_NTSC || profile==GUI_RF_PROFILE_PAL_SVHS || gui_rf_profile_is_8mm(profile)) &&
+        gui_rf_deemph_coefficients(RF_VIDEO_RATE,
             d->p.shelf_gain,d->p.shelf_mid,d->p.shelf_q,&d->luma_deemph.b0,&d->luma_deemph.b1,&d->luma_deemph.b2,
             &d->luma_deemph.a1,&d->luma_deemph.a2)) {
         d->use_shelf_deemph=true;
@@ -3038,7 +3200,7 @@ void gui_rf_decoder_process(gui_rf_decoder_t *d, const float *samples, size_t co
                 }
                 if (i<chunks && threaded) d->lane_runner.wait(d->lane_runner.context);
             }
-            rf_acquire_beta_levels(d);
+            rf_acquire_levels(d);
             return;
         }
     }
@@ -3158,5 +3320,5 @@ void gui_rf_decoder_process(gui_rf_decoder_t *d, const float *samples, size_t co
         d->y_cos=cs[0];d->c_cos=cs[1];d->y_sin=sn[0];d->c_sin=sn[1];
     }
 #endif
-    rf_acquire_beta_levels(d);
+    rf_acquire_levels(d);
 }

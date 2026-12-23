@@ -713,6 +713,10 @@ jobs:
 
       - name: Build misrc_gui + CLI tools
         if: matrix.runner.os != 'Windows' && env.PROMOTED != 'true'
+        # air0 has no CX card: skip the client library upstream's script would
+        # download and build there (Reece, 2026-12-23). No effect on Linux.
+        env:
+          MISRC_SKIP_CXADC_CLIENT: "1"
         run: bash scripts/build-local.sh --all
 
       # ----------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 /build-android/
 /build-appimage-local/
 /build-ci/
+/build-web/
 /build-gha/
 /build-local/
 /builddir/

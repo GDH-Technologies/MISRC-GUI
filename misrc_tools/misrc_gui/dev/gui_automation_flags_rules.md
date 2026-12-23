@@ -47,6 +47,18 @@ GUI autoload trigger flag.**
 - Test Gen tape format (waveform Fmt button, FM RF panels): `--gen-format
   <vhs|svhs|betamax|video8|hi8|0-4>`; config key `gen_tape_format` (0-4). [2026-11-03]
 - Device selection: `--select-device <index-or-name>` (+ persisted pick).
+- Devices that are not attached: `--simulate-device <kind>[+drops][+armfail]` (repeatable;
+  Linux/macOS builds; input/gui_device_sim.h). Kinds `magewell` (= `magewell-hdmi`), `magewell-dvi`,
+  `magewell-aio`, `magewell-dual-dvi`, `magewell-nosdk`. Logs `[SIM] simulated device: <kind>`;
+  combine with `--select-device Magewell` (Dual DVI channels: `00-0` / `00-1`).
+  Kind `cxadc` (Linux; up to 2, cxadc0/cxadc1): a CX2388x card carrying Test Gen tape RF, modifiers
+  `+pal|+ntsc`, `+vhs|+svhs|+betamax|+video8|+hi8`, `+40m`; combine with `--select-device CXADC`. [2026-12-15]
+  Kind `cxadc-clockgen` (Linux): two cxadc cards plus simulated CXADC ADC ClockGen audio
+  (cxadc modifiers apply); `--select-device "CXADC Clockgen"`. Stand-ins for every other Mode
+  (Test Gen samples, no USB): `misrc` (= `hsdaoh`, `--select-device "MISRC (simulated)"`),
+  `misrc-clockgen` (Linux, `--select-device "[MISRC] Clockgen"`), `fx3` (`FX3ADC`), `ddd`
+  (`Domesday`), `ddd-clockgen` (Linux, `--select-device "Clockgen (simulated)"`), `rtlsdr`
+  (`RTL-SDR`). Logs `[SIM] stand-in capture: ...`. [2026-12-15]
 - Capture start: `--auto-capture`; record cycle: `--auto-record <seconds>`.
 - Whole settings panel: `--config <file>` — every `gui_settings_t` key
   (capture A/B, FLAC, resample, audio outputs, UI scale, net mode, ...).
@@ -61,6 +73,14 @@ GUI autoload trigger flag.**
 - Playback position: `--seek [a:|b:]<hh:mm:ss[.fff]|mm:ss|seconds>` (the playback
   row's timecode; once playback runs; `[AUTO] --seek:` log lines). With
   `--auto-pause 0` it opens paused there. [2026-12-04]
+- Magewell raw ADC (Windows with `mwadc_ffi.dll`, or `--simulate-device magewell` on Linux/macOS), settings-panel rows: CH A / CH B input
+  `mwadc_input_a|b` (index into `gui_mwadc_inputs[]`, B `-1` = off), anti-alias `mwadc_aa_mhz` (0 = off), analog input offset `mwadc_input_offset` (120 default, 60, 0, -60 ADC codes), rate `mwadc_rate_hz`; level
+  sliders (no calibration; applied live while capturing): analog gain `mwadc_afe_gain` (0-31,
+  31 = normal and the maximum), digital gain per ADC `mwadc_gain0..2` (2.8 fixed point, 256 = 1.0;
+  minimum 256 for ADC0 and 128 for ADC1/2, max 1023), offset per ADC `mwadc_offset0..2` (added before
+  the gain, quarter ADC codes -2047..+2048, default 0 = raw ADC code; the digital gain zooms around it) [2026-11-28]. The line-in always runs (audio CH1/CH2; the GUI's audio outputs decide what is
+  written); the CH3/CH4, quad and 3/4 audio outputs are greyed "N/A" and write nothing while a
+  Magewell card is selected, their saved toggles kept. [2026-11-20]
 - Overwrite confirmation popup: `overwrite_files` config key (documented in
   `--auto-record` usage as the unattended-run requirement).
 - Panel views (sidebar Layout/Left/Right/View, incl. the composite
@@ -94,6 +114,12 @@ GUI autoload trigger flag.**
       - `band=fm|air|2m|marine|70cm|pmr`, `gain=auto|<dB 0..60>`, `agc=on|off`, `rate=0.25M|1.024M|1.2M|1.536M|2.0M|2.048M|2.4M`.
     - Logs `[AUTO] --radio`, `[AUTO] --radio settings: ...` and `[AUTO] Radio panel: ...`. [2026-11-27]
 - Radio panel SDR Band dropdown + MHz frequency box: no new flag (the SDR frequency is the `rtlsdr_freq_hz` config key; the mode is `demod_mode`). RTL-SDR stock layout (CH1 single Radio on the first RTL-SDR capture): `--rtl-layout on|off`. [2026-11-27]
+- CXADC sidebar Gain: stepper and 6dB: toggle (per channel, under DC:): config keys
+  `cxadc_level_a|b` (0..31, -1 = leave the driver's value) and `cxadc_sixdb_a|b`
+  (0/1 or true/false, -1 = leave). Written to the cards at capture start; logs
+  `[CXADC] card N gain: level=X sixdb=Y`. [2026-12-10] The Gain: and DC: values are also typed
+  fields and wheel targets (2026-12-15); typed Gain goes to the same `cxadc_level_a|b` key. DC:
+  (driver `center_offset`) still has no flag or config key, as before.
 - Player-mode name hints (automatic, no control; off switch for tests):
   - Flag: `--name-hints on|off` (default on; logs `[AUTO] --name-hints` and `[AUTO] name hint: channel X -> ...` when applied). [2026-11-26]
 - View rename (2026-11-26): "Demod" is now "Radio" (`--panel-view ...radio`); the old name `demod` still parses.
@@ -125,15 +151,21 @@ GUI autoload trigger flag.**
   plays; out <= in, other keys or values print the accepted form and exit 1;
   logs `[AUTO] --markers`). Keys I / O set IN / OUT at the playhead. The
   copied command is also logged as `[CUT] ... FLAC-Chop command:`. [2026-11-19]
+  The command starts with FLAC-Chop's own path (`gui_cut_flac_chop_locate`:
+  settings `flac_chop_path`, then the release install places, then PATH), and
+  the status bar leads with the IN / OUT samples; when FLAC-Chop is not found
+  the command says `flac-chop` and stderr logs `[CUT] FLAC-Chop not found`.
+  [2026-12-20]
 - Saved per-channel panel setup (settings `panel_view_a/b`, `video_decoder_a/b`):
   restored at launch before `--panel-view`, which still overrides it; logs
   `[AUTO] saved panels: ...`. The Video decoder button has no own flag yet
   (the saved `video_decoder_*` key is its launch state). [2026-11-19]
 - Hi-Fi on CH3/4 + HiFi panel (Source / Format / Span buttons):
   - Flag: `--hifi <key=value,...>`.
-    - `decode=off|auto|pal|ntsc|beta`: the HiFi panel Decoder button (settings `hifi34_enabled` + `hifi34_format`). Off by default: nothing decodes until picked (2026-11-26).
+    - `decode=off|auto|pal|ntsc|beta|8mm-pal|8mm-ntsc`: the HiFi panel Decoder button (settings `hifi34_enabled` + `hifi34_format`). Off by default: nothing decodes until picked (2026-11-26).
     - `src=auto|a|b`: settings `hifi34_source`, 0 to 2.
-    - `fmt=auto|pal|ntsc|beta`: settings `hifi34_format`, 0 to 3.
+    - `fmt=auto|pal|ntsc|beta|8mm-pal|8mm-ntsc`: settings `hifi34_format`, 0 to 5
+      (4 / 5 = 8mm PAL / NTSC AFM, Video8 and Hi8; picked by hand, not by Auto). [2026-12-15]
     - `span=10|20|50|100|250|500|1000|2000`: HiFi panel span in ms, for panels created after it.
   - Logs `[AUTO] --hifi`. Bad keys or values print the accepted form and exit 1.
   - The panel view is `hifi` (`--panel-view b:hifi,waveform`).
@@ -148,7 +180,7 @@ GUI autoload trigger flag.**
   - `MISRC_PANEL_FULLSCREEN=1` (diagnostics) selects that mode on desktop.
   - Added 2026-11-26.
 - Video panel decoder mode (the Decoder cycle, System, RF Format family):
-  - Flag: `--video decoder=cvbs|rf,system=pal|ntsc|secam|mesecam,format=vhs|betamax|laserdisc` (any subset).
+  - Flag: `--video decoder=cvbs|rf,system=pal|ntsc|secam|mesecam,format=vhs|betamax|laserdisc|video8|hi8|8mm` (any subset). `video8` / `hi8` select the 8mm family and its Preset; `8mm` keeps the preset. The saved panel spec stores the 8mm family as `video8` or `hi8`, so the Preset persists.
   - Applied to every new Video panel and again after a saved setup is restored, so the flag wins.
   - Logs `[AUTO] --video` and `[AUTO] Video panel: <spec>`. [2026-11-27]
 - Video panel Frame button (Active / Full, all three decoders):
@@ -202,3 +234,4 @@ GUI autoload trigger flag.**
   - Flag: `--titlebar app|system`. `app` (default) = caption drawn by the app in the top bar's COLOR_TOOLBAR_BG with icon, title and min / max / close (gui_ui.c TitleBar, gui_win32_modal.c hit test: native drag / snap / double-click / resize kept). `system` = the Windows dark caption. Overrides the saved setting `titlebar_app` (config key only, default true; internal toggle with NO Settings menu option: harrypm 2026-11-30 "remove the added menu option for title bar, I wanted the code kept internal"). Strip colour: uniform (40, 40, 47), a touch darker than the top bar. Logs `[AUTO] --titlebar`. Windows only; no effect elsewhere. [2026-11-30]
 - Level autostop trigger channel (harrypm 2026-11-30: "Add small on the left side A/B box to select channel for trigger targeting for auto level trigger stop"): A/B box `LevelAutostopChannel` on the left of the Trigger Level / Trigger Time row in the record-limit (timer) window; settings key `level_autostop_channel` (0 = A default, 1 = B) via `--config`, also in the M-Client remote settings table. Clickable only while Level autostop is ON. [2026-11-30]
 - Title-bar button click (diagnostics / tests): env `MISRC_DEBUG_CAPTION_CLICK=<min|max|close>@<seconds>` clicks that app-drawn title-bar button once (press frame, then release frame) through the normal UI click path via the mouse override; no OS input. Logs `[CAPTION] debug press ...` and `[CAPTION] TitleBar<Min|Max|Close>`. Windows integration check: `misrc_tools/test/win_caption_buttons_check.ps1` (own instance, window messages to its handle only). [2026-12-01]
+- Debug mode (diagnostics / tests): `--debug` turns on every verbose log and trace, raylib's log and, on Windows, the console; `--debug-log <file>` writes all of it to `<file>` instead (started empty by a new run, continued by an instance the program restarted itself). Both work anywhere on the command line and log a `[DEBUG] MISRC GUI <version> debug log` header, then `[DEBUG] settings file: <path>`. `--debug-log` without a file name exits 1. Not included: the `MISRC_DEBUG_*` automation switches above, which change what the program does. Windows, macOS and Linux; guide `docs/DEBUGGING.md`; tests `gui_debug`, `debug_cli`. [2026-12-21]

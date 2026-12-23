@@ -17,7 +17,7 @@ builds fail at configure time if FFTW is missing.
 Install FFTW development packages before running Meson:
 
 - Debian/Ubuntu/Linux Mint: `libfftw3-dev`
-- macOS (Homebrew): `fftw`
+- macOS (Homebrew): `fftw`. On an Intel Mac its `libomp` dependency builds from source; `scripts/build-fftw-static.sh` builds a static FFTW instead, as the CI's Intel job does (see INSTALLATION.md)
 - MSYS2 UCRT64 x86_64: `mingw-w64-ucrt-x86_64-fftw`
 - MSYS2 MinGW arm64: `mingw-w64-clang-aarch64-fftw`
 
@@ -51,8 +51,8 @@ the CI workflow and `scripts/build-appimage-local.sh`; not inline heredocs).
 What `AppRun` does:
 
 - Exports `RESOURCE_NAME=misrc_gui` (X11 `WM_CLASS` instance).
-- On plain GUI launches (no args, or only `--debug-view` / `--auto-connect` /
-  `--config <file>`) it installs
+- On plain GUI launches (no args, or only `--debug` / `--debug-log <file>` /
+  `--debug-view` / `--auto-connect` / `--config <file>`) it installs
   `~/.local/share/applications/misrc_gui.desktop` (`Exec` = the AppImage file
   itself) and the hicolor icon. It rewrites them only when their content changes,
   so the launcher follows whichever AppImage ran last.
@@ -74,6 +74,17 @@ The desktop id (`misrc_gui.desktop`), `Icon=misrc` / `misrc.png`, the
 `RESOURCE_NAME` instance and `StartupWMClass` must stay in agreement;
 `misrc_tools/test/ci_guard_tests.py` enforces this (`window identity contract`,
 `AppRun static contract`, `AppRun runtime behavior`).
+
+Inside the AppImage the same desktop entry is named after the AppStream id,
+`io.github.harrypm.misrc_gui.desktop`, next to its AppStream metadata
+`usr/share/metainfo/io.github.harrypm.misrc_gui.appdata.xml`
+(`assets/appimage/io.github.harrypm.misrc_gui.appdata.xml`). appimagetool
+looks for `<desktop file name>.appdata.xml` and checks it with appstreamcli,
+which wants a reverse-DNS id and stops the build when the check fails; the
+CI jobs install `appstream` for it. The launcher AppRun installs keeps the
+desktop id `misrc_gui.desktop` above. Both builds also bundle the HSDAOH udev
+rules at `usr/share/misrc/71-hsdaoh.rules`, which AppRun installs on the first
+GUI launch (the CI AppImages lacked them until 2026-12-19).
 
 To verify on X11, match the window by PID (never by name, another instance may
 be running) and only read the mapped main window:
