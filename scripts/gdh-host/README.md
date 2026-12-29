@@ -26,9 +26,10 @@ driver name, `/dev/cxadcN`.
 A changed udev rules file is followed by `udevadm control --reload-rules` and a `change`
 trigger of the `video4linux` and `sound` subsystems; an unchanged one triggers
 nothing. WirePlumber reads its policy when it next starts; the installer prints `pending`
-while an older one runs. The installer never deletes a file it does not install: removing
-capture-node's leftovers (`capture-limits.conf`, wm's stale copies of cs0's rules) is the
-toolkit's `retire-capture-node.sh`. The `72-gdhvc-<host>-nvidia-uvm.rules` rule serves
+while an older one runs. The installer never deletes a file it does not install. One such
+file is left, capture-node's `/etc/systemd/system/user@.service.d/capture-limits.conf` on wm
+and cs0: once `misrc-limits.conf` is installed beside it, delete it by hand and run
+`systemctl daemon-reload`. The `72-gdhvc-<host>-nvidia-uvm.rules` rule serves
 decode GPUs, not capture: the toolkit's `scripts/fleet/provision-host-root.sh` takes it over.
 
 `./install.sh --print wm|cs0` prints all of it without root; the "GDH host installer" guard
