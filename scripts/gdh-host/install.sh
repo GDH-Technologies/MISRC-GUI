@@ -20,7 +20,7 @@
 #                                                       clockgen's ALSA card id <host>_cg_audio,
 #                                                       which gui_cxadc.c resolves the card by
 #   /etc/udev/rules.d/71-gdhvc-<host>-cxadc-alias.rules
-#                                             wm, cs0   /dev/cx/<host>-video, /dev/cx/<host>-hifi
+#                                             wm        /dev/cx/wm-video, /dev/cx/wm-hifi
 #   /etc/asound.conf                          wm, cs0   the clockgen-dsnoop fan-out the GUI
 #                                                       opens first, and the ALSA aliases
 #   ~<capture user>/.config/wireplumber/wireplumber.conf.d/99-gdhvc-clockgen.conf
@@ -147,7 +147,8 @@ EOF
 # ---- capture-host files ------------------------------------------------------
 # Taken over from capture-node (config/host/{udev,alsa,wireplumber}) at its
 # retirement, 2026-11. Every rule and directive line is byte-identical to what
-# capture-node installed; only the comments changed.
+# capture-node installed; only the comments changed. cs0's CX alias rule was dropped
+# on 2026-12-28.
 
 usb_rules_wm() {
   cat <<'EOF'
@@ -328,27 +329,9 @@ SUBSYSTEM=="sound", KERNEL=="controlC*", ATTRS{idVendor}=="1209", ATTRS{idProduc
 EOF
 }
 
-cx_rules_cs0() {
-  cat <<'EOF'
-# GDH: stable /dev/cx/* aliases for capture-server-0 (cs0).
-# Installed by MISRC-GUI's gdh-host-install (fork-only, scripts/gdh-host/install.sh);
-# edit it there, not here. Rig wiring: scripts/gdh-host/rigs.md.
-# The aliases name the cards installed in cs0, not a deck: both cs0 rigs (VCR0 and
-# the staged VCR1) use the same two cards and the operator cables the deck being
-# captured. cs0 holds at most two CX cards, so these two aliases are the whole set.
-#
-# BOTH SLOTS ARE STALE. 0000:04:00.0 was the video card on 2026-09-02; on
-# 2026-11-17 cs0 had no CX card seated at all (lspci shows no 14f1 device and
-# 04:00.0 is now the Realtek RTL8125 NIC), so neither alias exists. cs0-hifi's
-# 0000:06:00.0 was a placeholder from the start. When cards are seated, confirm
-# with `lspci -nn | grep 14f1`, correct both KERNELS values here and in rigs.md.
-#
-# Cabling: video / combined RF on cs0-video, HiFi RF on cs0-hifi; swap the two
-# KERNELS values here if the cards are wired the other way round.
-SUBSYSTEM=="cxadc", KERNEL=="cxadc*", KERNELS=="0000:04:00.0", SYMLINK+="cx/cs0-video"
-SUBSYSTEM=="cxadc", KERNEL=="cxadc*", KERNELS=="0000:06:00.0", SYMLINK+="cx/cs0-hifi"
-EOF
-}
+# cs0 has no cx_rules: its CX card captures whatever signal is cabled to it, so it
+# keeps its driver name (/dev/cxadcN) and gets no alias named after a signal
+# (Reece, 2026-12-28).
 
 asound_cs0() {
   cat <<'EOF'
@@ -493,7 +476,9 @@ if (( print_only )); then
     emit "$unit_dir/misrc-server.service" server_unit
   fi
   emit "$usb_rules" "usb_rules_$host"
-  emit "$cx_rules" "cx_rules_$host"
+  if [[ "$host" == wm ]]; then
+    emit "$cx_rules" "cx_rules_$host"
+  fi
   emit "$asound" "asound_$host"
   emit "$wireplumber" wireplumber_clockgen
   exit 0
@@ -556,8 +541,10 @@ fi
 udev_changed=0
 put "$usb_rules" "usb_rules_$host"
 (( put_changed )) && udev_changed=1
-put "$cx_rules" "cx_rules_$host"
-(( put_changed )) && udev_changed=1
+if [[ "$host" == wm ]]; then
+  put "$cx_rules" "cx_rules_$host"
+  (( put_changed )) && udev_changed=1
+fi
 if (( udev_changed )); then
   # Only the subsystems these rules match, as capture-node's installer did. A change
   # event re-applies the same card ids and symlinks; nothing is unbound.

@@ -4,7 +4,7 @@ Which deck is cabled to which card on each MISRC-GUI capture host, and the setti
 captures with. Ported from capture-node's `config/capture-node/capture-setup/prod/{wm,cs0}.yml`
 (`origin/dev` at 7be7bf6, 2026-11-17) when capture-node was retired. preview and dev
 listed the same rigs and differed only in ports. The device names here are created by
-[`install.sh`](install.sh): the udev rules give the `/dev/cx/*` and `/dev/gdhvc/usb/*` links
+[`install.sh`](install.sh): the udev rules give the `/dev/cx/*` (wm only) and `/dev/gdhvc/usb/*` links
 and the ALSA card ids, and `/etc/asound.conf` gives the PCMs.
 
 MISRC-GUI applies these settings itself only in part:
@@ -61,23 +61,23 @@ it; MISRC-GUI's USB reference settings pick it by device.
 
 | Device | Name | Where |
 |---|---|---|
-| CX card, video RF | `/dev/cx/cs0-video` | rule names PCI 0000:04:00.0, **stale** (see below) |
-| CX card, HiFi RF | `/dev/cx/cs0-hifi` | rule names PCI 0000:06:00.0, a placeholder that never held a CX card |
+| CX card, any RF signal | `/dev/cxadc0` | PCI 0000:03:00.0, confirmed 2026-12-28 |
 | Clockgen | ALSA card `cs0_cg_audio`; PCMs `clockgen-dsnoop`, `clockgen-stream`, `cs0-cg-audio` | USB 1209:0001, serial 5044340568ADCC1C (installed, bench-verified 2026-08-29) or 50443405A8B9851C |
 | USB reference dongle (MS210x) | video `/dev/gdhvc/usb/vcr0-ref-video` | USB port 1-14; its audio has no rule (the deck's audio goes to the clockgen) |
 
-**CX cards on cs0 today.** On 2026-11-17 cs0 had no CX card seated: `lspci` shows no `14f1`
-device, there is no `/dev/cxadc*`, and 0000:04:00.0 is now the Realtek RTL8125 NIC. Neither
-`/dev/cx` alias exists. Earlier, 0000:04:00.0 held the video card, and a second card at
-0000:08:00.0 was faulted ("not answering mmio reads"; a PCI rescan of it hung cs0). Before
-capturing on cs0 again, seat the cards, read their slots with `lspci -nn | grep 14f1`, and correct
-both `KERNELS` values in `install.sh`'s `cx_rules_cs0` and in this table.
+**CX cards on cs0.** The card captures whatever signal is cabled to it, so no `/dev/cx` alias
+names it, and none is to be added that names a signal (Reece, 2026-12-28). The card came from cs1
+that day; it streams 40 MB/s at the settings above. With a second card, `cxadcN` numbers follow
+the driver's probe order and can move when hardware does: read the slots with
+`lspci -nn | grep 14f1` and `readlink -f /sys/class/cxadc/cxadc*/device` before cabling. An
+earlier second card, at 0000:08:00.0, was faulty ("not answering mmio reads"; a PCI rescan of it
+hung cs0).
 
 | Rig | Deck | Formats | CX cards | Clockgen | Reference video / audio | capture-node URL (retired) |
 |---|---|---|---|---|---|---|
-| VCR0 (`pv-s7670_0`) | Panasonic PV-S7670 #0 | VHS, VHS-C, S-VHS | video RF on `cs0-video`, HiFi RF on `cs0-hifi` | `cs0-cg-audio`; carries the deck's single audio output | `vcr0-ref-video` / clockgen L/R via `clockgen-stream` | `rtsp://capture-server-0.gdhvc.lan:8554/VCR0` |
+| VCR0 (`pv-s7670_0`) | Panasonic PV-S7670 #0 | VHS, VHS-C, S-VHS | video RF and HiFi RF, one card each, as cabled; cs0 holds one card today | `cs0-cg-audio`; carries the deck's single audio output | `vcr0-ref-video` / clockgen L/R via `clockgen-stream` | `rtsp://capture-server-0.gdhvc.lan:8554/VCR0` |
 | VCR1 (`pv-s7670_1`), **staged, was disabled** | Panasonic PV-S7670 #1 | VHS, VHS-C, S-VHS | same as VCR0 | `cs0-cg-audio` | `vcr1-ref-video` (the dongle on port 1-14, still named `vcr0-ref-video` by the rule) / clockgen L/R | `…:8554/VCR1` |
 
 VCR0 has since moved to wm, which carries the same rig id. On cs0, VCR1 was to become the
-only rig once the HiFi card was seated. When that happens, rename the `vcr0-*` USB alias to
+only rig once a second card was seated. When that happens, rename the `vcr0-*` USB alias to
 `vcr1-*` in `usb_rules_cs0`.

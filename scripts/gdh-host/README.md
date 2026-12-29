@@ -13,12 +13,13 @@ card, and the settings each rig captures with, are in [`rigs.md`](rigs.md).
 
 The capture-host files below were installed by capture-node's deploy until its retirement
 (2026-11). They keep the paths and file names it used, and every rule and directive line
-it wrote; only the comments changed.
+it wrote, except cs0's CX alias rule, dropped on 2026-12-28; otherwise only the comments
+changed.
 
 | File it installs | Hosts | What it does |
 |---|---|---|
 | `/etc/udev/rules.d/70-gdhvc-<host>-usb-capture.rules` | wm, cs0 | Serial-matched ALSA card id `<host>_cg_audio` for the clockgen (MISRC-GUI's `gui_cxadc.c` finds the card by it; card indices move across reboots) and `/dev/gdhvc/usb/*` links for the USB reference dongle. |
-| `/etc/udev/rules.d/71-gdhvc-<host>-cxadc-alias.rules` | wm, cs0 | `/dev/cx/<host>-video` and `/dev/cx/<host>-hifi`, by PCI slot. |
+| `/etc/udev/rules.d/71-gdhvc-wm-cxadc-alias.rules` | wm | `/dev/cx/wm-video` and `/dev/cx/wm-hifi`, by PCI slot. cs0 has no such rule: its CX card captures whatever signal is cabled to it and keeps its driver name, `/dev/cxadcN`. |
 | `/etc/asound.conf` | wm, cs0 | The `clockgen-dsnoop` fan-out (S24_3LE/46875/3ch on `hw:CARD=<host>_cg_audio`), which MISRC-GUI opens before any `hw:` device, plus `clockgen-stream` and the `<host>-cg-audio` aliases. |
 | `~/.config/wireplumber/wireplumber.conf.d/99-gdhvc-clockgen.conf` | wm, cs0 | Disables the clockgen in PipeWire, which otherwise holds its PCM open and can wedge its USB control endpoint. Written as the capture user (`runuser`), never by root into a home directory. |
 
