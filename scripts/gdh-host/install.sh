@@ -19,8 +19,6 @@
 #                                             wm, cs0   USB reference-device symlinks and the
 #                                                       clockgen's ALSA card id <host>_cg_audio,
 #                                                       which gui_cxadc.c resolves the card by
-#   /etc/udev/rules.d/71-gdhvc-<host>-cxadc-alias.rules
-#                                             wm, cs0   /dev/cx/<host>-video, /dev/cx/<host>-hifi
 #   /etc/asound.conf                          wm, cs0   the clockgen-dsnoop fan-out the GUI
 #                                                       opens first, and the ALSA aliases
 #   ~<capture user>/.config/wireplumber/wireplumber.conf.d/99-gdhvc-clockgen.conf
@@ -38,7 +36,7 @@
 # It never restarts anything: restarting user@ or the runner would kill the deploy
 # that runs it. New limits apply when those next start (re-login, runner restart,
 # reboot), and it reports which are still pending. A changed udev rule is reloaded and
-# re-triggered for the video4linux, sound and cxadc subsystems only; WirePlumber picks
+# re-triggered for the video4linux and sound subsystems only; WirePlumber picks
 # up its policy at its next start. It never deletes a file it does not install.
 #
 # usage: gdh-host-install wm|cs0            install (as root, through sudo)
@@ -148,6 +146,10 @@ EOF
 # Taken over from capture-node (config/host/{udev,alsa,wireplumber}) at its
 # retirement, 2026-11. Every rule and directive line is byte-identical to what
 # capture-node installed; only the comments changed.
+#
+# capture-node also wrote 71-gdhvc-<host>-cxadc-alias.rules. That is gone (Reece,
+# 2026-12-28): a CX card captures whatever signal is cabled to it, so it keeps its
+# driver name (/dev/cxadcN) and nothing here may name one after a signal.
 
 usb_rules_wm() {
   cat <<'EOF'
@@ -177,23 +179,6 @@ SUBSYSTEM=="sound", KERNEL=="card*", ATTRS{idVendor}=="1209", ATTRS{idProduct}==
 SUBSYSTEM=="sound", KERNEL=="controlC*", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", ATTRS{serial}=="5044340580655E1C", SYMLINK+="gdhvc/usb/wm-cg-audio"
 SUBSYSTEM=="sound", KERNEL=="card*", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", ATTRS{serial}=="5044340580BE5C1C", ATTR{id}:="wm_cg_audio"
 SUBSYSTEM=="sound", KERNEL=="controlC*", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", ATTRS{serial}=="5044340580BE5C1C", SYMLINK+="gdhvc/usb/wm-cg-audio"
-EOF
-}
-
-cx_rules_wm() {
-  cat <<'EOF'
-# GDH: stable /dev/cx/* aliases for workflow-master (wm).
-# Installed by MISRC-GUI's gdh-host-install (fork-only, scripts/gdh-host/install.sh);
-# edit it there, not here. Rig wiring: scripts/gdh-host/rigs.md.
-# The aliases name the cards installed in wm, not a deck: every wm rig (CAM0,
-# CAM1, VCR0, VCR1) uses the same two cards. wm will never hold more than two CX
-# cards, so these two aliases are the whole set.
-# PCI slots confirmed 2026-09-02 (lspci -nn | grep 14f1): 0000:03:00.0 -> cxadc0,
-# 0000:08:00.0 -> cxadc1. Cabling: video / combined RF on wm-video, HiFi RF on
-# wm-hifi; swap the two KERNELS values here if the decks are wired the other way
-# round.
-SUBSYSTEM=="cxadc", KERNEL=="cxadc*", KERNELS=="0000:03:00.0", SYMLINK+="cx/wm-video"
-SUBSYSTEM=="cxadc", KERNEL=="cxadc*", KERNELS=="0000:08:00.0", SYMLINK+="cx/wm-hifi"
 EOF
 }
 
@@ -328,28 +313,6 @@ SUBSYSTEM=="sound", KERNEL=="controlC*", ATTRS{idVendor}=="1209", ATTRS{idProduc
 EOF
 }
 
-cx_rules_cs0() {
-  cat <<'EOF'
-# GDH: stable /dev/cx/* aliases for capture-server-0 (cs0).
-# Installed by MISRC-GUI's gdh-host-install (fork-only, scripts/gdh-host/install.sh);
-# edit it there, not here. Rig wiring: scripts/gdh-host/rigs.md.
-# The aliases name the cards installed in cs0, not a deck: both cs0 rigs (VCR0 and
-# the staged VCR1) use the same two cards and the operator cables the deck being
-# captured. cs0 holds at most two CX cards, so these two aliases are the whole set.
-#
-# BOTH SLOTS ARE STALE. 0000:04:00.0 was the video card on 2026-09-02; on
-# 2026-11-17 cs0 had no CX card seated at all (lspci shows no 14f1 device and
-# 04:00.0 is now the Realtek RTL8125 NIC), so neither alias exists. cs0-hifi's
-# 0000:06:00.0 was a placeholder from the start. When cards are seated, confirm
-# with `lspci -nn | grep 14f1`, correct both KERNELS values here and in rigs.md.
-#
-# Cabling: video / combined RF on cs0-video, HiFi RF on cs0-hifi; swap the two
-# KERNELS values here if the cards are wired the other way round.
-SUBSYSTEM=="cxadc", KERNEL=="cxadc*", KERNELS=="0000:04:00.0", SYMLINK+="cx/cs0-video"
-SUBSYSTEM=="cxadc", KERNEL=="cxadc*", KERNELS=="0000:06:00.0", SYMLINK+="cx/cs0-hifi"
-EOF
-}
-
 asound_cs0() {
   cat <<'EOF'
 # ALSA PCM topology for the MISRC-GUI capture host capture-server-0 (cs0).
@@ -478,7 +441,6 @@ mapfile -t runners < <(runner_units)
 
 udev_dir=/etc/udev/rules.d
 usb_rules="$udev_dir/70-gdhvc-$host-usb-capture.rules"
-cx_rules="$udev_dir/71-gdhvc-$host-cxadc-alias.rules"
 asound=/etc/asound.conf
 wireplumber="$capture_home/.config/wireplumber/wireplumber.conf.d/99-gdhvc-clockgen.conf"
 
@@ -493,7 +455,6 @@ if (( print_only )); then
     emit "$unit_dir/misrc-server.service" server_unit
   fi
   emit "$usb_rules" "usb_rules_$host"
-  emit "$cx_rules" "cx_rules_$host"
   emit "$asound" "asound_$host"
   emit "$wireplumber" wireplumber_clockgen
   exit 0
@@ -556,16 +517,13 @@ fi
 udev_changed=0
 put "$usb_rules" "usb_rules_$host"
 (( put_changed )) && udev_changed=1
-put "$cx_rules" "cx_rules_$host"
-(( put_changed )) && udev_changed=1
 if (( udev_changed )); then
   # Only the subsystems these rules match, as capture-node's installer did. A change
   # event re-applies the same card ids and symlinks; nothing is unbound.
   udevadm control --reload-rules
   udevadm trigger --action=change --subsystem-match=video4linux
   udevadm trigger --action=change --subsystem-match=sound
-  udevadm trigger --action=change --subsystem-match=cxadc
-  echo "udevadm: rules reloaded; video4linux, sound and cxadc re-triggered"
+  echo "udevadm: rules reloaded; video4linux and sound re-triggered"
 fi
 put "$asound" "asound_$host"     # ALSA reads it at each open; nothing to reload
 put_user "$wireplumber" wireplumber_clockgen

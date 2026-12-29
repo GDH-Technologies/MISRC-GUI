@@ -3415,9 +3415,8 @@ def check_gdh_host_installer(repo_root: Path) -> int:
     home = os.path.expanduser(f"~{who}")
     for host, sections in (("cs0", cs0), ("wm", wm)):
         usb = f"/etc/udev/rules.d/70-gdhvc-{host}-usb-capture.rules"
-        cx = f"/etc/udev/rules.d/71-gdhvc-{host}-cxadc-alias.rules"
         wp = f"{home}/.config/wireplumber/wireplumber.conf.d/99-gdhvc-clockgen.conf"
-        for path in (usb, cx, "/etc/asound.conf", wp):
+        for path in (usb, "/etc/asound.conf", wp):
             if path not in sections:
                 return fail(f"install.sh {host} does not install {path}; capture-node "
                             "installed it and nothing else does since its retirement")
@@ -3426,10 +3425,13 @@ def check_gdh_host_installer(repo_root: Path) -> int:
                    for l in rules):
             return fail(f"install.sh {host}: {usb} must name the clockgen's ALSA card "
                         f"{host}_cg_audio (gui_cxadc.c resolves the card by it)")
-        aliases = " ".join(l for l in sections[cx] if not l.startswith("#"))
-        for alias in (f"cx/{host}-video", f"cx/{host}-hifi"):
-            if f'SYMLINK+="{alias}"' not in aliases:
-                return fail(f"install.sh {host}: {cx} lost the /dev/{alias} alias")
+        # A CX card captures whatever is cabled to it, so nothing may name one after
+        # a signal.
+        named = [f"{path}: {l}" for path, lines in sections.items() for l in lines
+                 if not l.startswith("#") and 'SUBSYSTEM=="cxadc"' in l and "SYMLINK" in l]
+        if named:
+            return fail(f"install.sh {host} gives a CX card an alias; the cards keep their "
+                        f"driver names (/dev/cxadcN): {named}")
         asound = "\n".join(l for l in sections["/etc/asound.conf"] if not l.startswith("#"))
         dsnoop = re.search(r"pcm\.clockgen-dsnoop\s*\{(.*?)\n\}", asound, re.S)
         if (not dsnoop or "type dsnoop" not in dsnoop.group(1)

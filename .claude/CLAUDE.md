@@ -20,7 +20,7 @@ self-install). Do not defend an older fork divergence on a sync without asking.
 MISRC-GUI is GDH's only capture tool and operator seat. The Python `capture-node`
 service was retired in 2026-11 (`digitization-toolkit/docs/plans/
 capture-node-retirement/{design,plan}.md`, Phase 4); the toolkit still reads its old
-captures. The capture-host files capture-node used to install (the 70-/71- udev rules
+captures. The capture-host files capture-node used to install (the 70- udev rules
 with the clockgen's ALSA id `<host>_cg_audio`, `/etc/asound.conf`, the WirePlumber
 clockgen policy) are now `scripts/gdh-host/install.sh`'s, at the same paths, and the rig
 wiring is `scripts/gdh-host/rigs.md`. Keep GDH specifics (hostnames, fleet, archival

@@ -13,17 +13,18 @@ card, and the settings each rig captures with, are in [`rigs.md`](rigs.md).
 
 The capture-host files below were installed by capture-node's deploy until its retirement
 (2026-11). They keep the paths and file names it used, and every rule and directive line
-it wrote; only the comments changed.
+it wrote; only the comments changed. The exception is its `71-gdhvc-<host>-cxadc-alias.rules`,
+dropped on 2026-12-28: a CX card captures whatever signal is cabled to it, so it keeps its
+driver name, `/dev/cxadcN`.
 
 | File it installs | Hosts | What it does |
 |---|---|---|
 | `/etc/udev/rules.d/70-gdhvc-<host>-usb-capture.rules` | wm, cs0 | Serial-matched ALSA card id `<host>_cg_audio` for the clockgen (MISRC-GUI's `gui_cxadc.c` finds the card by it; card indices move across reboots) and `/dev/gdhvc/usb/*` links for the USB reference dongle. |
-| `/etc/udev/rules.d/71-gdhvc-<host>-cxadc-alias.rules` | wm, cs0 | `/dev/cx/<host>-video` and `/dev/cx/<host>-hifi`, by PCI slot. |
 | `/etc/asound.conf` | wm, cs0 | The `clockgen-dsnoop` fan-out (S24_3LE/46875/3ch on `hw:CARD=<host>_cg_audio`), which MISRC-GUI opens before any `hw:` device, plus `clockgen-stream` and the `<host>-cg-audio` aliases. |
 | `~/.config/wireplumber/wireplumber.conf.d/99-gdhvc-clockgen.conf` | wm, cs0 | Disables the clockgen in PipeWire, which otherwise holds its PCM open and can wedge its USB control endpoint. Written as the capture user (`runuser`), never by root into a home directory. |
 
 A changed udev rules file is followed by `udevadm control --reload-rules` and a `change`
-trigger of the `video4linux`, `sound` and `cxadc` subsystems; an unchanged one triggers
+trigger of the `video4linux` and `sound` subsystems; an unchanged one triggers
 nothing. WirePlumber reads its policy when it next starts; the installer prints `pending`
 while an older one runs. The installer never deletes a file it does not install: removing
 capture-node's leftovers (`capture-limits.conf`, wm's stale copies of cs0's rules) is the
