@@ -129,8 +129,8 @@ framebuffer); every `InitWindow` goes after `gui_ui_prepare_window_platform()` (
 
 ## Testing
 
-- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 131
-  checks in a Linux `--post-build` run (103 `--static-only`; v1.3.1 sync, 2026-12-23), several of
+- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 132
+  checks in a Linux `--post-build` run (103 `--static-only`; 2026-12-29), several of
   which compile and run C harnesses in `misrc_tools/test/*_harness.c`. Meson has 84 `test()`
   targets (`thread_rtkit` skips without an rtkit bus) (`meson test -C build-local`; `gui_rf_preview` ~65 s and `gui_cvbs_baseband` ~100 s
   on wm); upstream's `gui_stats_layout` stubs the panel-name table and must keep the fork's
@@ -362,6 +362,10 @@ Fork-side:
   4:2:2 it played as audio over an empty window in VLC (VDPAU, no GPU decodes H.264 4:2:2, no
   software fallback) while ffprobe and ffmpeg decoded it fine. Check playback in a
   hardware-decoding player, not only ffprobe (guard "USB reference encode options").
+- Child processes: one thread reaps each child, and `kill`/`waitpid` take a local copy of the pid,
+  never the shared field, because 0 means the whole process group. GNOME launches every app in
+  gnome-shell's group, so a `kill(0, SIGTERM)` from the caption stop ended the desktop session
+  and cut the FLAC files short (2026-12-29; guard "closed-caption stop reaps on one thread").
 - mediamtx ports are canonical+100 (RTSP 8654, path `misrc-preview`). They were chosen to stay
   clear of capture-node's instances; capture-node is retired and the ports stay, so nothing
   that bookmarked them moves.
