@@ -45,7 +45,8 @@ typedef struct {
     int  crf;             /* H.264 only: 0-51 */
     char preset[16];      /* H.264 only: one of gui_video_h264_presets */
     int  keyint;          /* H.264 only: frames between keyframes, 1-300 */
-    int  interlace;       /* video_interlace_t: halves 4:2:0 chroma per field */
+    int  interlace;       /* video_interlace_t: interlaced coding and marking,
+                           * and 4:2:0 chroma halved per field */
 } video_encode_opts_t;
 
 /* The defaults: H.264 4:2:0 (a GPU decodes it; High 4:2:2 has no common

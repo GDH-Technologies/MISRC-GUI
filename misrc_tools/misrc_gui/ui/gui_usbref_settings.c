@@ -485,10 +485,8 @@ static void render_rec_codec_window(gui_app_t *app)
     bool ffv1 = st->usbref_codec == 1;
     int chroma = ffv1 ? st->usbref_ffv1_chroma : st->usbref_h264_chroma;
     bool h264_dim = locked || ffv1;          /* quality, preset, keyframe */
-    bool ilace_dim = locked || chroma == 422; /* per-field chroma is a 4:2:0 matter */
     Color fg = locked ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
     Color h264_fg = h264_dim ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
-    Color ilace_fg = ilace_dim ? ui_disabled_color(COLOR_TEXT) : COLOR_TEXT;
 
     CLAY(CLAY_ID("RecCodecBackdrop"), {
         .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } },
@@ -576,12 +574,12 @@ static void render_rec_codec_window(gui_app_t *app)
         }
 
         CLAY(CLAY_ID("RecCodecIlaceRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(30) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 8 } }) {
-            rec_label(4, "Interlace", ilace_fg);
+            rec_label(4, "Interlace", fg);
             static const char *const ilace_names[3] = { "Auto", "Interlaced", "Progressive" };
             for (int i = 0; i < 3; i++)
-                rec_choice(CLAY_IDI("RecCodecIlace", i), ilace_names[i], st->usbref_interlace == i, ilace_dim, 100);
+                rec_choice(CLAY_IDI("RecCodecIlace", i), ilace_names[i], st->usbref_interlace == i, locked, 100);
         }
-        CLAY_TEXT(CLAY_STRING("Interlaced halves 4:2:0 colour per field, so it does not smear on motion. Auto = SD sources."),
+        CLAY_TEXT(CLAY_STRING("Interlaced: players deinterlace it, and 4:2:0 colour does not smear on motion. Auto = SD."),
             CLAY_TEXT_CONFIG({ .fontSize = FONT_SIZE_VU_CLIP, .textColor = to_clay_color(COLOR_TEXT_DIM) }));
 
         CLAY(CLAY_ID("RecCodecKeyRow"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(30) }, .layoutDirection = CLAY_LEFT_TO_RIGHT, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 8 } }) {
@@ -1786,12 +1784,10 @@ bool gui_usbref_settings_handle_interactions(gui_app_t *app)
                 changed = true;
             }
         }
-        if (*chroma != 422) {
-            for (int i = 0; i < 3; i++) {
-                if (!Clay_PointerOver(CLAY_IDI("RecCodecIlace", i))) continue;
-                st->usbref_interlace = i;
-                changed = true;
-            }
+        for (int i = 0; i < 3; i++) {
+            if (!Clay_PointerOver(CLAY_IDI("RecCodecIlace", i))) continue;
+            st->usbref_interlace = i;
+            changed = true;
         }
         if (changed) gui_settings_save(st);
         return true;

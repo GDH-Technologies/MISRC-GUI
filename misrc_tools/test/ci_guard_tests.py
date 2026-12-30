@@ -2856,7 +2856,13 @@ def check_usbref_encode_options(repo_root: Path) -> int:
     GPU decodes H.264 4:2:2 and VLC 3.0 uses VDPAU anyway. FFV1 defaults to the
     dongle's full 4:2:2. A 4:2:0 conversion halves the chroma per field on an
     interlaced source (scale=interl=1). Each option is a settings row (its
-    automation trigger)."""
+    automation trigger).
+
+    An interlaced recording must also SAY so: until 2026-12-30 the setting
+    reached only the chroma filter, every reference video was coded and marked
+    progressive, and no player deinterlaced it. libx264 needs -flags
+    +ildct+ilme, and the frames need setfield (raw video carries no field
+    information)."""
     rec = repo_root / "misrc_tools/misrc_gui/output/gui_video_record.c"
     hdr = repo_root / "misrc_tools/misrc_gui/output/gui_video_record.h"
     table = repo_root / "misrc_tools/misrc_gui/core/gui_settings_table.c"
@@ -2890,7 +2896,10 @@ def check_usbref_encode_options(repo_root: Path) -> int:
         ('enc->preset', "the preset comes from the options"),
         ('enc->keyint', "the keyframe interval comes from the options"),
         ('enc->chroma', "the chroma comes from the options"),
-        ('vr_chroma_per_field(enc)', "the interlace option decides per-field chroma"),
+        ('vr_encode_interlaced(enc)', "the interlace option decides per-field chroma and marking"),
+        ('"+ildct+ilme"', "interlaced H.264 coding; without it the stream says progressive"),
+        ('format=yuv420p,setfield=tff', "4:2:0 frames marked interlaced, top field first"),
+        ('"setfield=tff"', "4:2:2 frames marked interlaced too"),
     ):
         if needle not in body:
             return fail(f"vr_build_argv lost {needle}: {why}")

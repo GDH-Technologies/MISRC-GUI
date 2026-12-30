@@ -170,10 +170,7 @@ void gui_video_encode_summary(const video_encode_opts_t *o, char *buf, size_t ca
                    : o->interlace == VIDEO_INTERLACE_OFF ? "progressive" : "interlace auto";
     const char *chroma = o->chroma == 422 ? "4:2:2" : "4:2:0";
     if (o->codec == VIDEO_CODEC_FFV1) {
-        if (o->chroma == 422) snprintf(buf, cap, "FFV1 %s lossless", chroma);
-        else                  snprintf(buf, cap, "FFV1 %s lossless, %s", chroma, il);
-    } else if (o->chroma == 422) {
-        snprintf(buf, cap, "H.264 %s CRF %d %s, keyframe %d", chroma, o->crf, o->preset, o->keyint);
+        snprintf(buf, cap, "FFV1 %s lossless, %s", chroma, il);
     } else {
         snprintf(buf, cap, "H.264 %s CRF %d %s, keyframe %d, %s",
                  chroma, o->crf, o->preset, o->keyint, il);
@@ -689,13 +686,27 @@ static bool vr_source_interlaced(void)
            ps.field == V4L2_FIELD_INTERLACED_BT;
 }
 
-/* Whether 4:2:0 chroma is halved per field: Auto follows the source. */
-static bool vr_chroma_per_field(const video_encode_opts_t *enc)
+/* Whether the file is encoded and marked as interlaced: Auto follows the
+ * source. */
+static bool vr_encode_interlaced(const video_encode_opts_t *enc)
 {
     if (enc->interlace == VIDEO_INTERLACE_ON)  return true;
     if (enc->interlace == VIDEO_INTERLACE_OFF) return false;
     return vr_source_interlaced();
 }
+
+/* Which field came first in time. The em28xx driver starts every frame on the
+ * top field whatever the standard, and idet found five of five tapes top field
+ * first (2026-12-30), although V4L2 documents plain INTERLACED as bottom first
+ * for NTSC. Only a driver that says BT itself is bottom first. */
+static bool vr_source_bottom_first(void)
+{
+    return gui_preview_get_status().field == V4L2_FIELD_INTERLACED_BT;
+}
+
+/* Room for the longest command (H.264 4:2:0, interlaced, with audio: 77
+ * entries and the NULL). */
+#define VR_ARGV_MAX 96
 
 static void vr_build_argv(char *argv[], int *argc_out, const video_encode_opts_t *enc,
                           char *crf_buf, char *keyint_buf, size_t num_cap,
@@ -784,6 +795,7 @@ static void vr_build_argv(char *argv[], int *argc_out, const video_encode_opts_t
     argv[n++] = (char *)"-aspect";        argv[n++] = aspect_buf;
 
     bool c420 = enc->chroma != 422;
+    bool ilace = vr_encode_interlaced(enc);
     if (enc->codec == VIDEO_CODEC_FFV1) {
         argv[n++] = (char *)"-c:v";     argv[n++] = (char *)"ffv1";
         argv[n++] = (char *)"-level";   argv[n++] = (char *)"3";
@@ -809,6 +821,14 @@ static void vr_build_argv(char *argv[], int *argc_out, const video_encode_opts_t
          * (wm, 2026-11-17). 4:2:2 stays selectable for software players.
          * -profile:v makes x264 refuse rather than silently write another. */
         argv[n++] = (char *)"-profile:v"; argv[n++] = (char *)(c420 ? "high" : "high422");
+        if (ilace) {
+            /* Interlaced coding (MBAFF). libx264 takes it from this flag, not
+             * from the frames: without it the stream says progressive and no
+             * player deinterlaces it. x264 has no weighted prediction for
+             * interlaced video and warns unless it is off. */
+            argv[n++] = (char *)"-flags:v";  argv[n++] = (char *)"+ildct+ilme";
+            argv[n++] = (char *)"-weightp";  argv[n++] = (char *)"none";
+        }
         if (audio) {
             /* A live sound card cannot be paused, and ffmpeg's scheduler
              * pauses ("chokes") any input whose output runs >= 100 ms ahead
@@ -823,17 +843,25 @@ static void vr_build_argv(char *argv[], int *argc_out, const video_encode_opts_t
             argv[n++] = (char *)"-tune"; argv[n++] = (char *)"zerolatency";
         }
     }
+    /* Raw video carries no field information, so setfield marks each frame
+     * interlaced with its field order; the encoder and the MKV header take it
+     * from there. It changes no pixel. */
+    bool bff = ilace && vr_source_bottom_first();
     if (c420) {
         /* On an interlaced source the chroma is halved per FIELD: a
          * progressive conversion averages the two fields' colour, which
          * smears it on motion. */
         argv[n++] = (char *)"-vf";
-        argv[n++] = (char *)(vr_chroma_per_field(enc) ? "scale=interl=1,format=yuv420p"
-                                                      : "format=yuv420p");
+        argv[n++] = (char *)(!ilace ? "format=yuv420p"
+                             : bff  ? "scale=interl=1,format=yuv420p,setfield=bff"
+                                    : "scale=interl=1,format=yuv420p,setfield=tff");
         argv[n++] = (char *)"-pix_fmt"; argv[n++] = (char *)"yuv420p";
     } else {
         /* YUYV to planar 4:2:2 is a lossless repack: the dongle's full
-         * chroma, no filter needed. */
+         * chroma, no conversion filter needed. */
+        if (ilace) {
+            argv[n++] = (char *)"-vf"; argv[n++] = (char *)(bff ? "setfield=bff" : "setfield=tff");
+        }
         argv[n++] = (char *)"-pix_fmt"; argv[n++] = (char *)"yuv422p";
     }
     /* Capped so the encoder cannot compete with FLAC level-8 RF encode. */
@@ -875,7 +903,7 @@ static int vr_spawn(const char *audio_device, bool append_log, char *err, size_t
 
     char size_buf[32], rate_buf[32], aspect_buf[16], offset_buf[40];
     char crf_buf[12], keyint_buf[12];
-    char *argv[80];
+    char *argv[VR_ARGV_MAX];
     int argc = 0;
     vr_build_argv(argv, &argc, &vr.enc, crf_buf, keyint_buf, sizeof(crf_buf),
                   size_buf, sizeof(size_buf),
@@ -1225,7 +1253,7 @@ static int s_inject_at = 0;
 /* Probe the finished MKV with the ffprobe next to the ffmpeg in use (else the
  * one on PATH): stream kinds, codecs, start times and durations. Returns the
  * number of streams read, -1 if ffprobe could not run. */
-typedef struct { char type[16]; char codec[24]; char pix_fmt[24]; char profile[32]; double start; double duration; } vr_probe_stream_t;
+typedef struct { char type[16]; char codec[24]; char pix_fmt[24]; char profile[32]; char field_order[16]; double start; double duration; } vr_probe_stream_t;
 
 static int vr_ffprobe_streams(const char *path, vr_probe_stream_t *out, int cap)
 {
@@ -1238,7 +1266,7 @@ static int vr_ffprobe_streams(const char *path, vr_probe_stream_t *out, int cap)
     }
     char cmd[1400];
     snprintf(cmd, sizeof(cmd),
-             "\"%s\" -v error -show_entries stream=codec_type,codec_name,pix_fmt,profile,start_time:stream_tags=DURATION "
+             "\"%s\" -v error -show_entries stream=codec_type,codec_name,pix_fmt,profile,field_order,start_time:stream_tags=DURATION "
              "-of compact=p=0:nk=0 \"%s\" 2>/dev/null", probe, path);
     FILE *p = popen(cmd, "r");
     if (!p) return -1;
@@ -1252,6 +1280,7 @@ static int vr_ffprobe_streams(const char *path, vr_probe_stream_t *out, int cap)
             if (!strncmp(tok, "codec_name=", 11)) snprintf(st->codec, sizeof(st->codec), "%s", tok + 11);
             else if (!strncmp(tok, "pix_fmt=", 8)) snprintf(st->pix_fmt, sizeof(st->pix_fmt), "%s", tok + 8);
             else if (!strncmp(tok, "profile=", 8)) snprintf(st->profile, sizeof(st->profile), "%s", tok + 8);
+            else if (!strncmp(tok, "field_order=", 12)) snprintf(st->field_order, sizeof(st->field_order), "%s", tok + 12);
             else if (!strncmp(tok, "codec_type=", 11)) snprintf(st->type, sizeof(st->type), "%s", tok + 11);
             else if (!strncmp(tok, "start_time=", 11)) st->start = atof(tok + 11);
             else if (!strncmp(tok, "tag:DURATION=", 13)) {
@@ -1506,9 +1535,19 @@ int gui_video_record_test_main(const char *device, const char *out_path,
             printf("FAIL: ffprobe found no video stream\n");
             rc = 1;
         } else {
-            printf("video stream: %s %s profile \"%s\" (per-field chroma: %s)\n",
-                   v->codec, v->pix_fmt, v->profile,
-                   enc.chroma == 422 ? "n/a" : vr_chroma_per_field(&enc) ? "yes" : "no");
+            bool ilace = vr_encode_interlaced(&enc);
+            printf("video stream: %s %s profile \"%s\" field order %s (encoded %s)\n",
+                   v->codec, v->pix_fmt, v->profile, v->field_order,
+                   ilace ? "interlaced" : "progressive");
+            /* ffprobe: tt/tb and bb/bt are interlaced; progressive or unknown
+             * is not. */
+            bool marked = !strcmp(v->field_order, "tt") || !strcmp(v->field_order, "tb") ||
+                          !strcmp(v->field_order, "bb") || !strcmp(v->field_order, "bt");
+            if (marked != ilace) {
+                printf("FAIL: the file's field order is \"%s\", expected %s\n",
+                       v->field_order, ilace ? "an interlaced one" : "progressive");
+                rc = 1;
+            }
             if (strcmp(v->pix_fmt, want) != 0) {
                 printf("FAIL: video is %s, expected %s\n", v->pix_fmt, want);
                 rc = 1;
@@ -1563,7 +1602,7 @@ int gui_video_record_test_main(const char *device, const char *out_path,
 static void vr_argv_string(const video_encode_opts_t *enc, bool audio, char *out, size_t cap)
 {
     char crf_buf[12], keyint_buf[12], size_buf[32], rate_buf[32], aspect_buf[16], offset_buf[40];
-    char *argv[80];
+    char *argv[VR_ARGV_MAX];
     int argc = 0;
     vr_build_argv(argv, &argc, enc, crf_buf, keyint_buf, sizeof(crf_buf),
                   size_buf, sizeof(size_buf), rate_buf, sizeof(rate_buf),
@@ -1582,7 +1621,7 @@ static void vr_argv_string(const video_encode_opts_t *enc, bool audio, char *out
 
 int gui_video_encode_selftest_main(void)
 {
-    /* A 720x480 source is SD, so Auto means per-field chroma. */
+    /* A 720x480 source is SD, so Auto means interlaced. */
     uint32_t save_w = vr.width, save_h = vr.height, save_n = vr.fps_num, save_d = vr.fps_den;
     vr.width = 720; vr.height = 480; vr.fps_num = 30000; vr.fps_den = 1001;
 
@@ -1596,25 +1635,28 @@ int gui_video_encode_selftest_main(void)
     static const vr_case_t cases[] = {
         { "h264 defaults, SD auto = per-field 4:2:0", VIDEO_CODEC_H264, 420, 18, "veryfast", 25, VIDEO_INTERLACE_AUTO, false,
           { " -c:v libx264 ", " -preset veryfast ", " -crf 18 ", " -g 25 ", " -profile:v high ",
-            " -vf scale=interl=1,format=yuv420p ", " -pix_fmt yuv420p ", " -an " },
+            " -vf scale=interl=1,format=yuv420p,setfield=tff ", " -flags:v +ildct+ilme -weightp none ", " -an " },
           { "zerolatency", "yuv422p", "high422" } },
-        { "h264 4:2:2 = High 4:2:2, no filter", VIDEO_CODEC_H264, 422, 18, "veryfast", 25, VIDEO_INTERLACE_AUTO, false,
-          { " -profile:v high422 ", " -pix_fmt yuv422p " },
-          { " -vf ", "yuv420p", " -profile:v high " } },
+        { "h264 4:2:2 = High 4:2:2, no conversion", VIDEO_CODEC_H264, 422, 18, "veryfast", 25, VIDEO_INTERLACE_AUTO, false,
+          { " -profile:v high422 ", " -pix_fmt yuv422p ", " -vf setfield=tff ", " -flags:v +ildct+ilme " },
+          { "scale=", "yuv420p", " -profile:v high " } },
+        { "h264 4:2:2 progressive = no filter, no interlaced coding", VIDEO_CODEC_H264, 422, 18, "veryfast", 25, VIDEO_INTERLACE_OFF, false,
+          { " -pix_fmt yuv422p " },
+          { " -vf ", "setfield", "ildct", "-weightp" } },
         { "h264 crf 23 fast keyint 50, progressive", VIDEO_CODEC_H264, 420, 23, "fast", 50, VIDEO_INTERLACE_OFF, false,
           { " -preset fast ", " -crf 23 ", " -g 50 ", " -vf format=yuv420p " },
-          { "interl=", "veryfast" } },
+          { "interl=", "veryfast", "setfield", "ildct", "-weightp" } },
         { "h264 with audio forces zerolatency", VIDEO_CODEC_H264, 420, 18, "medium", 25, VIDEO_INTERLACE_AUTO, true,
-          { " -preset medium ", " -tune zerolatency ", " -c:a flac ", " -copyts " },
+          { " -preset medium ", " -tune zerolatency ", " -c:a flac ", " -copyts ", " -flags:v +ildct+ilme " },
           { " -an " } },
         { "ffv1 defaults = lossless 4:2:2, no H.264 options", VIDEO_CODEC_FFV1, 422, 18, "veryfast", 25, VIDEO_INTERLACE_AUTO, false,
-          { " -c:v ffv1 ", " -g 1 ", " -pix_fmt yuv422p " },
-          { " -crf ", " -preset ", "-profile:v", " -vf ", "zerolatency" } },
+          { " -c:v ffv1 ", " -g 1 ", " -pix_fmt yuv422p ", " -vf setfield=tff " },
+          { " -crf ", " -preset ", "-profile:v", "scale=", "zerolatency", "-weightp" } },
         { "ffv1 4:2:0 interlace forced on", VIDEO_CODEC_FFV1, 420, 18, "veryfast", 25, VIDEO_INTERLACE_ON, false,
-          { " -c:v ffv1 ", " -vf scale=interl=1,format=yuv420p ", " -pix_fmt yuv420p " },
+          { " -c:v ffv1 ", " -vf scale=interl=1,format=yuv420p,setfield=tff ", " -pix_fmt yuv420p " },
           { " -crf ", "yuv422p" } },
         { "out of range is clamped", VIDEO_CODEC_H264, 444, 99, "placebo", 0, 7, false,
-          { " -crf 51 ", " -preset veryfast ", " -g 1 ", " -pix_fmt yuv420p ", " -vf scale=interl=1,format=yuv420p " },
+          { " -crf 51 ", " -preset veryfast ", " -g 1 ", " -pix_fmt yuv420p ", " -vf scale=interl=1,format=yuv420p,setfield=tff " },
           { "placebo", "444" } },
     };
 
