@@ -2334,6 +2334,78 @@ def check_cc_record_stop_runtime(repo_root: Path) -> int:
     return 0
 
 
+def check_dongle_hold_wiring(repo_root: Path) -> int:
+    """em28xx suspends the whole dongle when the last file on ONE of its nodes
+    closes, even while the other node streams. A captions check therefore cut
+    off the preview, and a capture recorded an empty reference video (2026-12-30).
+    Whoever streams holds all of the dongle's nodes: opened before the stream,
+    because the first open of a node reprograms the dongle, and closed after it."""
+    gui = repo_root / "misrc_tools/misrc_gui"
+
+    def body(source: str, signature: str) -> str:
+        start = source.find(signature + "\n{")
+        if start < 0:
+            start = source.find(signature + " {")
+        return source[start:source.find("\n}\n", start)] if start >= 0 else ""
+
+    preview = strip_c_comments(read_text(gui / "input/gui_preview_v4l2.c"))
+    record = strip_c_comments(read_text(gui / "output/gui_record_gdh.c"))
+    ordered = (
+        ("gui_preview_connect", body(preview, "int gui_preview_connect(void)"),
+         ("gui_dongle_hold_open(&g.hold", "g.fd = open(dev->path")),
+        ("preview_release_device", body(preview, "static void preview_release_device(void)"),
+         ("close(g.fd)", "gui_dongle_hold_close(&g.hold)")),
+        ("gui_record_gdh_start_children",
+         body(record, "static void gui_record_gdh_start_children(gui_app_t *app)"),
+         ("gui_dongle_hold_open(&s_cc_hold", "gui_cc_record_start(", "gui_dongle_hold_close(&s_cc_hold)")),
+        ("gui_record_gdh_finish_children",
+         body(record, "static void gui_record_gdh_finish_children(gui_app_t *app)"),
+         ("gui_cc_record_finish()", "gui_dongle_hold_close(&s_cc_hold)")),
+    )
+    for name, text, steps in ordered:
+        if not text:
+            return fail(f"dongle hold: {name} not found")
+        at = [text.find(step) for step in steps]
+        if -1 in at or at != sorted(at):
+            return fail(
+                f"dongle hold: {name} must run {' then '.join(steps)}, in that order; "
+                "otherwise em28xx stops the video when captions close (gui_dongle_hold.h)"
+            )
+    return 0
+
+
+def check_dongle_hold_runtime(repo_root: Path) -> int:
+    """Which nodes a dongle hold opens, on a fake device tree: every node of the
+    same dongle, none of another's, close-on-exec, and all released."""
+    if not sys.platform.startswith("linux"):
+        print("SKIP: dongle hold guard (Linux only)")
+        return 0
+    cc = shutil.which("cc")
+    if cc is None:
+        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+            return fail("C compiler 'cc' is required for the dongle hold guard")
+        print("SKIP: dongle hold guard (cc not available)")
+        return 0
+
+    include = repo_root / "misrc_tools/misrc_gui/input"
+    with tempfile.TemporaryDirectory(prefix="misrc_dongle_hold_guard_") as temp_root:
+        exe_path = Path(temp_root) / "dongle_hold_guard"
+        tree = Path(temp_root) / "tree"
+        tree.mkdir()
+        built = subprocess.run(
+            [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-D_POSIX_C_SOURCE=200809L",
+             "-D_DEFAULT_SOURCE", f"-I{include}",
+             str(repo_root / "misrc_tools/test/gui_dongle_hold_harness.c"),
+             str(include / "gui_dongle_hold.c"), "-o", str(exe_path)],
+            capture_output=True, text=True)
+        if built.returncode != 0:
+            return fail(f"Dongle hold harness failed to compile:\n{built.stderr.strip()}")
+        ran = subprocess.run([str(exe_path), str(tree)], capture_output=True, text=True, timeout=60)
+        if ran.returncode != 0:
+            return fail(f"Dongle hold harness failed:\n{ran.stdout.strip()}\n{ran.stderr.strip()}")
+    return 0
+
+
 def check_cc_record_is_subprocess_only(repo_root: Path) -> int:
     """The caption recorder feeds ffmpeg nothing -- ffmpeg opens the exclusive
     VBI node itself -- so it has no ring, no thread, no preview tap and no
@@ -7910,6 +7982,7 @@ def main() -> int:
         ("macOS CXADC client opt-out", lambda: check_macos_cxadc_client_opt_out(repo_root)),
         ("net capture boundaries", lambda: check_net_capture_boundaries(repo_root)),
         ("exact-size UI text", lambda: check_exact_size_ui_text(repo_root)),
+        ("dongle hold wiring", lambda: check_dongle_hold_wiring(repo_root)),
     ]
     if not args.static_only:
         checks.insert(7, ("AppRun runtime behavior", lambda: check_apprun_runtime_behavior(repo_root, icon_path)))
@@ -7925,6 +7998,7 @@ def main() -> int:
         checks.insert(14, ("closed-caption argv contract", lambda: check_cc_record_argv_runtime(repo_root)))
         checks.insert(15, ("closed-caption child I/O class", lambda: check_cc_record_ioprio_runtime(repo_root)))
         checks.insert(16, ("closed-caption stop reaps on one thread", lambda: check_cc_record_stop_runtime(repo_root)))
+        checks.insert(17, ("dongle hold runtime", lambda: check_dongle_hold_runtime(repo_root)))
         checks.insert(15, ("priority clamp runtime", lambda: check_priority_clamp_runtime(repo_root)))
         checks.insert(16, ("FLAC worker priority runtime", lambda: check_flac_worker_priority_runtime(repo_root)))
         checks.insert(17, ("SDTV preview geometry runtime", lambda: check_preview_sdtv_geometry_runtime(repo_root)))

@@ -26,6 +26,7 @@
 #include "gui_video_record.h"
 #include "gui_cc_record.h"
 #include "gui_capture_sidecar.h"
+#include "../input/gui_dongle_hold.h"
 #include "../input/gui_preview_v4l2.h"
 #include "../core/gui_capture_meta.h"
 #include "../streaming/gui_alsa_device.h"
@@ -72,6 +73,7 @@ typedef struct {
     uint64_t rf_rate_hz_a, rf_rate_hz_b;
     char audio_names[GUI_CAPTURE_SIDECAR_AUDIO_COUNT][MAX_FILENAME_LEN];
     bool video_started;
+    double video_fps;                /* nominal: frames written / this = seconds covered */
     char path_video[GUI_RECORD_PATH_MAX];
     char video_start_msg[1024];
     bool cc_started;
@@ -82,6 +84,16 @@ typedef struct {
 } gui_record_gdh_t;
 
 static gui_record_gdh_t s_gdh;
+
+/* The captions dongle's nodes, held while the caption ffmpeg runs, or closing
+ * the preview would stop the captions (gui_dongle_hold.h). Not in s_gdh, whose
+ * memset at the next preflight would lose open descriptors. Opened on the main
+ * thread, closed by the finalize thread; no recording starts in between. */
+static gui_dongle_hold_t s_cc_hold;
+
+/* A reference video this much shorter than the recording lost its source. Its
+ * start and stop normally differ from the RF's by well under a second. */
+#define GDH_VIDEO_SHORT_S 5.0
 
 /* ---- small helpers ------------------------------------------------------ */
 
@@ -573,6 +585,7 @@ static void gui_record_gdh_start_children(gui_app_t *app) {
             gui_app_set_status(app, msg);
         } else {
             s_gdh.video_started = true;
+            s_gdh.video_fps = pv.fps_den ? (double)pv.fps_num / pv.fps_den : 0.0;
             snprintf(s_gdh.path_video, sizeof(s_gdh.path_video), "%s", path);
             gui_app_set_status(app, "Reference video recording started");
             snprintf(s_gdh.video_start_msg, sizeof(s_gdh.video_start_msg),
@@ -587,7 +600,11 @@ static void gui_record_gdh_start_children(gui_app_t *app) {
         char path[GUI_RECORD_PATH_MAX];
         snprintf(path, sizeof(path), "%s/%s", app->settings.output_path, app->settings.usbref_cc_filename);
         char err[256] = {0};
+        gui_dongle_hold_open(&s_cc_hold, app->settings.usbref_cc_vbi_device[0]
+                                             ? app->settings.usbref_cc_vbi_device
+                                             : gui_cc_record_device());
         if (gui_cc_record_start(app->settings.usbref_cc_vbi_device, path, err, sizeof(err)) != 0) {
+            gui_dongle_hold_close(&s_cc_hold);
             char msg[320];
             snprintf(msg, sizeof(msg), "Closed captions failed to start: %s", err);
             gui_record_log_capture_event(app, "ERROR", msg, GUI_ERROR_CLASS_SYSTEM, 1);
@@ -765,6 +782,7 @@ static void gui_record_gdh_stop_requested(void) {
 /* Finalize thread, after the RF writers join and before the FLAC finish: the
  * video finish can block for seconds flushing an FFV1 GOP. */
 static void gui_record_gdh_finish_children(gui_app_t *app) {
+    bool video_lost = false;   /* the dongle stopped delivering a picture */
     if (s_gdh.video_started) {
         gui_video_record_finish();
         gui_video_record_status_t vs = gui_video_record_get_status();
@@ -785,9 +803,25 @@ static void gui_record_gdh_finish_children(gui_app_t *app) {
             gui_app_count_system_errors(app, 1);
             if (vs.err_text[0]) gui_record_log_writef("ERROR", "Reference video error: %s", vs.err_text);
         }
+        /* An encoder that ran happily on no input is not a good reference
+         * video. frames_written follows the timeline, repeats included. */
+        double recorded_s = s_gdh.stop_mono_s > 0.0 ? s_gdh.stop_mono_s - s_gdh.start_mono_s : 0.0;
+        double covered_s = s_gdh.video_fps > 0.0 ? (double)vs.frames_written / s_gdh.video_fps : 0.0;
+        if (vs.frames_submitted == 0) {
+            video_lost = true;
+            gui_record_log_writef("ERROR", "%s",
+                "Reference video is empty: the dongle delivered no video during this recording");
+        } else if (!vs.error && s_gdh.video_fps > 0.0 && recorded_s - covered_s > GDH_VIDEO_SHORT_S) {
+            video_lost = true;
+            gui_record_log_writef("ERROR",
+                "Reference video is short: it covers %.1f s of a %.1f s recording "
+                "(the dongle stopped delivering video)", covered_s, recorded_s);
+        }
+        if (video_lost && !vs.error) gui_app_count_system_errors(app, 1);
     }
     if (s_gdh.cc_started) {
         gui_cc_record_finish();
+        gui_dongle_hold_close(&s_cc_hold);
         gui_cc_record_status_t cs = gui_cc_record_get_status();
         s_gdh.cc_started = false;
         gui_record_log_writef(cs.error ? "ERROR" : "INFO",
@@ -797,6 +831,10 @@ static void gui_record_gdh_finish_children(gui_app_t *app) {
         if (cs.error && cs.err_text[0]) {
             gui_record_log_writef("ERROR", "Closed-caption error: %s", cs.err_text);
             gui_app_count_system_errors(app, 1);
+        } else if (!cs.captions_seen && video_lost) {
+            gui_record_log_writef("WARN", "%s",
+                "Closed captions: none were recorded, but the dongle's video also stopped, "
+                "so this says nothing about whether the tape has captions.");
         } else if (!cs.captions_seen) {
             /* A tape with no captions leaves a header-only file, which looks
              * like an ffmpeg too old to emit a full cc_data byte; name both. */

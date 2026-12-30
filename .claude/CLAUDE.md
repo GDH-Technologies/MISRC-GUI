@@ -27,6 +27,7 @@ any code that could go upstream.
 
 Fork-only surfaces: `misrc_tools/misrc_gui/streaming/`, `misrc_tools/misrc_gui/input/
 gui_preview_v4l2.c`, `misrc_tools/misrc_gui/input/gui_preview_sdtv.{c,h}`,
+`misrc_tools/misrc_gui/input/gui_dongle_hold.{c,h}`,
 `misrc_tools/misrc_gui/output/gui_video_record.c`,
 `misrc_tools/misrc_gui/visualization/gui_preview_panel.c`,
 `misrc_tools/misrc_gui/ui/gui_usbref_settings.{c,h}`,
@@ -129,8 +130,8 @@ framebuffer); every `InitWindow` goes after `gui_ui_prepare_window_platform()` (
 
 ## Testing
 
-- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 132
-  checks in a Linux `--post-build` run (103 `--static-only`; 2026-12-29), several of
+- The guard suite is the real test surface: `misrc_tools/test/ci_guard_tests.py`, 134
+  checks in a Linux `--post-build` run (104 `--static-only`; 2026-12-30), several of
   which compile and run C harnesses in `misrc_tools/test/*_harness.c`. Meson has 84 `test()`
   targets (`thread_rtkit` skips without an rtkit bus) (`meson test -C build-local`; `gui_rf_preview` ~65 s and `gui_cvbs_baseband` ~100 s
   on wm); upstream's `gui_stats_layout` stubs the panel-name table and must keep the fork's
@@ -362,6 +363,15 @@ Fork-side:
   4:2:2 it played as audio over an empty window in VLC (VDPAU, no GPU decodes H.264 4:2:2, no
   software fallback) while ffprobe and ffmpeg decoded it fine. Check playback in a
   hardware-decoding player, not only ffprobe (guard "USB reference encode options").
+- Dongle nodes (2026-12-30): em28xx suspends the WHOLE dongle when the last file on ONE of its
+  nodes closes, even while the other node streams (mainline too). A captions check that opened
+  and closed `/dev/vbi0` therefore stopped the picture, and a capture recorded an empty
+  reference video. Whoever streams holds all of the dongle's nodes through
+  `input/gui_dongle_hold.c`: opened before the stream, closed after it (the preview in
+  `gui_preview_connect`/`preview_release_device`, captions in `gui_record_gdh.c`; guards "dongle
+  hold wiring" and "dongle hold runtime"). Another program that opens and closes a node is
+  harmless while a hold is up; with none, one `cat`/`v4l2-ctl` on the idle node stops the
+  stream. An empty or short (> 5 s) reference video is an ERROR line in the capture log.
 - Child processes: one thread reaps each child, and `kill`/`waitpid` take a local copy of the pid,
   never the shared field, because 0 means the whole process group. GNOME launches every app in
   gnome-shell's group, so a `kill(0, SIGTERM)` from the caption stop ended the desktop session
