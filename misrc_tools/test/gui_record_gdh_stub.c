@@ -9,6 +9,7 @@
 #include "../misrc_gui/output/gui_video_record.h"
 #include "../misrc_gui/output/gui_cc_record.h"
 #include "../misrc_gui/output/gui_capture_sidecar.h"
+#include "../misrc_gui/input/gui_dongle_hold.h"
 #include "../misrc_gui/input/gui_preview_v4l2.h"
 #include "../misrc_gui/core/gui_capture_meta.h"
 #include "../misrc_gui/streaming/gui_alsa_device.h"
@@ -22,6 +23,7 @@ int gui_alsa_resolve_for_video_device(const char *video_device, char *out, size_
     return -1;
 }
 
+const char *gui_cc_record_device(void) { return ""; }
 void gui_cc_record_finish(void) {}
 gui_cc_record_status_t gui_cc_record_get_status(void) {
     gui_cc_record_status_t s;
@@ -40,6 +42,12 @@ int gui_cc_record_start(const char *device, const char *out_path, char *err, siz
     if (err && err_cap) err[0] = '\0';
     return -1;
 }
+
+int gui_dongle_hold_open(gui_dongle_hold_t *hold, const char *devnode) {
+    (void)hold; (void)devnode;
+    return 0;
+}
+void gui_dongle_hold_close(gui_dongle_hold_t *hold) { (void)hold; }
 
 int gui_preview_connect(void) { return -1; }
 preview_status_t gui_preview_get_status(void) {

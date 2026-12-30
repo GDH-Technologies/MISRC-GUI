@@ -15,6 +15,7 @@
  * non-Linux stubs below instead of compiling this in. */
 #if defined(__linux__) && !defined(__ANDROID__)
 
+#include "gui_dongle_hold.h"
 #include "../ui/gui_ui.h"   /* gui_ui_prepare_window_platform (the popout window) */
 #include <errno.h>
 #include <fcntl.h>
@@ -67,6 +68,7 @@ static struct {
 
     /* --- device (render thread owns open/close) --- */
     int           fd;
+    gui_dongle_hold_t hold;     /* the dongle's other nodes, for as long as fd is open */
     int           wake_fd;
     preview_buf_t bufs[8];
     unsigned      n_bufs;
@@ -1010,6 +1012,7 @@ static void preview_release_device(void)
     }
     g.n_bufs = 0;
     if (g.fd >= 0)      { close(g.fd);      g.fd = -1; }
+    gui_dongle_hold_close(&g.hold);   /* after the stream: see gui_dongle_hold.h */
     if (g.wake_fd >= 0) { close(g.wake_fd); g.wake_fd = -1; }
 
     if (g.tex_valid) { UnloadTexture(g.tex); g.tex_valid = false; }
@@ -1045,6 +1048,10 @@ int gui_preview_connect(void)
     snprintf(g.status.device_path, sizeof(g.status.device_path), "%s", dev->path);
     snprintf(g.status.device_card, sizeof(g.status.device_card), "%s", dev->card);
     status_unlock();
+
+    /* Before the open: see gui_dongle_hold.h. Without it a captions check that
+     * closes the dongle's VBI node stops this stream. */
+    gui_dongle_hold_open(&g.hold, dev->path);
 
     g.fd = open(dev->path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (g.fd < 0) {
@@ -1318,12 +1325,12 @@ void gui_preview_tick(void)
 {
     preview_poll_child();
 
-    /* A stalled stream is reopened once. Seen on the StarTech at launch: the
-     * first connect (after the saved input and standard were restored) went
-     * silent within seconds, and the stream sat stalled until the 30 s
-     * watchdog turned it into an error that then refused the recording
-     * preflight. Closing and reopening it worked every time it was tried by
-     * hand. An analog capture dongle keeps delivering frames when the tape is
+    /* A stalled stream is reopened once. Added when the StarTech went silent
+     * within seconds of launch and sat there until the 30 s watchdog turned it
+     * into an error that then refused the recording preflight. The cause turned
+     * out to be this program closing the dongle's VBI node (gui_dongle_hold.h),
+     * which the hold now prevents; this stays as the safety net for any other
+     * reason, such as another program doing the same before we connect. An analog capture dongle keeps delivering frames when the tape is
      * paused or the input is blank, so three seconds of nothing is a fault,
      * not a paused tape. One retry per streaming episode: it is spent until a
      * frame arrives again, so a dead device is not reopened in a loop. Never

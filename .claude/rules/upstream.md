@@ -14,7 +14,7 @@ Say which in the PR body. A change that mixes both is split before it is opened.
 
 `.claude/` · `.clangd` · `.github/workflows/selfhosted-deploy.yml` · `docs/gdh-*` · `docs/superpowers/` ·
 `scripts/fetch-mediamtx.sh` · `scripts/gdh-host/` · `scripts/gdh-ci/` · `misrc_tools/misrc_gui/streaming/` ·
-`misrc_tools/misrc_gui/input/gui_preview_v4l2.c` (+ `gui_preview_tap.h`, `gui_preview_sdtv.{c,h}`) ·
+`misrc_tools/misrc_gui/input/gui_preview_v4l2.c` (+ `gui_preview_tap.h`, `gui_preview_sdtv.{c,h}`, `gui_dongle_hold.{c,h}`) ·
 `misrc_tools/misrc_gui/output/gui_video_record.{c,h}` ·
 `misrc_tools/misrc_gui/visualization/gui_preview_panel.{c,h}` ·
 `misrc_tools/misrc_gui/ui/gui_usbref_settings.{c,h}` ·
