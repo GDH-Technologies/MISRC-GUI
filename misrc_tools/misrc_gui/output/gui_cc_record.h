@@ -115,7 +115,8 @@ int  gui_cc_record_start(const char *device, const char *out_path,
 
 /* Drive from the frame loop, beside gui_rtsp_stream_poll(). One
  * waitpid(WNOHANG) plus a 1 Hz stat(); resolves the deferred startup verdict.
- * A headless harness must call it too. */
+ * A headless harness must call it too. Does nothing once a stop has been
+ * requested: from then on only gui_cc_record_finish() reaps the child. */
 void gui_cc_record_poll(void);
 
 /* SIGINT -- ffmpeg's graceful quit, which flushes and closes the file.

@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <time.h>
@@ -93,6 +94,19 @@ static struct {
 
     gui_cc_record_status_t status;
 } cc;
+
+/* Guards child_pid and stop_requested, which two threads act on: the frame
+ * loop (poll, request_stop) and the finalize thread (finish).
+ *
+ * Exactly one of them may reap the child. Until a stop is requested that is
+ * poll(); from then on it is finish(), and poll() leaves the child alone. When
+ * both could, poll() reaping first set child_pid to 0 under finish(), which
+ * went on to kill(0, SIGTERM): a signal to the whole process group. Programs
+ * launched from GNOME share gnome-shell's group, so on 2026-12-29 that ended
+ * the desktop session, and this process before its FLAC files were finalized.
+ *
+ * Held only for a WNOHANG wait, a stat or a kill, never while waiting. */
+static pthread_mutex_t cc_child_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* The struct is static, so every field starts at zero -- and zero is a VALID
  * file descriptor. Without this, releasing an unheld busy_fd would close
@@ -643,7 +657,9 @@ int gui_cc_record_start(const char *device, const char *out_path,
         return -1;
     }
 
+    pthread_mutex_lock(&cc_child_lock);
     cc.child_pid = (int)pid;
+    pthread_mutex_unlock(&cc_child_lock);
     cc.spawn_wall = cc_now();
     cc.verify_at = cc.spawn_wall + CC_VERIFY_DELAY_S;
     cc.next_stat_at = cc.spawn_wall + CC_STAT_INTERVAL_S;
@@ -659,22 +675,17 @@ int gui_cc_record_start(const char *device, const char *out_path,
     return 0;
 }
 
-void gui_cc_record_poll(void)
+/* Under cc_child_lock, and only while no stop has been requested. */
+static void cc_poll_locked(void)
 {
-    if (cc.child_pid <= 0) return;
-
     int wstatus = 0;
     pid_t r = waitpid(cc.child_pid, &wstatus, WNOHANG);
     if (r == cc.child_pid) {
-        /* It died on its own. Whether that is a fault depends entirely on
-         * whether we asked -- see gui_cc_record_finish() for the 255 rule. */
-        bool expected = cc.stop_requested &&
-                        WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 255;
-        if (!expected) {
-            char text[192];
-            cc_classify_exit(text, sizeof(text));
-            cc_set_error(text);
-        }
+        /* Nobody asked it to stop, so it died on its own: always a fault. An
+         * exit we did ask for is judged in gui_cc_record_finish(). */
+        char text[192];
+        cc_classify_exit(text, sizeof(text));
+        cc_set_error(text);
         cc.child_pid = 0;
         cc.status.child_pid = 0;
         cc.status.running = false;
@@ -698,13 +709,39 @@ void gui_cc_record_poll(void)
     }
 }
 
+void gui_cc_record_poll(void)
+{
+    pthread_mutex_lock(&cc_child_lock);
+    /* After a stop request the child is finish()'s to reap: see cc_child_lock. */
+    if (cc.child_pid > 0 && !cc.stop_requested) cc_poll_locked();
+    pthread_mutex_unlock(&cc_child_lock);
+}
+
 void gui_cc_record_request_stop(void)
 {
-    if (cc.child_pid <= 0 || cc.stop_requested) return;
-    cc.stop_requested = true;
-    /* SIGCONT first, or a SIGSTOPped child queues the SIGINT and never acts. */
-    kill(cc.child_pid, SIGCONT);
-    kill(cc.child_pid, SIGINT);
+    pthread_mutex_lock(&cc_child_lock);
+    if (cc.child_pid > 0 && !cc.stop_requested) {
+        cc.stop_requested = true;
+        /* SIGCONT first, or a SIGSTOPped child queues the SIGINT and never acts. */
+        kill(cc.child_pid, SIGCONT);
+        kill(cc.child_pid, SIGINT);
+    }
+    pthread_mutex_unlock(&cc_child_lock);
+}
+
+/* Waits up to limit_s for the child to go. True once it is gone, which includes
+ * "not our child" (ECHILD): someone else reaped it, its pid may already belong
+ * to another process, and it must not be signalled again. */
+static bool cc_wait_gone(pid_t pid, int *wstatus, double limit_s)
+{
+    double deadline = cc_now() + limit_s;
+    while (cc_now() < deadline) {
+        pid_t r = waitpid(pid, wstatus, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) return true;
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    return false;
 }
 
 /* Count data lines and decide whether anything was actually captioned.
@@ -737,14 +774,23 @@ static void cc_tally(void)
 
 void gui_cc_record_finish(void)
 {
-    if (cc.child_pid <= 0) {
+    /* Take the child: with stop_requested set, poll() no longer touches it.
+     * Everything below uses this copy of the pid, never cc.child_pid, because
+     * kill() and waitpid() read 0 as "the whole process group". */
+    pthread_mutex_lock(&cc_child_lock);
+    pid_t pid = (pid_t)cc.child_pid;
+    bool already_asked = cc.stop_requested;
+    if (pid > 0) cc.stop_requested = true;
+    pthread_mutex_unlock(&cc_child_lock);
+
+    if (pid <= 0) {
         if (cc.status.path[0] && !cc.status.error) cc_tally();
         return;
     }
 
     /* SIGCONT unconditionally: a SIGSTOPped child cannot act on anything else,
      * so without this the ladder always falls through to SIGKILL. */
-    kill(cc.child_pid, SIGCONT);
+    kill(pid, SIGCONT);
 
     /* Deliberately NOT idempotent. A second SIGINT arriving during shutdown
      * makes ffmpeg abandon its trailer -- "Error submitting a packet to the
@@ -752,31 +798,15 @@ void gui_cc_record_finish(void)
      * single one is completely silent. Since the normal path always calls
      * request_stop() first, re-sending here would produce those errors on
      * every capture. */
-    if (!cc.stop_requested) {
-        cc.stop_requested = true;
-        kill(cc.child_pid, SIGINT);
-    }
+    if (!already_asked) kill(pid, SIGINT);
 
     int wstatus = 0;
-    bool reaped = false;
-    double deadline = cc_now() + CC_REAP_LIMIT_S;
-    while (cc_now() < deadline) {
-        if (waitpid(cc.child_pid, &wstatus, WNOHANG) == cc.child_pid) { reaped = true; break; }
-        struct timespec ts = { 0, 10 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
-    }
-    if (!reaped) {
-        kill(cc.child_pid, SIGTERM);
-        deadline = cc_now() + CC_TERM_LIMIT_S;
-        while (cc_now() < deadline) {
-            if (waitpid(cc.child_pid, &wstatus, WNOHANG) == cc.child_pid) { reaped = true; break; }
-            struct timespec ts = { 0, 10 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
+    if (!cc_wait_gone(pid, &wstatus, CC_REAP_LIMIT_S)) {
+        kill(pid, SIGTERM);
+        if (!cc_wait_gone(pid, &wstatus, CC_TERM_LIMIT_S)) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &wstatus, 0);
         }
-    }
-    if (!reaped) {
-        kill(cc.child_pid, SIGKILL);
-        waitpid(cc.child_pid, &wstatus, 0);
     }
 
     /* ffmpeg exits 255 on its signal path. Without this the NORMAL stop of
@@ -791,7 +821,9 @@ void gui_cc_record_finish(void)
         cc_set_error(text);
     }
 
+    pthread_mutex_lock(&cc_child_lock);
     cc.child_pid = 0;
+    pthread_mutex_unlock(&cc_child_lock);
     cc.status.child_pid = 0;
     cc.status.running = false;
     cc.status.starting = false;

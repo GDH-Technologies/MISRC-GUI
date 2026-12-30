@@ -2278,6 +2278,62 @@ def check_cc_record_ioprio_runtime(repo_root: Path) -> int:
     return 0
 
 
+def check_cc_record_stop_runtime(repo_root: Path) -> int:
+    """Stopping a recording with captions must reap the caption ffmpeg on one
+    thread only. When the frame loop's poll could reap it as well, finish() was
+    left with pid 0 and ran kill(0, SIGTERM), which ended the operator's whole
+    desktop session and cut the FLAC files short (2026-12-29). The harness runs in a
+    session of its own, so a regression cannot signal this suite's caller."""
+    if not sys.platform.startswith("linux"):
+        print("SKIP: closed-caption stop guard (Linux only)")
+        return 0
+    cc = shutil.which("cc")
+    if cc is None:
+        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+            return fail("C compiler 'cc' is required for the closed-caption stop guard")
+        print("SKIP: closed-caption stop guard (cc not available)")
+        return 0
+
+    harness_path = repo_root / "misrc_tools/test/gui_cc_record_stop_harness.c"
+    module_path = repo_root / "misrc_tools/misrc_gui/output/gui_cc_record.c"
+    module_include = repo_root / "misrc_tools/misrc_gui/output"
+    for required in (harness_path, module_path):
+        if not required.exists():
+            return fail(f"Closed-caption stop guard source is missing: {required}")
+
+    with tempfile.TemporaryDirectory(prefix="misrc_cc_stop_guard_") as temp_root:
+        exe_path = Path(temp_root) / "cc_stop_guard"
+        compile_cmd = [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-D_POSIX_C_SOURCE=200809L",
+            "-D_DEFAULT_SOURCE",
+            f"-I{module_include}",
+            str(harness_path),
+            str(module_path),
+            "-pthread",
+            "-o",
+            str(exe_path),
+        ]
+        built = subprocess.run(compile_cmd, capture_output=True, text=True)
+        if built.returncode != 0:
+            return fail(
+                "Closed-caption stop harness failed to compile -- if this names a "
+                "missing project header, gui_cc_record.c has grown an include it "
+                f"must not have:\n{built.stderr.strip()}"
+            )
+        ran = subprocess.run([str(exe_path)], capture_output=True, text=True, timeout=120)
+        if ran.returncode != 0:
+            return fail(
+                "Closed-caption stop harness failed:\n"
+                f"{ran.stdout.strip()}\n{ran.stderr.strip()}"
+            )
+    return 0
+
+
 def check_cc_record_is_subprocess_only(repo_root: Path) -> int:
     """The caption recorder feeds ffmpeg nothing -- ffmpeg opens the exclusive
     VBI node itself -- so it has no ring, no thread, no preview tap and no
@@ -7868,6 +7924,7 @@ def main() -> int:
         checks.insert(13, ("alsa device resolution", lambda: check_alsa_device_resolution(repo_root)))
         checks.insert(14, ("closed-caption argv contract", lambda: check_cc_record_argv_runtime(repo_root)))
         checks.insert(15, ("closed-caption child I/O class", lambda: check_cc_record_ioprio_runtime(repo_root)))
+        checks.insert(16, ("closed-caption stop reaps on one thread", lambda: check_cc_record_stop_runtime(repo_root)))
         checks.insert(15, ("priority clamp runtime", lambda: check_priority_clamp_runtime(repo_root)))
         checks.insert(16, ("FLAC worker priority runtime", lambda: check_flac_worker_priority_runtime(repo_root)))
         checks.insert(17, ("SDTV preview geometry runtime", lambda: check_preview_sdtv_geometry_runtime(repo_root)))
