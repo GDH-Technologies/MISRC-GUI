@@ -77,7 +77,7 @@
     "code-review@claude-plugins-official": true,
     "security-guidance@claude-plugins-official": true,
     "skill-creator@claude-plugins-official": true,
-    "github@gdh": true,
+    "gdh-github@gdh": true,
     "context7@claude-plugins-official": false
   }
 }
