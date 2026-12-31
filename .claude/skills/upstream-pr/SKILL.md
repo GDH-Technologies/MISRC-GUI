@@ -92,7 +92,7 @@ Written for harrypm, not for GDH. No GDH workflow, no fleet, no "we".
 - **Evidence** — the harness or guard and its output, with the command line.
 - **Not built here** — the targets you could not exercise, honestly.
 
-No provenance block goes upstream: the github@gdh hook adds none on harrypm's repo, and you
+No provenance block goes upstream: the gdh-github@gdh hook adds none on harrypm's repo, and you
 must not write one either.
 
 ## After opening

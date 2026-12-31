@@ -34,7 +34,8 @@ load it and follow it. This file is the repo profile it asks for.
 | Worktree | `EnterWorktree` name `merge-upstream-YYYY-MM-DD`: native creation bases it on `origin/main` (`worktree.baseRef: "fresh"`) and links `.deps/install` (`worktree.symlinkDirectories`). Check `git status --short --branch`, `git merge-base --is-ancestor origin/main HEAD`, and `ls .deps` |
 | Upstream-owned | `.github/workflows/build.yml`, `misrc_tools/misrc_gui/dev/prompt_*`, `third_party/`, `misrc_tools/git-version.sh` |
 | Fork-only | `.claude/rules/upstream.md`. A conflict in one of these paths is a leak |
-| PR | `/github:open-pr`, kind **fork-only**. Follow-on commits are labelled upstream-bound or fork-only one by one |
+| Agent files | A new upstream always or never rule is mirrored into `.claude/rules/`, in the sync PR: the rule for the area its code is in (`.claude/CLAUDE.md`, "Rules by area"), else `upstream-hard-rules.md`. The five standing capture constraints stay in `.claude/CLAUDE.md` |
+| PR | `/gdh-github:open-pr`, kind **fork-only**. Follow-on commits are labelled upstream-bound or fork-only one by one |
 
 Preflight:
 
